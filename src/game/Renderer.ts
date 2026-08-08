@@ -1,0 +1,77 @@
+import * as THREE from "three";
+import type { GameSettings } from "./store";
+
+export class Renderer {
+  readonly renderer: THREE.WebGLRenderer;
+  /** Ceiling on device pixels, from the quality preset. */
+  private pixelRatioCap = 2;
+  /** 0.6..1 multiplier the adaptive governor applies on top of the cap. */
+  private renderScale = 1;
+
+  constructor(canvas: HTMLCanvasElement, settings: GameSettings) {
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      // The Cesium globe renders on a canvas behind this one, so this layer
+      // must composite over it rather than paint its own opaque sky.
+      alpha: true,
+      powerPreference: "high-performance"
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // ACES filmic tone mapping gives a filmic, photographic rolloff in the
+    // highlights. When the post-processing pipeline is active its OutputPass
+    // re-applies tone mapping, so we keep this as the direct-render path's map.
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    // Fully transparent clear: Cesium's terrain, imagery and sky are what fill
+    // the frame. A non-zero alpha here would fog the globe with a flat blue.
+    this.renderer.setClearColor(0x000000, 0);
+    this.applySettings(settings);
+    this.resize();
+  }
+
+  applySettings(settings: GameSettings): void {
+    this.pixelRatioCap = settings.pixelRatioCap;
+    this.applyPixelRatio();
+    this.renderer.shadowMap.enabled = settings.shadows;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  }
+
+  /**
+   * Set the adaptive render scale. Cheap to call every frame — the underlying
+   * `setPixelRatio` reallocates the drawing buffer, so it is only touched when
+   * the value actually moves.
+   */
+  setRenderScale(scale: number): boolean {
+    if (Math.abs(scale - this.renderScale) < 1e-4) return false;
+    this.renderScale = scale;
+    this.applyPixelRatio();
+    this.resize();
+    return true;
+  }
+
+  /** Device pixels per CSS pixel currently in use. */
+  get effectivePixelRatio(): number {
+    return this.renderer.getPixelRatio();
+  }
+
+  private applyPixelRatio(): void {
+    const device = window.devicePixelRatio || 1;
+    this.renderer.setPixelRatio(Math.min(device, this.pixelRatioCap) * this.renderScale);
+  }
+
+  resize(): void {
+    const parent = this.renderer.domElement.parentElement;
+    const width = parent?.clientWidth ?? window.innerWidth;
+    const height = parent?.clientHeight ?? window.innerHeight;
+    this.renderer.setSize(width, height, false);
+  }
+
+  dispose(): void {
+    this.renderer.dispose();
+    // Hand the GPU context back immediately instead of waiting for GC. Browsers
+    // cap live WebGL contexts (~16), and repeated HMR reloads would otherwise
+    // exhaust that budget and start killing older contexts.
+    this.renderer.forceContextLoss();
+  }
+}

@@ -1,0 +1,124 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import {
+  FlightDynamics,
+  createFlightState,
+  type FlightConfig,
+  type FlightInput,
+  type FlightState
+} from "../../src/aircraft/FlightDynamics";
+import { getAircraftById } from "../../src/data/aircraft";
+
+const spec = getAircraftById("f-14-tomcat");
+const NO_WIND = new THREE.Vector3();
+const DT = 1 / 60;
+
+const neutral: FlightInput = {
+  pitch: 0,
+  roll: 0,
+  yaw: 0,
+  throttle: 0,
+  pitchTrim: 0,
+  brake: false,
+  afterburner: false,
+  directLaw: false
+};
+
+const config: FlightConfig = {
+  assist: true,
+  autoLevel: true,
+  infiniteFuel: true,
+  crashesEnabled: false
+};
+
+function cruising(): FlightState {
+  const state = createFlightState(spec, new THREE.Vector3(0, 2000, 0), 0);
+  state.landed = false;
+  state.gearDown = false;
+  state.throttle = 0.8;
+  state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(250);
+  return state;
+}
+
+function fly(
+  state: FlightState,
+  input: Partial<FlightInput>,
+  seconds: number,
+  dynamics: FlightDynamics
+): void {
+  const merged = { ...neutral, ...input };
+  for (let i = 0; i < Math.round(seconds / DT); i += 1) {
+    dynamics.update(state, spec, merged, config, NO_WIND, 0, DT);
+  }
+}
+
+describe("climbing", () => {
+  it("climbs while back stick is held", () => {
+    const state = cruising();
+    const start = state.position.y;
+    fly(state, { pitch: 0.6, throttle: 1 }, 8, new FlightDynamics());
+    expect(state.position.y).toBeGreaterThan(start + 500);
+  });
+
+  it("holds the new altitude after the stick is released", () => {
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+    fly(state, { pitch: 0.6, throttle: 1 }, 8, dynamics);
+    const afterClimb = state.position.y;
+
+    // Releasing the stick should level off and *hold*, not sink back down.
+    fly(state, { throttle: 1 }, 20, dynamics);
+    expect(state.position.y).toBeGreaterThan(afterClimb - 250);
+  });
+
+  it("holds a steady climb hands-off with nose-up trim", () => {
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+    const start = state.position.y;
+
+    // Trim is the answer to "I want to keep climbing without holding the stick".
+    fly(state, { pitchTrim: 1, throttle: 1 }, 20, dynamics);
+    expect(state.position.y).toBeGreaterThan(start + 800);
+  });
+});
+
+describe("rudder turn", () => {
+  it("keeps turning for as long as rudder is held", () => {
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+    const headingOf = () => {
+      const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
+      return Math.atan2(forward.x, forward.z);
+    };
+
+    let previous = headingOf();
+    let totalSwept = 0;
+    for (let i = 0; i < 60 * 6; i += 1) {
+      dynamics.update(state, spec, { ...neutral, yaw: 1, throttle: 1 }, config, NO_WIND, 0, DT);
+      const now = headingOf();
+      let step = now - previous;
+      if (step > Math.PI) step -= Math.PI * 2;
+      if (step < -Math.PI) step += Math.PI * 2;
+      totalSwept += step;
+      previous = now;
+    }
+
+    // A held rudder should sweep the nose a long way round, not snap back.
+    expect(Math.abs((totalSwept * 180) / Math.PI)).toBeGreaterThan(90);
+  });
+
+  it("returns the yaw-induced bank to level without an altitude jump after D is released", () => {
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+    fly(state, { yaw: 1, throttle: 1 }, 2.5, dynamics);
+    const releaseAltitude = state.position.y;
+
+    fly(state, { throttle: 1 }, 5, dynamics);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(state.orientation);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(state.orientation);
+    const bank = Math.abs(Math.atan2(-right.y, up.y));
+
+    expect(THREE.MathUtils.radToDeg(bank)).toBeLessThan(4);
+    expect(Math.abs(state.position.y - releaseAltitude)).toBeLessThan(180);
+  });
+});

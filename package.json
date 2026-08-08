@@ -1,0 +1,52 @@
+{
+  "name": "jet-legends-academy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A polished, kid-friendly 3D aviation academy game rebuilt from the Jet Legends prototype.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "data:airports": "node scripts/build-airport-catalog.mjs /private/tmp/jl-airports.csv /private/tmp/jl-runways.csv public/data/airports.json"
+  },
+  "overridesComment": "Cesium 1.129 imports '@zip.js/zip.js/lib/zip-no-worker.js', which zip.js 2.8.x deleted from both the package and its exports map. Cesium's own range (^2.7.34) allows that breaking minor, so it must be pinned back — otherwise Vite dep pre-bundling fails and the app does not boot at all.",
+  "overrides": {
+    "@zip.js/zip.js": "~2.7.73"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "4.3.4",
+    "cesium": "1.129.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.170.0",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "8.57.1",
+    "@playwright/test": "^1.49.1",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/three": "^0.170.0",
+    "eslint": "8.57.1",
+    "eslint-plugin-react-hooks": "^5.1.0",
+    "eslint-plugin-react-refresh": "^0.4.16",
+    "playwright": "^1.49.1",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.1",
+    "vite": "5.4.11",
+    "vite-plugin-static-copy": "2.3.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

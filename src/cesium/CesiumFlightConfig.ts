@@ -1,0 +1,159 @@
+const DEFAULTS = {
+  ionToken: "",
+  osmBuildings: true,
+  imageryUrl: "/geodata/imagery/{z}/{x}/{y}.jpg",
+  terrainUrl: "/geodata/terrain/",
+  imageryCredit: "Contains modified Copernicus Sentinel data 2024",
+  terrainCredit:
+    "Copernicus DEM GLO-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018; provided under COPERNICUS by the European Union and ESA; all rights reserved.",
+  imageryMaximumLevel: 14,
+  tileCacheSize: 320,
+  // Terrain detail. Lower means Cesium subdivides further before it stops, so
+  // ridgelines and runway surrounds resolve rather than reading as smooth
+  // shells. 2 is Cesium's own recommendation for a detailed scene; the frame
+  // budget freed by dropping the runway ground primitives and the composer
+  // passes is what pays for it, and the adaptive governor still raises this
+  // under load.
+  maximumScreenSpaceError: 2,
+  targetFrameRate: 60,
+  minimumResolutionScale: 0.68,
+  maximumResolutionScale: 1,
+  msaaSamples: 2,
+  proceduralTransitionStartMeters: 12_000,
+  proceduralTransitionEndMeters: 26_000,
+  // Off by default: the standard OSM raster is a *map*, not a road layer. It
+  // bakes place names, county boundaries and route shields into the tile, so
+  // "Queens County" and a dotted border were being painted across New York's
+  // aerial imagery and out over the Atlantic. Cartography on a photoreal globe
+  // reads as a rendering fault, not as context. Re-enable with
+  // VITE_CESIUM_ROAD_OVERLAY=true if the labelled map is wanted.
+  roadOverlay: false,
+  roadOverlayAlpha: 0.14
+} as const;
+
+export interface CesiumFlightConfig {
+  /**
+   * Cesium ion access token. Empty means ion is unavailable and the viewer
+   * falls back to the self-hosted endpoints below.
+   *
+   * This is the *default* (public) ion token — it ships in the client bundle by
+   * design, exactly like a Maps API key. Do not put a token with asset-write
+   * scopes here.
+   */
+  ionToken: string;
+  /** Whether ion providers should be used. Derived: true when a token exists. */
+  useIon: boolean;
+  /** Load the Cesium OSM Buildings tileset (ion only). */
+  osmBuildings: boolean;
+  imageryUrl: string;
+  terrainUrl: string;
+  imageryCredit: string;
+  terrainCredit: string;
+  imageryMaximumLevel: number;
+  tileCacheSize: number;
+  maximumScreenSpaceError: number;
+  targetFrameRate: number;
+  minimumResolutionScale: number;
+  maximumResolutionScale: number;
+  msaaSamples: number;
+  /** AGL band over which near procedural detail hands the globe to Cesium. */
+  proceduralTransitionStartMeters: number;
+  proceduralTransitionEndMeters: number;
+  /** Faint OSM cartography used as road-network context over aerial imagery. */
+  roadOverlay: boolean;
+  roadOverlayAlpha: number;
+}
+
+function readNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function clamp(value: number, minimum: number, maximum: number): number {
+  return Math.min(maximum, Math.max(minimum, value));
+}
+
+function readBoolean(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === "") return fallback;
+  return value.trim().toLowerCase() !== "false";
+}
+
+/**
+ * Runtime endpoints and conservative defaults for a fast-moving camera.
+ * Override these with the VITE_CESIUM_* variables documented in .env.example.
+ */
+export function readCesiumFlightConfig(
+  environment: ImportMetaEnv = import.meta.env
+): CesiumFlightConfig {
+  const minimumResolutionScale = clamp(
+    readNumber(environment.VITE_CESIUM_MIN_RESOLUTION_SCALE, DEFAULTS.minimumResolutionScale),
+    0.5,
+    1
+  );
+
+  const ionToken = (environment.VITE_CESIUM_ION_TOKEN || DEFAULTS.ionToken).trim();
+
+  const proceduralTransitionStartMeters = clamp(
+    readNumber(
+      environment.VITE_CESIUM_PROCEDURAL_TRANSITION_START_M,
+      DEFAULTS.proceduralTransitionStartMeters
+    ),
+    1_000,
+    100_000
+  );
+
+  return {
+    ionToken,
+    // A blank token is the normal "not configured yet" state, not an error: the
+    // viewer degrades to the self-hosted endpoints rather than failing to boot.
+    useIon: ionToken.length > 0,
+    osmBuildings: readBoolean(environment.VITE_CESIUM_OSM_BUILDINGS, DEFAULTS.osmBuildings),
+    imageryUrl: environment.VITE_CESIUM_IMAGERY_URL || DEFAULTS.imageryUrl,
+    terrainUrl: environment.VITE_CESIUM_TERRAIN_URL || DEFAULTS.terrainUrl,
+    imageryCredit: environment.VITE_CESIUM_IMAGERY_CREDIT || DEFAULTS.imageryCredit,
+    terrainCredit: environment.VITE_CESIUM_TERRAIN_CREDIT || DEFAULTS.terrainCredit,
+    imageryMaximumLevel: Math.round(
+      clamp(
+        readNumber(environment.VITE_CESIUM_IMAGERY_MAX_LEVEL, DEFAULTS.imageryMaximumLevel),
+        0,
+        22
+      )
+    ),
+    tileCacheSize: Math.round(
+      clamp(readNumber(environment.VITE_CESIUM_TILE_CACHE_SIZE, DEFAULTS.tileCacheSize), 100, 2_000)
+    ),
+    maximumScreenSpaceError: clamp(
+      readNumber(environment.VITE_CESIUM_MAXIMUM_SSE, DEFAULTS.maximumScreenSpaceError),
+      1,
+      16
+    ),
+    targetFrameRate: Math.round(
+      clamp(readNumber(environment.VITE_CESIUM_TARGET_FPS, DEFAULTS.targetFrameRate), 30, 120)
+    ),
+    minimumResolutionScale,
+    maximumResolutionScale: clamp(
+      readNumber(environment.VITE_CESIUM_MAX_RESOLUTION_SCALE, DEFAULTS.maximumResolutionScale),
+      minimumResolutionScale,
+      1.25
+    ),
+    msaaSamples: Math.round(
+      clamp(readNumber(environment.VITE_CESIUM_MSAA_SAMPLES, DEFAULTS.msaaSamples), 1, 4)
+    ),
+    proceduralTransitionStartMeters,
+    proceduralTransitionEndMeters: clamp(
+      readNumber(
+        environment.VITE_CESIUM_PROCEDURAL_TRANSITION_END_M,
+        DEFAULTS.proceduralTransitionEndMeters
+      ),
+      proceduralTransitionStartMeters + 1_000,
+      160_000
+    ),
+    roadOverlay: readBoolean(environment.VITE_CESIUM_ROAD_OVERLAY, DEFAULTS.roadOverlay),
+    roadOverlayAlpha: clamp(
+      readNumber(environment.VITE_CESIUM_ROAD_OVERLAY_ALPHA, DEFAULTS.roadOverlayAlpha),
+      0,
+      0.4
+    )
+  };
+}

@@ -1,0 +1,88 @@
+import {
+  CustomShader,
+  CustomShaderMode,
+  CustomShaderTranslucencyMode,
+  LightingModel,
+  UniformType,
+  VaryingType
+} from "cesium";
+
+/**
+ * Texture-free façades. Position is already transformed by
+ * EXT_mesh_gpu_instancing when this shader runs, so the lattice is measured in
+ * meters and keeps a believable scale across differently sized buildings.
+ */
+export function createBuildingFacadeShader(): CustomShader {
+  return new CustomShader({
+    mode: CustomShaderMode.MODIFY_MATERIAL,
+    lightingModel: LightingModel.PBR,
+    translucencyMode: CustomShaderTranslucencyMode.OPAQUE,
+    uniforms: {
+      u_nightFactor: { type: UniformType.FLOAT, value: 0 },
+      u_windowBrightness: { type: UniformType.FLOAT, value: 1 }
+    },
+    varyings: {
+      v_buildingPosition: VaryingType.VEC3,
+      v_buildingNormal: VaryingType.VEC3,
+      v_buildingId: VaryingType.FLOAT
+    },
+    vertexShaderText: `
+      void vertexMain(VertexInput vsInput, inout czm_modelVertexOutput vsOutput) {
+        v_buildingPosition = vsInput.attributes.positionMC;
+        v_buildingNormal = normalize(vsInput.attributes.normalMC);
+        v_buildingId = float(vsInput.featureIds.instanceFeatureId_0);
+      }
+    `,
+    fragmentShaderText: `
+      float buildingHash(float value) {
+        return fract(sin(value * 127.1 + 311.7) * 43758.5453123);
+      }
+
+      vec3 facadePalette(float style, float shade) {
+        vec3 limestone = vec3(0.59, 0.55, 0.48);
+        vec3 concrete = vec3(0.46, 0.49, 0.50);
+        vec3 brick = vec3(0.42, 0.22, 0.15);
+        vec3 glass = vec3(0.12, 0.22, 0.29);
+        vec3 color = style < 0.25 ? limestone :
+                     style < 0.50 ? concrete :
+                     style < 0.75 ? brick : glass;
+        return color * mix(0.78, 1.12, shade);
+      }
+
+      void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
+        vec3 normal = normalize(v_buildingNormal);
+        float idSeed = buildingHash(v_buildingId + 17.0);
+        float shadeSeed = buildingHash(v_buildingId + 71.0);
+        vec3 facade = facadePalette(idSeed, shadeSeed);
+
+        float roof = smoothstep(0.68, 0.90, abs(normal.z));
+        float horizontalMeters = abs(normal.x) > abs(normal.y)
+          ? v_buildingPosition.y
+          : v_buildingPosition.x;
+        vec2 cell = fract(vec2(horizontalMeters / 3.35, v_buildingPosition.z / 3.15));
+        float windowX = step(0.16, cell.x) * step(cell.x, 0.84);
+        float windowY = step(0.23, cell.y) * step(cell.y, 0.78);
+        float windowMask = windowX * windowY * (1.0 - roof);
+
+        // Vary occupancy deterministically without allocating window objects.
+        vec2 windowIndex = floor(vec2(horizontalMeters / 3.35, v_buildingPosition.z / 3.15));
+        float occupancy = step(0.36, buildingHash(dot(windowIndex, vec2(19.19, 7.13)) + v_buildingId));
+        vec3 daylightGlass = mix(vec3(0.035, 0.065, 0.085), vec3(0.11, 0.19, 0.24), shadeSeed);
+        vec3 nightGlass = mix(vec3(0.025, 0.035, 0.055), vec3(1.0, 0.68, 0.32), occupancy * u_nightFactor);
+        vec3 windows = mix(daylightGlass, nightGlass, u_nightFactor);
+
+        vec3 roofColor = facade * 0.56;
+        vec3 surface = mix(facade, windows, windowMask);
+        surface = mix(surface, roofColor, roof);
+
+        material.diffuse = surface;
+        material.roughness = mix(0.84, 0.28, windowMask);
+        material.metallic = mix(0.03, 0.22, windowMask);
+        material.emissive = vec3(1.0, 0.55, 0.22) * windowMask * occupancy
+          * u_nightFactor * 0.72 * u_windowBrightness;
+        material.alpha = 1.0;
+      }
+    `
+  });
+}
+

@@ -1,0 +1,1259 @@
+/* ==========================================================================
+   Jet Legends — Zen Flight
+   Design system: dark glass, thin type, one cyan accent and one warm accent.
+   ========================================================================== */
+
+:root {
+  --bg: #05080e;
+  --panel: rgba(14, 20, 30, 0.72);
+  --panel-solid: #0d131d;
+  --stroke: rgba(255, 255, 255, 0.1);
+  --stroke-strong: rgba(255, 255, 255, 0.2);
+
+  --text: #eaf2fb;
+  --text-dim: rgba(234, 242, 251, 0.62);
+  --text-faint: rgba(234, 242, 251, 0.36);
+
+  --accent: #4fd6e0;
+  --accent-glow: rgba(79, 214, 224, 0.4);
+  --warm: #ffb26b;
+  --danger: #ff6b7d;
+
+  --radius: 14px;
+  --radius-lg: 22px;
+  --blur: 22px;
+
+  --font: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+}
+
+.appShell {
+  position: fixed;
+  inset: 0;
+  isolation: isolate;
+}
+
+.gameCanvasHost {
+  position: absolute;
+  inset: 0;
+}
+
+/*
+ * Cesium owns the world (terrain, imagery, OSM buildings) and draws underneath;
+ * the Three.js canvas above it is transparent and carries the aircraft and the
+ * airborne effects. Stacking rather than sharing one WebGL context is
+ * deliberate: nothing on the Three layer is ever occluded by terrain, so the
+ * two layers never need a shared depth buffer.
+ */
+.cesiumHost {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+/*
+ * Cesium's toolbar chrome is unwanted in a flight view, but the credit
+ * container is NOT optional — Cesium ion's terms of service require the data
+ * attribution to stay visible. Move it clear of the HUD instead of hiding it.
+ */
+.cesiumHost .cesium-viewer-toolbar {
+  display: none;
+}
+
+.cesiumHost .cesium-viewer-bottom {
+  z-index: 20;
+  left: 10px;
+  bottom: 6px;
+}
+
+.gameCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  z-index: 1;
+}
+
+.surfaceAttribution {
+  position: absolute;
+  z-index: 18;
+  right: 10px;
+  bottom: 8px;
+  max-width: min(70vw, 520px);
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(5, 8, 14, 0.58);
+  color: rgba(234, 242, 251, 0.72);
+  font-size: 9px;
+  line-height: 1.3;
+  text-align: right;
+  text-decoration: none;
+  pointer-events: auto;
+}
+
+.surfaceAttribution:hover,
+.surfaceAttribution:focus-visible {
+  color: var(--text);
+  background: rgba(5, 8, 14, 0.82);
+}
+
+/* ── Shared surfaces ─────────────────────────────────────────────────────── */
+
+.glass {
+  background: var(--panel);
+  backdrop-filter: blur(var(--blur));
+  -webkit-backdrop-filter: blur(var(--blur));
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius);
+}
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 50% 40%, rgba(5, 8, 14, 0.55), rgba(5, 8, 14, 0.94));
+  backdrop-filter: blur(6px);
+}
+
+/* ── Loading screen ──────────────────────────────────────────────────────── */
+
+.loading {
+  position: absolute;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at 50% 30%, #12283c 0%, transparent 60%),
+    linear-gradient(180deg, #060b12 0%, #04060a 100%);
+  animation: fadeIn 0.4s ease;
+}
+
+.loading__inner {
+  text-align: center;
+  width: min(90vw, 420px);
+}
+
+.loading__mark {
+  font-size: 12px;
+  letter-spacing: 0.42em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 18px;
+}
+
+.loading__title {
+  font-size: clamp(34px, 7vw, 58px);
+  font-weight: 200;
+  letter-spacing: 0.12em;
+  margin: 0 0 6px;
+  text-transform: uppercase;
+}
+
+.loading__title strong {
+  font-weight: 600;
+}
+
+.loading__sub {
+  color: var(--text-faint);
+  font-size: 13px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  margin: 0 0 34px;
+}
+
+.loading__bar {
+  height: 2px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.loading__bar span {
+  display: block;
+  height: 100%;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: sweep 1.5s ease-in-out infinite;
+}
+
+.loading__hint {
+  margin-top: 22px;
+  font-size: 12px;
+  color: var(--text-faint);
+  min-height: 1.2em;
+}
+
+@keyframes sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ── Main menu ───────────────────────────────────────────────────────────── */
+
+.menu {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: clamp(24px, 5vw, 64px);
+  background: linear-gradient(105deg, rgba(4, 7, 12, 0.9) 0%, rgba(4, 7, 12, 0.45) 42%, transparent 72%);
+  animation: fadeIn 0.5s ease;
+  pointer-events: none;
+}
+
+.menu > * {
+  pointer-events: auto;
+}
+
+.menu__brand {
+  font-size: 11px;
+  letter-spacing: 0.46em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.menu__body {
+  max-width: 560px;
+}
+
+.menu__title {
+  font-size: clamp(46px, 9vw, 104px);
+  line-height: 0.94;
+  font-weight: 200;
+  letter-spacing: 0.02em;
+  margin: 0 0 4px;
+  text-transform: uppercase;
+}
+
+.menu__title strong {
+  display: block;
+  font-weight: 700;
+  background: linear-gradient(96deg, var(--accent), #b8f0f5 40%, var(--warm));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.menu__tagline {
+  color: var(--text-dim);
+  font-size: clamp(14px, 1.6vw, 17px);
+  line-height: 1.6;
+  margin: 18px 0 34px;
+  max-width: 44ch;
+}
+
+.menu__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 26px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 14px;
+  letter-spacing: 0.06em;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    transform 0.18s ease;
+}
+
+.btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--stroke-strong);
+  transform: translateY(-1px);
+}
+
+.btn--primary {
+  background: linear-gradient(96deg, var(--accent), #7ef0e4);
+  color: #04121a;
+  font-weight: 650;
+  border-color: transparent;
+  padding: 16px 34px;
+  box-shadow: 0 10px 34px -12px var(--accent-glow);
+}
+
+.btn--primary:hover {
+  background: linear-gradient(96deg, #6ae4ec, #96f7ec);
+}
+
+.menu__footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 20px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.menu__stats {
+  display: flex;
+  gap: 26px;
+}
+
+.menu__stat b {
+  display: block;
+  font-size: 20px;
+  font-weight: 300;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.menu__stat span {
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-size: 10px;
+}
+
+/* ── Panels (settings / hangar / pause) ──────────────────────────────────── */
+
+.panel {
+  width: min(94vw, 720px);
+  max-height: 86vh;
+  overflow-y: auto;
+  padding: 30px;
+  background: var(--panel);
+  backdrop-filter: blur(var(--blur));
+  -webkit-backdrop-filter: blur(var(--blur));
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.8);
+}
+
+.panel__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 22px;
+}
+
+.panel__title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 300;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.panel__close {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--stroke);
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+}
+
+.panel__close:hover {
+  color: var(--text);
+  border-color: var(--stroke-strong);
+}
+
+.field {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.field:last-child {
+  border-bottom: none;
+}
+
+.field__label {
+  font-size: 14px;
+}
+
+.field__hint {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  margin-top: 3px;
+  max-width: 46ch;
+  line-height: 1.5;
+}
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.segmented button {
+  padding: 8px 15px;
+  font-size: 12px;
+  color: var(--text-dim);
+  transition: background 0.15s ease;
+  white-space: nowrap;
+}
+
+.segmented button[data-active="true"] {
+  background: var(--accent);
+  color: #04121a;
+  font-weight: 600;
+}
+
+.switch {
+  width: 46px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.06);
+  position: relative;
+  transition: background 0.2s ease;
+  flex-shrink: 0;
+}
+
+.switch[data-on="true"] {
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.2s cubic-bezier(0.3, 1.4, 0.5, 1);
+}
+
+.switch[data-on="true"]::after {
+  transform: translateX(20px);
+}
+
+input[type="range"] {
+  width: 180px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+/* ── Hangar ──────────────────────────────────────────────────────────────── */
+
+.hangar__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.craft {
+  text-align: left;
+  padding: 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.03);
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    transform 0.16s ease;
+}
+
+.craft:hover {
+  transform: translateY(-2px);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.craft[data-selected="true"] {
+  border-color: var(--accent);
+  background: rgba(79, 214, 224, 0.1);
+}
+
+.craft__swatch {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  margin-bottom: 12px;
+}
+
+.craft__name {
+  font-size: 14.5px;
+  margin-bottom: 3px;
+}
+
+.craft__role {
+  font-size: 11px;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.craft__bars {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.craft__bar {
+  display: grid;
+  grid-template-columns: 42px 1fr;
+  gap: 8px;
+  align-items: center;
+  font-size: 9.5px;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.craft__bar i {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  display: block;
+  position: relative;
+}
+
+.craft__bar i::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--v, 50%);
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* ── Global airport selector ────────────────────────────────────────────── */
+
+.airportPanel {
+  width: min(96vw, 1080px);
+  height: min(88vh, 780px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.airportPanel__count,
+.airportPanel__source {
+  margin-top: 5px;
+  color: var(--text-faint);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.airportToolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.airportSearch {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-faint);
+}
+
+.airportSearch:focus-within {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.airportSearch input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+}
+
+.airportSearch input::placeholder { color: var(--text-faint); }
+
+.airportList {
+  flex: 1;
+  overflow-y: auto;
+  border-block: 1px solid var(--stroke);
+}
+
+.airportRow {
+  display: grid;
+  grid-template-columns: 62px minmax(220px, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 13px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.airportRow__code {
+  font-family: var(--mono);
+  font-size: 19px;
+  color: var(--accent);
+  letter-spacing: 0.08em;
+}
+
+.airportRow__identity { min-width: 0; }
+.airportRow__identity strong,
+.airportRow__identity span { display: block; }
+.airportRow__identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.airportRow__identity span {
+  margin-top: 4px;
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+.airportRow__actions { display: flex; gap: 7px; }
+.airportRow__actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 11px;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.airportRow__actions button:hover { border-color: var(--stroke-strong); color: var(--text); }
+.airportRow__actions button[data-primary="true"] { border-color: var(--accent); color: var(--accent); }
+
+.airportPanel__source { padding-top: 12px; line-height: 1.5; }
+.airportPanel__error { color: var(--danger); }
+.airportPanel__empty {
+  min-height: 180px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  color: var(--text-faint);
+}
+
+/* ── Atomic airport transition ─────────────────────────────────────────── */
+
+.airportLoading {
+  position: absolute;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 50% 42%, rgba(23, 55, 74, 0.82), rgba(4, 7, 12, 0.96) 66%),
+    rgba(4, 7, 12, 0.94);
+  backdrop-filter: blur(18px);
+  animation: fadeIn 0.25s ease;
+}
+
+.airportLoading__panel {
+  width: min(92vw, 600px);
+  text-align: center;
+}
+
+.airportLoading__eyebrow {
+  color: var(--accent);
+  font-size: 10px;
+  letter-spacing: 0.36em;
+  text-transform: uppercase;
+}
+
+.airportLoading__code {
+  margin: 24px 0 4px;
+  font: 300 clamp(58px, 11vw, 104px)/0.9 var(--mono);
+  letter-spacing: 0.08em;
+  color: var(--text);
+}
+
+.airportLoading h1 {
+  margin: 14px auto 30px;
+  max-width: 32ch;
+  font-size: clamp(17px, 3vw, 25px);
+  font-weight: 300;
+  color: var(--text-dim);
+}
+
+.airportLoading__stage {
+  margin: 0 0 6px;
+  font-size: 13px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.airportLoading__detail {
+  min-height: 1.4em;
+  margin: 0 0 20px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.airportLoading__progress {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.airportLoading__progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), #8df2e7, var(--warm));
+  box-shadow: 0 0 22px var(--accent-glow);
+  transition: width 0.35s ease;
+}
+
+.airportLoading__percent {
+  margin-top: 8px;
+  text-align: right;
+  font: 11px var(--mono);
+  color: var(--text-faint);
+}
+
+.airportLoading__stages {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-top: 28px;
+}
+
+.airportLoading__stages > div {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding: 13px 6px;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  color: var(--text-faint);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.airportLoading__stages > div[data-done="true"] {
+  border-color: rgba(79, 214, 224, 0.38);
+  color: var(--accent);
+  background: rgba(79, 214, 224, 0.06);
+}
+
+@media (max-width: 720px) {
+  .airportToolbar { align-items: stretch; flex-direction: column; }
+  .airportSearch { width: 100%; }
+  .airportRow { grid-template-columns: 54px 1fr; }
+  .airportRow__actions { grid-column: 1 / -1; justify-content: flex-end; }
+}
+
+/* ── HUD ─────────────────────────────────────────────────────────────────── */
+
+.hud {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+  animation: fadeIn 0.6s ease;
+}
+
+.hud__corner {
+  position: absolute;
+  display: flex;
+  gap: 14px;
+  align-items: flex-end;
+}
+
+.hud__corner--bl {
+  left: 30px;
+  bottom: 30px;
+}
+
+.hud__corner--br {
+  right: 30px;
+  bottom: 30px;
+  align-items: flex-end;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hud__corner--tr {
+  right: 30px;
+  top: 26px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.readout__value {
+  font-size: 40px;
+  font-weight: 200;
+  line-height: 1;
+  letter-spacing: -0.01em;
+}
+
+.readout__unit {
+  font-size: 11px;
+  color: var(--text-faint);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  margin-top: 6px;
+}
+
+.readout--sm .readout__value {
+  font-size: 24px;
+}
+
+.hud__clock {
+  font-size: 22px;
+  font-weight: 200;
+  letter-spacing: 0.08em;
+}
+
+.hud__weather {
+  font-size: 11px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.hud__meta {
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+/* Always-on frame counter, graded against the 60 floor / 120 target. */
+.hud__fps {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+.hud__fps--good { color: #6ee7b7; }
+.hud__fps--ok { color: #fcd34d; }
+.hud__fps--poor { color: #fca5a5; }
+
+/* Heading ribbon */
+.compass {
+  position: absolute;
+  top: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(46vw, 460px);
+  height: 34px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+}
+
+.compass__strip {
+  display: flex;
+  position: absolute;
+  left: 50%;
+  top: 0;
+  height: 100%;
+  align-items: center;
+  will-change: transform;
+}
+
+.compass__tick {
+  width: 46px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.compass__tick[data-major="true"] {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.compass__needle {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 1px;
+  height: 12px;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+
+/* Throttle arc */
+.throttle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.throttle__track {
+  width: 130px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.throttle__fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #9ff5ea);
+  transition: width 0.1s linear;
+}
+
+.throttle__fill[data-boost="true"] {
+  background: linear-gradient(90deg, var(--warm), #ff8a5c);
+}
+
+.throttle__label {
+  font-size: 10.5px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+/* Attitude / state chips */
+.chips {
+  position: absolute;
+  bottom: 30px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+}
+
+.chip {
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  border: 1px solid var(--stroke);
+  background: rgba(10, 16, 24, 0.55);
+  backdrop-filter: blur(10px);
+  color: var(--text-dim);
+}
+
+.chip[data-tone="accent"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chip[data-tone="warm"] {
+  border-color: var(--warm);
+  color: var(--warm);
+}
+
+.chip[data-tone="danger"] {
+  border-color: var(--danger);
+  color: var(--danger);
+  animation: pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* Stunt toast */
+.stunt {
+  position: absolute;
+  top: 16%;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+  animation: stuntIn 0.45s cubic-bezier(0.2, 1.3, 0.4, 1);
+}
+
+.stunt__name {
+  font-size: clamp(26px, 4vw, 44px);
+  font-weight: 200;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: linear-gradient(96deg, var(--warm), #fff0d6 50%, var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.stunt__flavour {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  margin-top: 6px;
+}
+
+.stunt__points {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--warm);
+  letter-spacing: 0.2em;
+}
+
+@keyframes stuntIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* Landing grade + crash notice */
+
+.landingReport {
+  position: absolute;
+  top: 22%;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 15px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--accent);
+  animation: fadeIn 0.3s ease;
+}
+
+.crash {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  gap: 8px;
+  background: radial-gradient(circle at 50% 50%, rgba(60, 8, 8, 0.35), rgba(5, 4, 4, 0.82));
+  animation: fadeIn 0.5s ease;
+}
+
+.crash__title {
+  font-size: clamp(30px, 5vw, 54px);
+  font-weight: 200;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--danger);
+}
+
+.crash__sub {
+  font-size: 13px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+/* ── Touch controls ──────────────────────────────────────────────────────── */
+
+.touch {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  pointer-events: none;
+}
+
+.touch__stick {
+  position: absolute;
+  left: 26px;
+  bottom: 26px;
+  width: 128px;
+  height: 128px;
+  border-radius: 50%;
+  border: 1px solid var(--stroke);
+  background: rgba(10, 16, 24, 0.4);
+  backdrop-filter: blur(10px);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch__knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 48px;
+  height: 48px;
+  margin: -24px 0 0 -24px;
+  border-radius: 50%;
+  background: rgba(79, 214, 224, 0.35);
+  border: 1px solid var(--accent);
+}
+
+.touch__buttons {
+  position: absolute;
+  right: 26px;
+  bottom: 26px;
+  display: grid;
+  grid-template-columns: repeat(2, 64px);
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.touch__btn {
+  height: 56px;
+  border-radius: 16px;
+  border: 1px solid var(--stroke);
+  background: rgba(10, 16, 24, 0.5);
+  backdrop-filter: blur(10px);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  touch-action: none;
+}
+
+.touch__btn:active {
+  background: rgba(79, 214, 224, 0.25);
+  color: var(--text);
+}
+
+/* ── Error ───────────────────────────────────────────────────────────────── */
+
+.errorPanel {
+  position: absolute;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  padding: 40px;
+  background: var(--bg);
+}
+
+.errorPanel h1 {
+  font-weight: 300;
+  margin: 0;
+}
+
+.errorPanel p {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 13px;
+  max-width: 60ch;
+}
+
+/* ── Controls reference ──────────────────────────────────────────────────── */
+
+.keys {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.keys__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 13px;
+}
+
+kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--stroke);
+  min-width: 30px;
+  text-align: center;
+}
+
+@media (max-width: 720px) {
+  .hud__corner--bl,
+  .hud__corner--br {
+    bottom: 176px;
+  }
+
+  .hud__corner--bl {
+    left: 20px;
+  }
+
+  .hud__corner--br {
+    right: 20px;
+  }
+
+  .readout__value {
+    font-size: 28px;
+  }
+
+  .chips {
+    bottom: 150px;
+  }
+}
+
+/* Afterburner overlay on the throttle bar. */
+.throttle__track {
+  position: relative;
+}
+
+.throttle__reheat {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(90deg, var(--warm), #ff6a3c);
+  box-shadow: 0 0 10px rgba(255, 138, 92, 0.7);
+  transition: width 0.08s linear;
+}
