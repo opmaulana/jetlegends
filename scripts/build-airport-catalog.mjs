@@ -57,11 +57,13 @@ const airportRows = parseCsv(await readFile(airportsPath, "utf8"));
 const selected = new Map();
 for (const row of airportRows) {
   const iata = row.iata_code?.trim().toUpperCase();
-  if (!iata || iata.length !== 3 || row.type === "closed") continue;
+  if (row.type === "closed") continue;
+  const ident = row.ident?.trim().toUpperCase();
+  if (!ident) continue;
   selected.set(row.ident, {
     id: row.ident.toLowerCase(),
-    icao: (row.icao_code || row.gps_code || row.ident).toUpperCase(),
-    iata,
+    icao: (row.icao_code || row.gps_code || ident).toUpperCase(),
+    iata: iata?.length === 3 ? iata : "",
     name: row.name,
     type: row.type,
     municipality: row.municipality,
@@ -72,7 +74,7 @@ for (const row of airportRows) {
     longitude: compact(row.longitude_deg, 6),
     elevationM: metres(row.elevation_ft),
     scheduled: row.scheduled_service === "yes",
-    scenic: scenicIata.has(iata),
+    scenic: scenicIata.has(iata ?? ""),
     runways: []
   });
 }
@@ -113,7 +115,7 @@ const airports = [...selected.values()]
     Number(b.scenic) - Number(a.scenic) ||
     (typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9) ||
     Number(b.scheduled) - Number(a.scheduled) ||
-    a.iata.localeCompare(b.iata)
+    (a.iata || a.icao).localeCompare(b.iata || b.icao)
   );
 
 const output = {
@@ -126,5 +128,5 @@ const output = {
 const resolved = resolve(outputPath);
 await mkdir(resolve(resolved, ".."), { recursive: true });
 await writeFile(resolved, JSON.stringify(output));
-process.stdout.write(`Wrote ${airports.length} IATA airports to ${resolved}\n`);
+process.stdout.write(`Wrote ${airports.length} open runway-equipped airports to ${resolved}\n`);
 process.stdout.write(`Lukla: ${airports.find((airport) => airport.iata === "LUA")?.name ?? "missing"}\n`);

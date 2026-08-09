@@ -4,9 +4,10 @@ import type { QualityPreset } from "../../game/store";
 import type { WeatherSample } from "./WeatherTypes";
 
 const CLOUD_COUNT = 28;
-const FIELD_RADIUS = 16_000;
-const BASE_AGL = 1_500;
+const NEAR_FIELD_RADIUS = 16_000;
+const DEFAULT_BASE_AGL = 1_500;
 const NOISE_SIZE = 64;
+const EARTH_RADIUS_METRES = 6_378_137;
 
 const WHITE = new THREE.Color(0xffffff);
 const FAIR_SHADOW = new THREE.Color(0xb8c9dc);
@@ -17,8 +18,49 @@ interface CloudVolume {
   material: THREE.RawShaderMaterial;
   offset: THREE.Vector3;
   inverseRotation: THREE.Quaternion;
-  rank: number;
+  baseScale: THREE.Vector3;
+  bandRank: number;
+  band: CloudBand;
 }
+
+type CloudBand = "low" | "mid" | "high";
+
+const CLOUD_PROFILE: Record<CloudBand, {
+  baseOffset: number;
+  phaseForward: number;
+  phaseBack: number;
+  silverLining: number;
+  baseDarkening: number;
+  erosion: number;
+}> = {
+  // Cumulus / stratocumulus: cellular billows and a shaded flat base.
+  low: {
+    baseOffset: 0,
+    phaseForward: 0.6,
+    phaseBack: -0.2,
+    silverLining: 0.4,
+    baseDarkening: 0.35,
+    erosion: 0.35
+  },
+  // Altocumulus / altostratus: thinner, softer mid-level patches.
+  mid: {
+    baseOffset: 2_300,
+    phaseForward: 0.45,
+    phaseBack: -0.2,
+    silverLining: 0.28,
+    baseDarkening: 0.2,
+    erosion: 0.24
+  },
+  // Cirrus / cirrostratus: elongated ice-crystal wisps with strong forward scatter.
+  high: {
+    baseOffset: 6_200,
+    phaseForward: 0.78,
+    phaseBack: -0.12,
+    silverLining: 0.5,
+    baseDarkening: 0.05,
+    erosion: 0.5
+  }
+};
 
 const QUALITY: Record<QualityPreset, { count: number; steps: number }> = {
   low: { count: 8, steps: 18 },
@@ -27,8 +69,49 @@ const QUALITY: Record<QualityPreset, { count: number; steps: number }> = {
   ultra: { count: 24, steps: 44 }
 };
 
-export function cloudBaseRenderY(terrainElevationMSL: number, originAltitudeMSL: number): number {
-  return terrainElevationMSL + BASE_AGL - originAltitudeMSL;
+export function cloudBaseRenderY(
+  terrainElevationMSL: number,
+  originAltitudeMSL: number,
+  baseAGL = DEFAULT_BASE_AGL
+): number {
+  return terrainElevationMSL + baseAGL - originAltitudeMSL;
+}
+
+export function cloudBaseAGLForWeather(weather: WeatherSample): number {
+  const observed = weather.cloudBaseAGL;
+  if (Number.isFinite(observed)) return THREE.MathUtils.clamp(observed!, 80, 3_200);
+  const lowering = THREE.MathUtils.clamp(
+    weather.rainIntensity * 0.48 + weather.fogDensity * 1_100 + weather.cloudiness * 0.12,
+    0,
+    0.72
+  );
+  return THREE.MathUtils.lerp(DEFAULT_BASE_AGL, 620, lowering);
+}
+
+/** Highest materially occupied layer, used by the broad above-cloud deck. */
+export function cloudDeckTopMSL(weather: WeatherSample, terrainElevationMSL: number): number {
+  const base = terrainElevationMSL + cloudBaseAGLForWeather(weather);
+  const mid = weather.midCloudiness ?? weather.cloudiness * 0.45;
+  const high = weather.highCloudiness ?? weather.cloudiness * 0.3;
+  if (high > 0.16) return base + 7_200;
+  if (mid > 0.16) return base + 3_800;
+  return base + 1_550;
+}
+
+/** Footprint needed to keep the cloud sheet beneath an expanding high view. */
+export function cloudFieldRadiusForAltitude(cameraMSL: number, deckTopMSL: number): number {
+  const above = Math.max(0, cameraMSL - deckTopMSL);
+  const horizon = Math.sqrt(above * (2 * EARTH_RADIUS_METRES + above));
+  return THREE.MathUtils.clamp(horizon * 1.04, NEAR_FIELD_RADIUS, 3_200_000);
+}
+
+export function aboveWeatherDeckOpacity(
+  cameraMSL: number,
+  deckTopMSL: number,
+  coverage: number
+): number {
+  const emergence = THREE.MathUtils.smoothstep(cameraMSL - deckTopMSL, 80, 1_400);
+  return emergence * THREE.MathUtils.clamp(coverage, 0, 1);
 }
 
 /** Deterministic PRNG so the same weather field is built on every launch. */
@@ -49,7 +132,10 @@ function mulberry32(seed: number): () => number {
  * billows and internal holes.
  */
 function buildDensityTexture(): THREE.Data3DTexture {
-  const data = new Uint8Array(NOISE_SIZE ** 3);
+  // RGBA stores a reusable shape/detail/erosion volume as recommended by the
+  // procedural-clouds reference. It costs 1 MiB at 64³ and avoids evaluating
+  // multi-octave noise inside every ray step.
+  const data = new Uint8Array(NOISE_SIZE ** 3 * 4);
   const noise = new ImprovedNoise();
   let index = 0;
 
@@ -59,23 +145,39 @@ function buildDensityTexture(): THREE.Data3DTexture {
         const nx = (x + 0.5) / NOISE_SIZE - 0.5;
         const ny = (y + 0.5) / NOISE_SIZE - 0.5;
         const nz = (z + 0.5) / NOISE_SIZE - 0.5;
-        // A broad, slightly bottom-heavy cumulus envelope.
-        const radial = Math.hypot(nx * 1.05, ny * 1.35, nz * 1.05);
+        // ── Cumuliform envelope ───────────────────────────────────────────
+        // A plain ellipsoid makes every cloud the same ovoid, which is most of
+        // what reads as "cotton ball". Real cumulus is not radially symmetric:
+        // it has a nearly flat base where the air condenses at one altitude,
+        // and a turreted top where convection pushes lobes up to different
+        // heights. So the horizontal extent is modulated by a low-frequency
+        // noise (a lumpy plan-form rather than a circle) and the vertical
+        // profile is asymmetric — abrupt underneath, billowing above.
+        const plan = noise.noise(x * 0.038 + 71, 4.5, z * 0.038 - 39);
+        const planRadius = 0.92 + plan * 0.34;
+        const radial = Math.hypot((nx * 1.05) / planRadius, ny * 1.35, (nz * 1.05) / planRadius);
         const envelope = Math.max(0, 1 - radial * 2);
         const base = noise.noise(x * 0.055, y * 0.072, z * 0.055);
         const detail = noise.noise(x * 0.13 + 17, y * 0.16 + 9, z * 0.13 - 11);
         const fine = noise.noise(x * 0.29 - 5, y * 0.31 + 23, z * 0.29 + 7);
         const billow = THREE.MathUtils.clamp(0.58 + base * 0.3 + detail * 0.16 + fine * 0.07, 0, 1);
-        const verticalBuild = THREE.MathUtils.smoothstep(ny, -0.5, -0.28)
-          * (1 - THREE.MathUtils.smoothstep(ny, 0.24, 0.5));
-        data[index] = Math.round(255 * billow * envelope * envelope * verticalBuild);
+        // Turrets: the top surface is pushed up by the same broad noise, so
+        // lobes reach different heights instead of sharing one dome.
+        const turret = 0.24 + plan * 0.16 + detail * 0.08;
+        const verticalBuild = THREE.MathUtils.smoothstep(ny, -0.5, -0.34)
+          * (1 - THREE.MathUtils.smoothstep(ny, turret, turret + 0.26));
+        const offset = index * 4;
+        data[offset] = Math.round(255 * billow * envelope * envelope * verticalBuild);
+        data[offset + 1] = Math.round(255 * THREE.MathUtils.clamp(detail * 0.5 + 0.5, 0, 1));
+        data[offset + 2] = Math.round(255 * THREE.MathUtils.clamp(fine * 0.5 + 0.5, 0, 1));
+        data[offset + 3] = 255;
         index += 1;
       }
     }
   }
 
   const texture = new THREE.Data3DTexture(data, NOISE_SIZE, NOISE_SIZE, NOISE_SIZE);
-  texture.format = THREE.RedFormat;
+  texture.format = THREE.RGBAFormat;
   texture.type = THREE.UnsignedByteType;
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
@@ -130,6 +232,13 @@ const fragmentShader = /* glsl */ `
   uniform float uOpacity;
   uniform float uSteps;
   uniform float uFrame;
+  uniform float uPhaseForward;
+  uniform float uPhaseBack;
+  uniform float uSilverLining;
+  uniform float uBaseDarkening;
+  uniform float uErosion;
+  /** Domain-warp displacement, in volume units. Larger = more contorted. */
+  uniform float uWarp;
 
   out vec4 outColor;
 
@@ -154,8 +263,31 @@ const fragmentShader = /* glsl */ `
   }
 
   float densityAt(vec3 coordinate) {
-    float source = texture(uDensityMap, coordinate).r;
+    // ── Domain warp ─────────────────────────────────────────────────────────
+    // The single most effective thing that separates a cloud from a blob. The
+    // sample position is displaced by a low-frequency read of the same volume
+    // before the shape is read, which bends the envelope's contours into
+    // themselves: lobes lean and overhang, the silhouette stops being an
+    // ellipsoid with noise subtracted from it, and no two directions through
+    // the cloud look alike. One extra texture fetch buys all of it.
+    vec3 warpSample = texture(uDensityMap, coordinate * 0.42 + vec3(0.31, 0.17, 0.53)).gba;
+    vec3 warped = coordinate + (warpSample - 0.5) * uWarp;
+
+    vec4 noise = texture(uDensityMap, warped);
+    // Large Perlin billows minus high-frequency erosion: the edge breaks into
+    // cauliflower lobes without spending five FBM octaves per ray step. Both
+    // erosion bands bite a little harder than a plain subtraction would, so
+    // the boundary shreds instead of fading uniformly to nothing.
+    float erosion = max(0.0, noise.g - 0.44) * 0.42
+      + max(0.0, noise.b - 0.50) * 0.26;
+    float source = max(0.0, noise.r - erosion * uErosion);
     return smoothstep(uThreshold - uRange, uThreshold + uRange, source);
+  }
+
+  float henyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) /
+      (12.56636 * pow(max(0.001, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
   }
 
   void main() {
@@ -168,7 +300,9 @@ const fragmentShader = /* glsl */ `
     float jitter = hash12(gl_FragCoord.xy + uFrame) - 0.5;
     vec3 point = vOrigin + rayDirection * (bounds.x + jitter * stepSize);
     vec3 sunDirection = normalize(uSunDirection);
-    float forwardScatter = pow(max(dot(rayDirection, sunDirection), 0.0), 12.0);
+    float cosTheta = dot(-rayDirection, sunDirection);
+    float phase = henyeyGreenstein(cosTheta, uPhaseForward) * 0.7
+      + henyeyGreenstein(cosTheta, uPhaseBack) * 0.3;
 
     vec3 accumulated = vec3(0.0);
     float transmittance = 1.0;
@@ -185,11 +319,18 @@ const fragmentShader = /* glsl */ `
         float lightMass = densityAt(coordinate + sunDirection * 0.035)
           + densityAt(coordinate + sunDirection * 0.085) * 0.7;
         float directLight = exp(-lightMass * 1.9);
+        // Beer-powder lighting keeps thin edges luminous while thick cores
+        // absorb light. The two-lobe phase term adds the strong forward glow
+        // and softer backscatter characteristic of water/ice clouds.
+        float beer = exp(-lightMass * uExtinction * 0.14);
         float powder = 1.0 - exp(-density * 5.0);
-        float lighting = 0.22 + directLight * 0.72 + forwardScatter * powder * 0.45;
+        float silver = phase * powder * uSilverLining * 7.5;
+        float baseLift = mix(1.0 - uBaseDarkening, 1.0, smoothstep(0.08, 0.72, coordinate.y));
+        float lighting = (0.2 + directLight * beer * 0.68 + silver) * baseLift;
         vec3 sampleColor = mix(uShadowColor, uSunColor, clamp(lighting, 0.0, 1.15));
         sampleColor = mix(sampleColor, uAmbientColor, 0.12);
 
+        // Beer-Lambert extinction along the view ray.
         float sampleAlpha = 1.0 - exp(-density * uExtinction * stepSize);
         accumulated += transmittance * sampleAlpha * sampleColor;
         transmittance *= 1.0 - sampleAlpha;
@@ -209,6 +350,119 @@ const fragmentShader = /* glsl */ `
   }
 `;
 
+const deckVertexShader = /* glsl */ `
+  varying vec2 vUv;
+  uniform float uRadius;
+  void main() {
+    vUv = uv;
+    vec3 curvedPosition = position;
+    // The deck is tangent at the aircraft. Bow its distant vertices down to the
+    // same Earth curvature as Cesium so the cloud horizon follows the globe.
+    curvedPosition.z -= dot(position.xy, position.xy)
+      * uRadius * uRadius / (2.0 * 6378137.0);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(curvedPosition, 1.0);
+  }
+`;
+
+const deckFragmentShader = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform vec3 uLightColor;
+  uniform vec3 uShadowColor;
+  uniform vec2 uOffset;
+  uniform float uLowCoverage;
+  uniform float uMidCoverage;
+  uniform float uHighCoverage;
+  uniform float uOpacity;
+  uniform float uScale;
+  uniform float uSoftness;
+
+  float hash21(vec2 point) {
+    point = fract(point * vec2(123.34, 456.21));
+    point += dot(point, point + 45.32);
+    return fract(point.x * point.y);
+  }
+
+  float valueNoise(vec2 point) {
+    vec2 cell = floor(point);
+    vec2 fraction = fract(point);
+    fraction = fraction * fraction * (3.0 - 2.0 * fraction);
+    return mix(
+      mix(hash21(cell), hash21(cell + vec2(1.0, 0.0)), fraction.x),
+      mix(hash21(cell + vec2(0.0, 1.0)), hash21(cell + 1.0), fraction.x),
+      fraction.y
+    );
+  }
+
+  float fbm(vec2 point) {
+    float value = 0.0;
+    float amplitude = 0.55;
+    mat2 rotation = mat2(0.8, -0.6, 0.6, 0.8);
+    for (int octave = 0; octave < 4; octave += 1) {
+      value += valueNoise(point) * amplitude;
+      point = rotation * point * 2.03 + 13.7;
+      amplitude *= 0.5;
+    }
+    return value;
+  }
+
+  void main() {
+    vec2 centred = vUv - 0.5;
+    vec2 point = centred * uScale + uOffset;
+
+    // Low cumulus / stratocumulus: cellular towers with eroded cauliflower
+    // edges. Mid cloud: broader, softer sheets. High cirrus: stretched,
+    // filamentary ice patterns. One shader evaluates all three so the orbital
+    // view remains a single draw call even when live weather occupies every
+    // altitude band.
+    float lowBroad = fbm(point * 1.18);
+    float lowDetail = fbm(point * 3.15 - 9.3);
+    float lowDensity = lowBroad * 0.74 + lowDetail * 0.26;
+    float lowThreshold = mix(0.82, 0.49, uLowCoverage);
+    float lowCloud = smoothstep(
+      lowThreshold - uSoftness,
+      lowThreshold + uSoftness,
+      lowDensity
+    ) * smoothstep(0.01, 0.12, uLowCoverage);
+    lowCloud *= mix(0.5, 1.0, smoothstep(0.3, 0.82, lowDetail));
+
+    float midBroad = fbm(point * 0.54 + vec2(19.7, -8.1));
+    float midDetail = fbm(point * 1.22 - vec2(4.0, 23.0));
+    float midDensity = midBroad * 0.86 + midDetail * 0.14;
+    float midThreshold = mix(0.84, 0.47, uMidCoverage);
+    float midCloud = smoothstep(
+      midThreshold - uSoftness * 1.6,
+      midThreshold + uSoftness * 1.6,
+      midDensity
+    ) * smoothstep(0.01, 0.12, uMidCoverage) * 0.82;
+
+    vec2 cirrusPoint = vec2(point.x * 0.25 + point.y * 0.08, point.y * 2.7);
+    float highBroad = fbm(cirrusPoint + vec2(43.0, 11.0));
+    float highDetail = valueNoise(cirrusPoint * 3.4 - 7.0);
+    float highDensity = highBroad * smoothstep(0.26, 0.78, highDetail);
+    float highThreshold = mix(0.82, 0.42, uHighCoverage);
+    float highCloud = smoothstep(
+      highThreshold - uSoftness * 0.72,
+      highThreshold + uSoftness * 0.72,
+      highDensity
+    ) * smoothstep(0.01, 0.12, uHighCoverage) * 0.66;
+
+    float cloud = 1.0
+      - (1.0 - lowCloud) * (1.0 - midCloud) * (1.0 - highCloud);
+    float edge = 1.0 - smoothstep(0.42, 0.5, length(centred));
+    float alpha = cloud * edge * uOpacity;
+    if (alpha < 0.003) discard;
+    float lighting = smoothstep(
+      0.28,
+      0.9,
+      max(lowDensity * lowCloud, max(midDensity * midCloud, highDensity * highCloud))
+    );
+    vec3 color = mix(uShadowColor, uLightColor, lighting);
+    color += uLightColor * highCloud * 0.12;
+    gl_FragColor = vec4(color, alpha);
+  }
+`;
+
 /**
  * Raymarched volumetric cumulus field.
  *
@@ -221,8 +475,13 @@ const fragmentShader = /* glsl */ `
 export class CloudLayer {
   readonly mesh = new THREE.Group();
   private readonly geometry = new THREE.BoxGeometry(1, 1, 1);
+  private readonly deckGeometry = new THREE.PlaneGeometry(2, 2, 48, 48);
   private readonly densityTexture = buildDensityTexture();
   private readonly volumes: CloudVolume[] = [];
+  private readonly cloudDeckMaterial = this.createDeckMaterial();
+  private readonly fogDeckMaterial = this.createDeckMaterial();
+  private readonly cloudDeck = new THREE.Mesh(this.deckGeometry, this.cloudDeckMaterial);
+  private readonly fogDeck = new THREE.Mesh(this.deckGeometry, this.fogDeckMaterial);
   private readonly drift = new THREE.Vector3();
   private readonly litColor = new THREE.Color();
   private readonly shadowColor = new THREE.Color();
@@ -236,14 +495,45 @@ export class CloudLayer {
     this.quality = quality;
     this.mesh.name = "volumetric-cloud-layer";
     this.mesh.renderOrder = 5;
+    for (const [deck, order, name] of [
+      [this.fogDeck, 3, "live-weather-fog-deck"],
+      [this.cloudDeck, 4, "live-weather-cloud-deck"]
+    ] as const) {
+      deck.rotation.x = -Math.PI / 2;
+      deck.renderOrder = order;
+      deck.frustumCulled = false;
+      deck.visible = false;
+      deck.name = name;
+      this.mesh.add(deck);
+    }
     const random = mulberry32(0xc10d5);
+    const bandCounts: Record<CloudBand, number> = { low: 0, mid: 0, high: 0 };
+    const bandTotals: Record<CloudBand, number> = { low: 14, mid: 7, high: 7 };
 
     for (let index = 0; index < CLOUD_COUNT; index += 1) {
-      const material = this.createMaterial();
+      // Interleave bands so every quality preset retains low, mid and high
+      // structure instead of allocating its whole budget to the lowest deck.
+      const band: CloudBand = index % 4 === 1 ? "mid" : index % 4 === 3 ? "high" : "low";
+      const material = this.createMaterial(band);
       const cloud = new THREE.Mesh(this.geometry, material);
-      const width = 1_900 + random() * 2_000;
-      const depth = 1_500 + random() * 1_900;
-      const height = 800 + random() * 700;
+      const width = band === "high"
+        ? 7_000 + random() * 4_000
+        : band === "mid"
+          ? 3_500 + random() * 2_500
+          : 2_600 + random() * 2_200;
+      const depth = band === "high"
+        ? 750 + random() * 1_100
+        : band === "mid"
+          ? 2_200 + random() * 2_200
+          : 2_100 + random() * 2_200;
+      const height = band === "high"
+        ? 220 + random() * 280
+        : band === "mid"
+          ? 500 + random() * 600
+          : 900 + random() * 900;
+      const bandRank = bandCounts[band] / bandTotals[band];
+      const angle = bandRank * Math.PI * 2 + (random() - 0.5) * 0.42;
+      const radius = NEAR_FIELD_RADIUS * (0.16 + random() * 0.74);
       cloud.scale.set(width, height, depth);
       cloud.rotation.y = random() * Math.PI * 2;
       cloud.frustumCulled = true;
@@ -254,17 +544,21 @@ export class CloudLayer {
         mesh: cloud,
         material,
         offset: new THREE.Vector3(
-          (random() * 2 - 1) * FIELD_RADIUS,
-          random() * 600 + height * 0.5,
-          (random() * 2 - 1) * FIELD_RADIUS
+          Math.cos(angle) * radius,
+          CLOUD_PROFILE[band].baseOffset + random() * (band === "low" ? 600 : 900) + height * 0.5,
+          Math.sin(angle) * radius
         ),
         inverseRotation: cloud.quaternion.clone().invert(),
-        rank: index / CLOUD_COUNT
+        baseScale: cloud.scale.clone(),
+        bandRank,
+        band
       });
+      bandCounts[band] += 1;
     }
   }
 
-  private createMaterial(): THREE.RawShaderMaterial {
+  private createMaterial(band: CloudBand): THREE.RawShaderMaterial {
+    const profile = CLOUD_PROFILE[band];
     return new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
       transparent: true,
@@ -285,10 +579,39 @@ export class CloudLayer {
         uExtinction: { value: 7.5 },
         uOpacity: { value: 0 },
         uSteps: { value: QUALITY[this.quality].steps },
-        uFrame: { value: 0 }
+        uFrame: { value: 0 },
+        uPhaseForward: { value: profile.phaseForward },
+        uPhaseBack: { value: profile.phaseBack },
+        uSilverLining: { value: profile.silverLining },
+        uBaseDarkening: { value: profile.baseDarkening },
+        uErosion: { value: profile.erosion },
+        uWarp: { value: 0.14 }
       },
       vertexShader,
       fragmentShader
+    });
+  }
+
+  private createDeckMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uLightColor: { value: new THREE.Color(0xeaf4fa) },
+        uShadowColor: { value: new THREE.Color(0x8395a5) },
+        uOffset: { value: new THREE.Vector2() },
+        uLowCoverage: { value: 0.5 },
+        uMidCoverage: { value: 0.25 },
+        uHighCoverage: { value: 0.15 },
+        uOpacity: { value: 0 },
+        uScale: { value: 9 },
+        uSoftness: { value: 0.08 },
+        uRadius: { value: NEAR_FIELD_RADIUS }
+      },
+      vertexShader: deckVertexShader,
+      fragmentShader: deckFragmentShader
     });
   }
 
@@ -307,20 +630,44 @@ export class CloudLayer {
     horizonColor: THREE.Color,
     dayFactor: number,
     originAltitudeMSL = 0,
-    terrainElevationMSL = 0
+    terrainElevationMSL = 0,
+    cameraAltitudeMSL = originAltitudeMSL + cameraPosition.y,
+    fogTopMSL = terrainElevationMSL + 500,
+    latitude = 0,
+    longitude = 0
   ): void {
     this.elapsed += dt;
     this.frame = (this.frame + 1) % 4_096;
     this.drift.x += Math.cos(weather.windDirection) * weather.windSpeed * dt;
     this.drift.z += Math.sin(weather.windDirection) * weather.windSpeed * dt;
 
-    const targetBaseMSL = terrainElevationMSL + BASE_AGL;
+    // Clamp the terrain the deck is hung from.
+    //
+    // Nothing on the Three layer can be occluded by the Cesium globe — the two
+    // renderers deliberately share no depth buffer — so a cloud volume placed
+    // below the surface does not disappear behind the ground, it paints
+    // straight through it. When the terrain sample went bad (it reached
+    // −46,669 m while tiles were streaming) the whole deck sank underground and
+    // showed up as pale rectangles strewn across the runway and the bay. The
+    // sample is bounded at source now; this makes the failure unreachable from
+    // here as well, because the symptom is so much worse than a deck at
+    // slightly the wrong height.
+    const groundedMSL = THREE.MathUtils.clamp(terrainElevationMSL, -500, 9_000);
+    const targetBaseMSL = groundedMSL + cloudBaseAGLForWeather(weather);
     const jumped = Number.isFinite(this.cloudBaseMSL)
       && Math.abs(targetBaseMSL - this.cloudBaseMSL) > 1_500;
     this.cloudBaseMSL = !Number.isFinite(this.cloudBaseMSL) || jumped
       ? targetBaseMSL
       : THREE.MathUtils.lerp(this.cloudBaseMSL, targetBaseMSL, 1 - Math.exp(-0.08 * dt));
     const localBase = this.cloudBaseMSL - originAltitudeMSL;
+    const deckTopMSL = cloudDeckTopMSL(weather, groundedMSL);
+    const deckRadius = cloudFieldRadiusForAltitude(cameraAltitudeMSL, deckTopMSL);
+    const volumeRadius = THREE.MathUtils.clamp(
+      NEAR_FIELD_RADIUS + Math.max(0, cameraAltitudeMSL - deckTopMSL) * 1.45,
+      NEAR_FIELD_RADIUS,
+      72_000
+    );
+    const fieldScale = volumeRadius / NEAR_FIELD_RADIUS;
 
     const storminess = THREE.MathUtils.smoothstep(weather.cloudiness, 0.55, 0.95);
     this.litColor
@@ -333,28 +680,47 @@ export class CloudLayer {
       .lerp(STORM_SHADOW, storminess)
       .multiplyScalar(THREE.MathUtils.lerp(0.95, 0.58, storminess) * (0.4 + 0.6 * dayFactor));
 
-    const span = FIELD_RADIUS * 2;
+    const span = volumeRadius * 2;
     const qualityCount = QUALITY[this.quality].count;
+    const detailFade = 1 - THREE.MathUtils.smoothstep(
+      cameraAltitudeMSL - deckTopMSL,
+      18_000,
+      48_000
+    );
     for (let index = 0; index < this.volumes.length; index += 1) {
       const volume = this.volumes[index];
-      let relativeX = volume.offset.x + this.drift.x - cameraPosition.x;
-      let relativeZ = volume.offset.z + this.drift.z - cameraPosition.z;
+      let relativeX = volume.offset.x * fieldScale + this.drift.x - cameraPosition.x;
+      let relativeZ = volume.offset.z * fieldScale + this.drift.z - cameraPosition.z;
       relativeX -= span * Math.floor(relativeX / span + 0.5);
       relativeZ -= span * Math.floor(relativeZ / span + 0.5);
+      const horizontalScale = THREE.MathUtils.lerp(1, Math.min(4, fieldScale), 0.72);
+      volume.mesh.scale.set(
+        volume.baseScale.x * horizontalScale,
+        volume.baseScale.y,
+        volume.baseScale.z * horizontalScale
+      );
       volume.mesh.position.set(
         cameraPosition.x + relativeX,
         localBase + volume.offset.y,
         cameraPosition.z + relativeZ
       );
 
+      const bandCoverage = volume.band === "low"
+        ? weather.lowCloudiness ?? weather.cloudiness
+        : volume.band === "mid"
+          ? weather.midCloudiness ?? weather.cloudiness * 0.45
+          : weather.highCloudiness ?? weather.cloudiness * 0.3;
       const coverageFade = 1 - THREE.MathUtils.smoothstep(
-        volume.rank,
-        weather.cloudiness - 0.12,
-        weather.cloudiness
+        volume.bandRank,
+        bandCoverage - 0.12,
+        bandCoverage
       );
-      const edge = Math.max(Math.abs(relativeX), Math.abs(relativeZ)) / FIELD_RADIUS;
+      const edge = Math.max(Math.abs(relativeX), Math.abs(relativeZ)) / volumeRadius;
       const edgeFade = 1 - THREE.MathUtils.smoothstep(edge, 0.78, 1);
-      const opacity = coverageFade * edgeFade * THREE.MathUtils.lerp(0.68, 0.96, weather.cloudiness);
+      const opacity = coverageFade
+        * edgeFade
+        * detailFade
+        * THREE.MathUtils.lerp(0.62, 0.96, bandCoverage);
       volume.mesh.visible = index < qualityCount && opacity > 0.01;
       if (!volume.mesh.visible) continue;
 
@@ -372,8 +738,97 @@ export class CloudLayer {
       (uniforms.uAmbientColor.value as THREE.Color).copy(horizonColor);
       uniforms.uThreshold.value = THREE.MathUtils.lerp(0.275, 0.2, storminess);
       uniforms.uExtinction.value = THREE.MathUtils.lerp(6.6, 9.2, storminess);
+      // Convective air contorts the shape more, and each cloud in the field
+      // gets its own warp so a scattered sky is not one form repeated. The
+      // golden-ratio step keeps neighbouring instances visibly different
+      // without any of them drifting far from the weather's own character.
+      uniforms.uWarp.value = THREE.MathUtils.lerp(0.11, 0.2, storminess)
+        * (0.82 + ((index * 0.61803398875) % 1) * 0.36);
       uniforms.uOpacity.value = opacity;
       uniforms.uFrame.value = this.frame + index * 17;
+    }
+
+    this.updateBroadDecks(
+      weather,
+      cameraPosition,
+      cameraAltitudeMSL,
+      originAltitudeMSL,
+      deckTopMSL,
+      fogTopMSL,
+      deckRadius,
+      latitude,
+      longitude
+    );
+  }
+
+  /**
+   * Cheap, planet-scale sheets retain visible weather beneath a climbing
+   * aircraft after the nearby raymarched volumes become too small to cover the
+   * camera footprint. They use geographic phase, so floating-origin rebases do
+   * not make the satellite cloud pattern jump.
+   */
+  private updateBroadDecks(
+    weather: WeatherSample,
+    cameraPosition: THREE.Vector3,
+    cameraAltitudeMSL: number,
+    originAltitudeMSL: number,
+    cloudTopMSL: number,
+    fogTopMSL: number,
+    fieldRadius: number,
+    latitude: number,
+    longitude: number
+  ): void {
+    const low = weather.lowCloudiness ?? weather.cloudiness;
+    const mid = weather.midCloudiness ?? weather.cloudiness * 0.45;
+    const high = weather.highCloudiness ?? weather.cloudiness * 0.3;
+    const coverage = THREE.MathUtils.clamp(Math.max(weather.cloudiness, low, mid, high), 0, 1);
+    const cloudOpacity = aboveWeatherDeckOpacity(cameraAltitudeMSL, cloudTopMSL, coverage)
+      * THREE.MathUtils.lerp(0.46, 0.85, coverage);
+    this.cloudDeck.visible = cloudOpacity > 0.008;
+    if (this.cloudDeck.visible) {
+      this.cloudDeck.position.set(cameraPosition.x, cloudTopMSL - originAltitudeMSL, cameraPosition.z);
+      this.cloudDeck.scale.set(fieldRadius, fieldRadius, 1);
+      this.cloudDeckMaterial.uniforms.uLowCoverage.value = low;
+      this.cloudDeckMaterial.uniforms.uMidCoverage.value = mid;
+      this.cloudDeckMaterial.uniforms.uHighCoverage.value = high;
+      this.cloudDeckMaterial.uniforms.uOpacity.value = cloudOpacity;
+      this.cloudDeckMaterial.uniforms.uScale.value = THREE.MathUtils.lerp(7.5, 12, high);
+      this.cloudDeckMaterial.uniforms.uSoftness.value = THREE.MathUtils.lerp(0.035, 0.075, coverage);
+      this.cloudDeckMaterial.uniforms.uRadius.value = fieldRadius;
+      (this.cloudDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
+      (this.cloudDeckMaterial.uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor);
+      (this.cloudDeckMaterial.uniforms.uOffset.value as THREE.Vector2).set(
+        longitude * 0.19 + this.drift.x / 42_000,
+        latitude * 0.19 + this.drift.z / 42_000
+      );
+    }
+
+    const fogStrength = THREE.MathUtils.clamp(
+      weather.fogDensity * 2_100 + weather.rainIntensity * 0.18,
+      0,
+      1
+    );
+    const fogOpacity = aboveWeatherDeckOpacity(cameraAltitudeMSL, fogTopMSL, fogStrength)
+      * THREE.MathUtils.lerp(0.2, 0.52, fogStrength);
+    this.fogDeck.visible = fogOpacity > 0.008;
+    if (this.fogDeck.visible) {
+      const fogRadius = cloudFieldRadiusForAltitude(cameraAltitudeMSL, fogTopMSL);
+      this.fogDeck.position.set(cameraPosition.x, fogTopMSL - originAltitudeMSL, cameraPosition.z);
+      this.fogDeck.scale.set(fogRadius, fogRadius, 1);
+      this.fogDeckMaterial.uniforms.uLowCoverage.value = THREE.MathUtils.lerp(0.62, 0.94, fogStrength);
+      this.fogDeckMaterial.uniforms.uMidCoverage.value = 0;
+      this.fogDeckMaterial.uniforms.uHighCoverage.value = 0;
+      this.fogDeckMaterial.uniforms.uOpacity.value = fogOpacity;
+      this.fogDeckMaterial.uniforms.uScale.value = 5.2;
+      this.fogDeckMaterial.uniforms.uSoftness.value = 0.24;
+      this.fogDeckMaterial.uniforms.uRadius.value = fogRadius;
+      (this.fogDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
+      (this.fogDeckMaterial.uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor)
+        .lerp(this.litColor, 0.55);
+      (this.fogDeckMaterial.uniforms.uOffset.value as THREE.Vector2).set(
+        longitude * 0.11 + this.drift.x / 64_000,
+        latitude * 0.11 + this.drift.z / 64_000
+      );
     }
   }
 
@@ -387,7 +842,10 @@ export class CloudLayer {
   dispose(): void {
     this.mesh.clear();
     this.geometry.dispose();
+    this.deckGeometry.dispose();
     this.densityTexture.dispose();
+    this.cloudDeckMaterial.dispose();
+    this.fogDeckMaterial.dispose();
     for (const volume of this.volumes) volume.material.dispose();
   }
 }

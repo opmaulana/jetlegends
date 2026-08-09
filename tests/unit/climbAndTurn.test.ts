@@ -25,8 +25,8 @@ const neutral: FlightInput = {
 };
 
 const config: FlightConfig = {
-  assist: true,
-  autoLevel: true,
+  law: "assisted",
+  envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: false
 };
@@ -120,5 +120,45 @@ describe("rudder turn", () => {
 
     expect(THREE.MathUtils.radToDeg(bank)).toBeLessThan(4);
     expect(Math.abs(state.position.y - releaseAltitude)).toBeLessThan(180);
+  });
+});
+
+describe("flight-path stability with the stick centred", () => {
+  /** Nose elevation above the horizon, degrees. */
+  function pitchDegrees(state: FlightState): number {
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
+    return THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(forward.y, -1, 1)));
+  }
+
+  it("holds an established climb instead of steepening it on its own", () => {
+    // A load-factor law that commands a flat 1 g with the stick centred leaves
+    // a standing lift excess of W(1 - cos gamma) in any climb. That curves the
+    // trajectory upward, which increases gamma, which increases the excess: the
+    // aircraft flies itself to the tropopause with the pilot commanding
+    // nothing. Observed before the fix: 29 to 38 degrees of pitch and 26 000 ft
+    // in under a minute, hands off.
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+
+    // Establish a climb, then let go completely.
+    fly(state, { pitch: 0.6, throttle: 1 }, 3, dynamics);
+    const established = pitchDegrees(state);
+    expect(established).toBeGreaterThan(8);
+
+    fly(state, { throttle: 1 }, 45, dynamics);
+    // The climb is held, not abandoned and not steepened.
+    expect(Math.abs(pitchDegrees(state) - established)).toBeLessThan(6);
+    expect(state.verticalSpeed).toBeGreaterThan(0);
+  });
+
+  it("still holds level flight level", () => {
+    // The compensation must not cost the thing it is built on: at gamma = 0 the
+    // hold is cos(0) = 1, exactly as before.
+    const state = cruising();
+    const dynamics = new FlightDynamics();
+    const startAltitude = state.position.y;
+    fly(state, { throttle: 0.8 }, 30, dynamics);
+    expect(Math.abs(pitchDegrees(state))).toBeLessThan(8);
+    expect(Math.abs(state.position.y - startAltitude)).toBeLessThan(600);
   });
 });

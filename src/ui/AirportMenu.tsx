@@ -3,6 +3,7 @@ import { Compass, MapPin, PlaneTakeoff, Search, X } from "lucide-react";
 import {
   airportMatchesQuery,
   airportSearchRank,
+  countryDisplayName,
   loadAirportCatalog,
   type AirportCatalogEntry
 } from "../data/AirportCatalog";
@@ -11,7 +12,7 @@ import { useGameStore } from "../game/store";
 type Filter = "featured" | "major" | "all";
 
 function airportSubtitle(airport: AirportCatalogEntry): string {
-  const place = [airport.municipality, airport.country].filter(Boolean).join(", ");
+  const place = [airport.municipality, countryDisplayName(airport.country)].filter(Boolean).join(", ");
   const primary = airport.runways[0];
   return `${place} · ${Math.round(airport.elevationM).toLocaleString()} m · ${primary.id} · ${Math.round(primary.lengthM).toLocaleString()} m`;
 }
@@ -66,7 +67,7 @@ export function AirportMenu(): JSX.Element {
           <div>
             <h2 className="panel__title">World Airports</h2>
             <div className="airportPanel__count">
-              {airports.length ? `${airports.length.toLocaleString()} IATA airports · real runways` : "Loading global catalog…"}
+              {airports.length ? `${airports.length.toLocaleString()} global airports · real runways` : "Loading global catalog…"}
             </div>
           </div>
           <button className="panel__close" onClick={() => setPanel("none")} aria-label="Close">
@@ -81,7 +82,7 @@ export function AirportMenu(): JSX.Element {
               autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search IATA, ICAO, city or airport"
+              placeholder="Search any airport, ICAO/local code, city or country"
             />
           </label>
           <div className="segmented">
@@ -97,7 +98,7 @@ export function AirportMenu(): JSX.Element {
         <div className="airportList">
           {visible.map((airport) => (
             <article className="airportRow" key={airport.id}>
-              <div className="airportRow__code">{airport.iata}</div>
+              <div className="airportRow__code">{airport.iata || airport.icao}</div>
               <div className="airportRow__identity">
                 <strong>{airport.name}</strong>
                 <span>{airportSubtitle(airport)}</span>

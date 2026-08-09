@@ -35,6 +35,14 @@ export interface AirframeModel {
   dryThrust: number;
   /** Multiplier on dry thrust at full reheat. */
   afterburnerRatio: number;
+  /** Density-ratio exponent controlling altitude thrust lapse. */
+  thrustLapseExponent: number;
+  /** Inlet/ram recovery at high subsonic and supersonic speed. */
+  ramThrustGain: number;
+  /** Airframe-specific multiplier for the transonic wave-drag hump. */
+  waveDragScale: number;
+  /** Maximum integrated pitch-vectoring nozzle angle. */
+  thrustVectorDegrees: number;
   /** Zero-lift drag coefficient in the clean configuration. */
   cd0: number;
   /** Lift-curve slope, per radian, in the linear region. */
@@ -118,15 +126,19 @@ function aspectRatioFor(spec: AircraftSpec): number {
  */
 export function buildAirframe(spec: AircraftSpec): AirframeModel {
   const scale = Math.max(0.2, spec.scale);
+  const f22 = spec.id === "f-22-raptor";
   const wingLoading = wingLoadingFor(spec);
-  const aspectRatio = aspectRatioFor(spec);
 
   // Size the wing off the model's physical extent, then let wing loading fix
   // the mass. Doing it in this order keeps area and span consistent with the
   // mesh the player sees.
-  const wingArea = 26 * scale * scale;
-  const mass = wingArea * wingLoading;
-  const span = Math.sqrt(aspectRatio * wingArea);
+  // The F-22 is the sole active aircraft and has authoritative published
+  // dimensions. Other catalogue entries retain the coherent class derivation
+  // for tests/future reactivation.
+  const wingArea = f22 ? 78.04 : 26 * scale * scale;
+  const mass = f22 ? 19_700 : wingArea * wingLoading;
+  const span = f22 ? 13.6 : Math.sqrt(aspectRatioFor(spec) * wingArea);
+  const aspectRatio = span * span / wingArea;
   const chord = wingArea / span;
 
   // A slender-body approximation: roll is cheap because mass sits close to the
@@ -139,7 +151,9 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     referenceInertia * 0.42 // roll, about the longitudinal axis
   );
 
-  const supersonic = spec.speed >= 1_200;
+  // `spec.speed` is metres/second. The previous 1,200 threshold accidentally
+  // classified every fighter as subsonic and disabled swept-wing/reheat data.
+  const supersonic = spec.speed >= 300;
   const swept = supersonic || hasAircraftTag(spec, "bomber");
 
   // Thrust from the quoted acceleration rating, held inside a believable
@@ -153,7 +167,7 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
   // Swept wings trade lift-curve slope for drag rise resistance: shallower
   // lift response, higher stall alpha, much later wave drag.
   const clAlpha = swept ? 3.6 : 5.2;
-  const stallAlpha = swept ? 0.38 : 0.28;
+  const stallAlpha = f22 ? 0.52 : swept ? 0.38 : 0.28;
 
   // Stall speed follows from wing loading and maximum lift, which is what makes
   // approach speeds differ between an airliner and a trainer without either
@@ -170,14 +184,23 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     span,
     chord,
     aspectRatio,
-    oswald: swept ? 0.72 : 0.82,
-    dryThrust: mass * GRAVITY * thrustToWeight,
-    afterburnerRatio: supersonic ? 2.35 : 1.5,
-    cd0: hasAircraftTag(spec, "stealth") ? 0.019 : swept ? 0.022 : 0.026,
+    oswald: f22 ? 0.74 : swept ? 0.72 : 0.82,
+    // Two F119s: public 35,000-lbf class each in reheat. Dry thrust is tuned to
+    // the documented >Mach 1.5 supercruise envelope, not an arcade boost.
+    dryThrust: f22 ? 232_000 : mass * GRAVITY * thrustToWeight,
+    afterburnerRatio: f22 ? 311_380 / 232_000 : supersonic ? 2.35 : 1.5,
+    thrustLapseExponent: f22 ? 0.42 : 0.7,
+    // Efficient F-22 inlets recover part of the high-altitude lapse as ram
+    // pressure rises. Static thrust remains the published 35,000-lbf class;
+    // this only shapes installed thrust once the aircraft is already moving.
+    ramThrustGain: f22 ? 0.42 : supersonic ? 0.08 : 0,
+    waveDragScale: f22 ? 0.4 : 1,
+    thrustVectorDegrees: f22 ? 20 : 0,
+    cd0: f22 ? 0.0135 : hasAircraftTag(spec, "stealth") ? 0.019 : swept ? 0.022 : 0.026,
     clAlpha,
     cl0: cl0For(spec),
     stallAlpha,
-    machCritical: swept ? 0.88 : 0.74,
+    machCritical: f22 ? 0.92 : swept ? 0.88 : 0.74,
 
     // ── Stability derivatives ────────────────────────────────────────────────
     // Signs here are the whole personality of the aeroplane. Negative `cmAlpha`
@@ -186,7 +209,7 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     // settling, which is exactly what "not stable enough" describes.
     cmAlpha: -0.62,
     cmQ: -14.0,
-    cmElevator: 1.45,
+    cmElevator: f22 ? 1.62 : 1.45,
 
     clBeta: -0.11,
     clP: -0.52,
@@ -200,6 +223,25 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     cyBeta: -0.72,
     stallSpeed
   };
+}
+
+const airframeCache = new Map<string, AirframeModel>();
+
+/**
+ * `buildAirframe`, memoised per spec.
+ *
+ * The derivation is not cheap, and — more importantly — the gear layout and any
+ * other per-airframe data are cached against the returned object's identity. A
+ * single shared instance per spec keeps the visual model and the physics
+ * agreeing on one set of dimensions rather than two equal-but-separate copies.
+ */
+export function airframeFor(spec: AircraftSpec): AirframeModel {
+  let airframe = airframeCache.get(spec.id);
+  if (!airframe) {
+    airframe = buildAirframe(spec);
+    airframeCache.set(spec.id, airframe);
+  }
+  return airframe;
 }
 
 /** Cambered wings carry a little lift at zero alpha; symmetric ones do not. */

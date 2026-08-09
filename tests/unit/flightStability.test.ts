@@ -26,8 +26,8 @@ const neutral: FlightInput = {
 };
 
 const config: FlightConfig = {
-  assist: true,
-  autoLevel: true,
+  law: "assisted",
+  envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: false
 };
@@ -133,7 +133,10 @@ describe("hands-off stability", () => {
     for (let i = 0; i < 60 * 20; i += 1) {
       dynamics.update(state, spec, neutral, config, NO_WIND, 0, DT);
     }
-    // Eased back to roughly the edge of the hold band, not left on its side.
-    expect(Math.abs(bankOf(state))).toBeLessThan(0.75);
+    // Eased back to roughly the edge of the hold band (~55°), not left on its
+    // side. It must not snap to wings level either — a turn you were left in is
+    // a turn you keep.
+    expect(Math.abs(bankOf(state))).toBeLessThan(1.05);
+    expect(Math.abs(bankOf(state))).toBeGreaterThan(0.6);
   });
 });

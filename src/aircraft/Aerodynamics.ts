@@ -82,18 +82,28 @@ export function dragCoefficient(
 
   const induced = (cl * cl) / (Math.PI * airframe.aspectRatio * airframe.oswald);
 
-  // Transonic wave drag. The rise is sharp just past the critical Mach number
-  // and then eases off supersonically, which is the classic drag "hump" that
-  // makes the first push through Mach 1 the expensive part.
+  // ── Transonic wave drag ─────────────────────────────────────────────────
+  // The rise is sharp just past the critical Mach number and then eases off
+  // supersonically: the classic drag "hump" that makes the first push through
+  // Mach 1 the expensive part.
+  //
+  // The peak used to reach roughly four times the subsonic drag and decay only
+  // weakly, which put the low-altitude thrust/drag equilibrium *exactly* at
+  // Mach 1 — the aircraft could sit at 0.99 with the burner lit and never get
+  // through. That is wrong for an area-ruled supersonic fighter twice over:
+  // the hump is too tall, and past its peak a shaped supersonic airframe
+  // recovers far more than this allowed. Lower peak, stronger post-peak
+  // relief, so the barrier is a real obstacle that costs energy to cross
+  // rather than a wall, and Mach 2 is reachable with height to work in.
   const over = mach - airframe.machCritical;
-  const wave = over <= 0
-    ? 0
-    : 0.028 + 0.09 * Math.min(1, over / 0.22) - 0.035 * Math.max(0, Math.min(1, (mach - 1.25) / 0.9));
+  const peak = over <= 0 ? 0 : 0.020 + 0.055 * Math.min(1, over / 0.18);
+  const supersonicRelief = 1 - 0.45 * THREE.MathUtils.smoothstep(mach, 1.2, 2.0);
+  const wave = peak * supersonicRelief;
 
   // Separated flow past the stall is enormously draggy.
   const separation = Math.max(0, Math.abs(alpha) - airframe.stallAlpha) * 1.35;
 
-  return parasite + induced + wave + separation;
+  return parasite + induced + wave * airframe.waveDragScale + separation;
 }
 
 /**
@@ -169,9 +179,19 @@ export function availableThrust(
   airframe: AirframeModel,
   throttle: number,
   afterburner: number,
-  densityRatio: number
+  densityRatio: number,
+  mach = 0
 ): number {
-  const lapse = Math.pow(THREE.MathUtils.clamp(densityRatio, 0, 1), 0.7);
+  const lapse = Math.pow(
+    THREE.MathUtils.clamp(densityRatio, 0, 1),
+    airframe.thrustLapseExponent
+  );
   const reheat = 1 + (airframe.afterburnerRatio - 1) * afterburner;
-  return airframe.dryThrust * lapse * THREE.MathUtils.clamp(throttle, 0, 1) * reheat;
+  const ramRecovery = 1 + airframe.ramThrustGain
+    * THREE.MathUtils.smoothstep(mach, 0.45, 1.8);
+  return airframe.dryThrust
+    * lapse
+    * ramRecovery
+    * THREE.MathUtils.clamp(throttle, 0, 1)
+    * reheat;
 }

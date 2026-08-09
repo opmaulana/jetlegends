@@ -15,6 +15,7 @@ describe("WGS84 Planetary Curvature Verification", () => {
     expect(farPlaneForAltitude(0)).toBe(30_000);
     expect(farPlaneForAltitude(40_000)).toBeGreaterThan(800_000);
     expect(farPlaneForAltitude(400_000)).toBeGreaterThan(2_000_000);
+    expect(farPlaneForAltitude(1_000_000)).toBeGreaterThan(3_000_000);
   });
   it("proves divergence of local Up vectors with increasing distance", () => {
     // Normal to ellipsoid at JFK

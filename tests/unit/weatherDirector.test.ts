@@ -16,7 +16,7 @@ describe("WeatherDirector", () => {
   it("keeps wind finite and bounded over a long session", () => {
     const director = new WeatherDirector("fair", seededRandom(12345));
 
-    // Twenty minutes of simulated flight, through many weather transitions.
+    // Twenty minutes of simulated flight with one stable observation.
     for (let i = 0; i < 60 * 60 * 20; i += 1) {
       director.update(DT);
 
@@ -40,17 +40,33 @@ describe("WeatherDirector", () => {
     }
   });
 
-  it("still produces a varying wind rather than a constant", () => {
+  it("does not invent a random wind when no observation changes", () => {
     const director = new WeatherDirector("cloudy", seededRandom(7));
-    const samples: number[] = [];
     for (let i = 0; i < 60 * 120; i += 1) {
       director.update(DT);
-      if (i % 600 === 0) samples.push(director.current.windSpeed);
     }
-    // Gusts and changing prevailing strength should move it around.
-    const min = Math.min(...samples);
-    const max = Math.max(...samples);
-    expect(max - min).toBeGreaterThan(0.5);
+    expect(director.current.windSpeed).toBe(14);
+    expect(director.current.windDirection).toBe(3.1);
+  });
+
+  it("smoothly adopts a real observation", () => {
+    const director = new WeatherDirector("clear", seededRandom(2));
+    director.setObservation({
+      label: "Live · Overcast",
+      cloudiness: 0.9,
+      rainIntensity: 0.2,
+      fogDensity: 0.0001,
+      turbidity: 8,
+      windSpeed: 12,
+      windDirection: 1.2,
+      windGust: 18,
+      lightning: 0,
+      turbulence: 0.3
+    });
+    for (let i = 0; i < 60 * 13; i += 1) director.update(DT);
+    expect(director.label).toBe("Live · Overcast");
+    expect(director.current.cloudiness).toBeCloseTo(0.9, 4);
+    expect(director.current.windDirection).toBeCloseTo(1.2, 4);
   });
 
   it("reports a readable wind label", () => {

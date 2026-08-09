@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useGameStore } from "../game/store";
+import { WorldMiniMap } from "./WorldMiniMap";
 
 /** Compass letters every 45°, numbers in between. */
 function tickLabel(degrees: number): string {
@@ -73,6 +74,7 @@ function StuntToast(): JSX.Element | null {
 export function Hud(): JSX.Element | null {
   const phase = useGameStore((state) => state.phase);
   const hud = useGameStore((state) => state.hud);
+  const training = useGameStore((state) => state.training);
   const [showFps, setShowFps] = useState(false);
 
   // F3 toggles the performance readout, the way most games do it.
@@ -101,9 +103,12 @@ export function Hud(): JSX.Element | null {
     <div className="hud">
       <Compass heading={hud.heading} />
 
+      <WorldMiniMap hud={hud} />
+
       <div className="hud__corner hud__corner--tr">
         <div className="hud__clock">{hud.clock}</div>
         <div className="hud__weather">{hud.weatherLabel}</div>
+        <div className="hud__location">{hud.locationLabel}</div>
         <div className="hud__meta">Wind {hud.windLabel}</div>
         <div className="hud__meta">
           {hud.latFormatted} · {hud.lonFormatted}
@@ -144,7 +149,7 @@ export function Hud(): JSX.Element | null {
         </div>
         <div className="readout readout--sm">
           <div className="readout__value">{feet.toLocaleString()}</div>
-          <div className="readout__unit">Feet MSL</div>
+          <div className="readout__unit">Feet AGL</div>
         </div>
         <div className="readout readout--sm">
           <div className="readout__value">M {hud.mach.toFixed(2)}</div>
@@ -173,10 +178,17 @@ export function Hud(): JSX.Element | null {
               style={{ width: `${Math.round(hud.afterburner * 100)}%` }}
             />
           </div>
+          {/* A number as well as the bar: W/S move the lever, and without a
+              readout there was no confirmation the key had done anything. */}
+          <span className="throttle__value">
+            {Math.round(hud.throttle * 100)}%
+            {hud.afterburner > 0.02 ? ` · AB ${Math.round(hud.afterburner * 100)}%` : ""}
+          </span>
         </div>
       </div>
 
       <div className="chips">
+        {hud.zenActive ? <span className="chip" data-tone="accent">Zen AP · controls locked</span> : null}
         <span className="chip" data-tone="accent">{hud.atmosphericRegime}</span>
         <span className="chip">{hud.gForce.toFixed(1)} G</span>
         <span className="chip">α {Math.round(hud.alpha)}°</span>
@@ -206,6 +218,31 @@ export function Hud(): JSX.Element | null {
           </span>
         ) : null}
       </div>
+
+      {hud.zenActive ? (
+        <aside className="zenStatus" aria-live="polite">
+          <div className="zenStatus__top">
+            <strong>Zen · {hud.zenPhase}</strong>
+            <span>{Math.round(hud.zenProgress * 100)}%</span>
+          </div>
+          <p>{hud.zenMessage}</p>
+        </aside>
+      ) : null}
+
+      {training.active ? (
+        <aside className="zenStatus trainingStatus" aria-live="polite">
+          <div className="zenStatus__top">
+            <strong>
+              Instructor · {training.phase === "practice"
+                ? `step ${training.stepIndex + 1}/${training.stepCount}`
+                : training.phase}
+            </strong>
+            <span>{Math.round(training.progress * 100)}%</span>
+          </div>
+          <p>{training.instruction}</p>
+          {training.hint ? <p className="trainingStatus__hint">{training.hint}</p> : null}
+        </aside>
+      ) : null}
 
       {hud.landingReport ? (
         <div className="landingReport">{hud.landingReport}</div>

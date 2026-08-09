@@ -158,6 +158,23 @@ describe("thrust", () => {
   });
 });
 
+describe("F-22 published reference envelope", () => {
+  const f22 = buildAirframe(getAircraftById("f-22-raptor"));
+
+  it("uses the real airframe dimensions and twin-engine thrust class", () => {
+    expect(f22.span).toBeCloseTo(13.6, 1);
+    expect(f22.wingArea).toBeCloseTo(78.04, 1);
+    expect(f22.mass).toBeCloseTo(19_700, -2);
+    expect(availableThrust(f22, 1, 1, 1)).toBeCloseTo(311_380, -2);
+  });
+
+  it("includes the F119 integrated pitch-vectoring envelope", () => {
+    expect(f22.thrustVectorDegrees).toBe(20);
+    expect(f22.ramThrustGain).toBeGreaterThan(0.2);
+    expect(f22.waveDragScale).toBeLessThan(0.7);
+  });
+});
+
 describe("fixed-step clock", () => {
   it("keeps total simulated time in step with wall time", () => {
     const clock = new FixedStepClock();

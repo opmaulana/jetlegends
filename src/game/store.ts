@@ -1,26 +1,136 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { aircraft } from "../data/aircraft";
+import { getAircraftById } from "../data/aircraft";
 import { SAVE_KEY } from "../utils/constants";
 import type { AirportCatalogEntry } from "../data/AirportCatalog";
+import type { CesiumWorldSource } from "../cesium/CesiumWorldSource";
+import type { ControlLawMode } from "../aircraft/FlyByWire";
+import type { TerrainContour } from "../ui/RegionalTerrainMap";
+import type { TrainingLessonId, TrainingPhase } from "./TrainingDirector";
 
 export type QualityPreset = "low" | "medium" | "high" | "ultra";
-export type UiPanel = "none" | "hangar" | "airports" | "settings" | "controls";
+export type UiPanel = "none" | "airports" | "settings" | "controls" | "zen" | "training";
 export type GamePhase = "menu" | "flying";
 
-/** "auto" lets the weather director roam; anything else pins a preset. */
-export type WeatherChoice = "auto" | "clear" | "fair" | "cloudy" | "mist" | "rain" | "storm";
+export type ZenFlightMode = "airport" | "overfly";
+export type ZenFlightPhase =
+  | "idle"
+  | "takeoff"
+  /** The opener: a low, fast pass through the departure city on the burner. */
+  | "flyby"
+  | "climb"
+  | "cruise"
+  | "showcase"
+  | "approach"
+  | "landing"
+  | "sightseeing"
+  | "parked";
+
+export interface ZenTarget {
+  mode: ZenFlightMode;
+  name: string;
+  country: string;
+  latitude: number;
+  longitude: number;
+  airport?: AirportCatalogEntry;
+}
+
+export interface ZenFlightState {
+  active: boolean;
+  phase: ZenFlightPhase;
+  target: ZenTarget | null;
+  progress: number;
+  message: string;
+}
+
+/**
+ * The law that is actually flying, from the master switch and the selector.
+ *
+ * One place, so the flight model, the HUD chip and the telemetry panel can
+ * never disagree about which law is live. The master switch wins: Direct is
+ * Direct however the selector happens to be set.
+ */
+export function effectiveControlLaw(
+  settings: Pick<GameSettings, "flyByWire" | "controlLaw">
+): ControlLawMode {
+  if (!settings.flyByWire) return "direct";
+  // Selecting Direct in the law picker is the same statement as turning the
+  // master switch off, so it is honoured rather than silently downgraded.
+  return settings.controlLaw;
+}
+
+/**
+ * One nearby real aircraft, as the minimap needs it.
+ *
+ * A flattened copy rather than the live traffic entity: the store is React
+ * state, and handing it objects the game loop keeps mutating would render
+ * whatever the values happened to be at paint time.
+ */
+export interface MiniMapTraffic {
+  id: string;
+  callsign: string;
+  latitude: number;
+  longitude: number;
+  headingDeg: number;
+  altitudeMeters: number;
+  onGround: boolean;
+  /** Recent ground track as [lat, lon] pairs — drawn on the map, never in 3D. */
+  track: number[][];
+}
+
+/** Live flight-school state mirrored from the TrainingDirector for the HUD. */
+export interface TrainingUiState {
+  active: boolean;
+  lesson: TrainingLessonId | null;
+  phase: TrainingPhase;
+  stepIndex: number;
+  stepCount: number;
+  instruction: string;
+  hint: string;
+  progress: number;
+  passed: boolean | null;
+  score: number;
+}
+
+/** Weather always follows the current observation at the aircraft. */
+export type WeatherChoice = "auto";
 
 export interface GameSettings {
+  /** Visual Earth source selected on the launch screen. */
+  worldSource: CesiumWorldSource;
   quality: QualityPreset;
   volume: number;
   muted: boolean;
-  /** Fly-by-wire envelope protection. */
-  assist: boolean;
-  autoLevel: boolean;
+  /**
+   * The master assist switch.
+   *
+   * On, the fly-by-wire interprets the stick and the protections are live.
+   * Off, the stick goes to the control surfaces essentially raw — full manual,
+   * the whole envelope and every way out of it. This is the choice most
+   * players actually want to make; `controlLaw` below only picks *which* law
+   * runs while it is on.
+   */
+  flyByWire: boolean;
+  /**
+   * Which fly-by-wire law interprets the stick while `flyByWire` is on. One
+   * flight model underneath; see `FlyByWire` for what actually differs.
+   * Ignored when the master switch is off — that is always Direct.
+   */
+  controlLaw: ControlLawMode;
+  /** Fly the aircraft with the mouse as a virtual stick instead of free-look. */
+  mouseFlight: boolean;
+  /** Show the development control/exhaust telemetry panel. */
+  devTelemetry: boolean;
+  /**
+   * Envelope protection on the roll axis: hold the aircraft inside its bank
+   * limit and ease a steep bank back to the hold band when the stick is centred.
+   */
+  envelopeProtection: boolean;
   infiniteFuel: boolean;
   /** When off, a bad arrival bounces instead of wrecking the aircraft. */
   crashesEnabled: boolean;
+  /** Stream real-world aircraft from the live traffic provider. */
+  liveTraffic: boolean;
   /** Start each flight on the runway rather than already airborne. */
   startOnRunway: boolean;
   shadows: boolean;
@@ -54,6 +164,8 @@ export interface HudSnapshot {
   alpha: number;
   stalled: boolean;
   directLaw: boolean;
+  /** Which law is flying right now, including a momentary Shift override. */
+  controlLaw: ControlLawMode;
   gearDown: boolean;
   landed: boolean;
   boost: boolean;
@@ -87,8 +199,70 @@ export interface HudSnapshot {
   reentryGlow: number;
   navDestination: string;
   navDistanceNM: number;
+  navBearing: number;
   localizerDev: number;
   glideslopeDev: number;
+  /** Human-readable nearest real place and country. */
+  locationLabel: string;
+  latitude: number;
+  longitude: number;
+  destinationLatitude: number;
+  destinationLongitude: number;
+  routeStartLatitude: number;
+  routeStartLongitude: number;
+  /** Vector contours sampled from the active Cesium/Google terrain surface. */
+  mapTerrainContours: TerrainContour[];
+  mapRadiusMeters: number;
+  mapElevationMin: number;
+  mapElevationMax: number;
+  mapSourceLabel: string;
+  zenActive: boolean;
+  zenPhase: ZenFlightPhase;
+  zenProgress: number;
+  zenMessage: string;
+  /** Nearby live traffic, nearest first, already bounded for readability. */
+  traffic: MiniMapTraffic[];
+}
+
+/**
+ * Everything the development telemetry panel shows.
+ *
+ * Published only while the panel is open: it is a per-frame snapshot of the
+ * whole control chain, and pushing it through a React store when nobody is
+ * looking at it would be a pointless re-render every frame.
+ */
+export interface DevTelemetry {
+  raw: { pitch: number; roll: number; yaw: number };
+  filtered: { pitch: number; roll: number; yaw: number };
+  command: { pitch: number; roll: number; yaw: number };
+  law: ControlLawMode;
+  rollRateCommand: number;
+  rollRate: number;
+  bankReference: number;
+  bank: number;
+  pitchDemand: number;
+  cStar: number;
+  loadFactor: number;
+  pitchRate: number;
+  alpha: number;
+  beta: number;
+  elevator: number;
+  aileron: number;
+  rudder: number;
+  autoTrim: number;
+  alphaProtection: number;
+  gProtection: number;
+  /** How much of the commanded roll rate the bank limiter is holding back. */
+  bankProtection: number;
+  departure: number;
+  /** Degrees the chase camera's frame is currently lagging the airframe. */
+  cameraLagDegrees: number;
+  /** Exhaust state, so plume tuning can be judged against real engine numbers. */
+  throttle: number;
+  afterburner: number;
+  plumeLength: number;
+  smokeParticles: number;
+  heatIntensity: number;
 }
 
 export interface StuntToast {
@@ -109,11 +283,22 @@ export interface AirportLoadingState {
 
 interface GameState {
   phase: GamePhase;
-  selectedAircraftId: string;
   paused: boolean;
   panel: UiPanel;
   hud: HudSnapshot;
   settings: GameSettings;
+  worldSourceStatus: {
+    requested: CesiumWorldSource;
+    active: CesiumWorldSource;
+    state: "loading" | "ready" | "fallback";
+    detail: string;
+  };
+  telemetry: DevTelemetry | null;
+  /**
+   * Flights started, ever. The onboarding legend and the coaching hints use it
+   * to stop for good once the player is no longer a first-time pilot.
+   */
+  flightsFlown: number;
   stunt: StuntToast | null;
   stuntPoints: number;
   /** Names of stunts pulled off at least once, for the flight journal. */
@@ -124,21 +309,32 @@ interface GameState {
     airport: AirportCatalogEntry;
   } | null;
   airportLoading: AirportLoadingState;
+  zenFlight: ZenFlightState;
+  zenCommand: { nonce: number; target: ZenTarget } | null;
+  training: TrainingUiState;
+  trainingCommand: { nonce: number; lesson: TrainingLessonId } | null;
 
   startFlight: () => void;
   returnToMenu: () => void;
-  setSelectedAircraft: (id: string) => void;
   setPaused: (paused: boolean) => void;
   togglePause: () => void;
   setPanel: (panel: UiPanel) => void;
   updateHud: (hud: Partial<HudSnapshot>) => void;
+  setTelemetry: (telemetry: DevTelemetry | null) => void;
   updateSettings: (settings: Partial<GameSettings>) => void;
+  setWorldSourceStatus: (status: Partial<GameState["worldSourceStatus"]>) => void;
   awardStunt: (name: string, flavour: string, points: number) => void;
   clearStunt: () => void;
   resetProgress: () => void;
   requestAirportAction: (kind: "takeoff" | "destination", airport: AirportCatalogEntry) => void;
   updateAirportLoading: (loading: Partial<AirportLoadingState>) => void;
   finishAirportLoading: () => void;
+  startZenFlight: (target: ZenTarget) => void;
+  updateZenFlight: (state: Partial<ZenFlightState>) => void;
+  stopZenFlight: () => void;
+  startTraining: (lesson: TrainingLessonId) => void;
+  updateTraining: (state: Partial<TrainingUiState>) => void;
+  stopTraining: () => void;
 }
 
 const defaultHud: HudSnapshot = {
@@ -155,6 +351,7 @@ const defaultHud: HudSnapshot = {
   alpha: 0,
   stalled: false,
   directLaw: false,
+  controlLaw: "assisted",
   gearDown: true,
   landed: true,
   boost: false,
@@ -172,7 +369,7 @@ const defaultHud: HudSnapshot = {
   clock: "07:40",
   weatherLabel: "Clear",
   windLabel: "000° / 0 kt",
-  aircraftName: aircraft[0].displayName,
+  aircraftName: getAircraftById("f-22-raptor").displayName,
   cameraMode: "Chase",
   latFormatted: "40°38'28.7\" N",
   lonFormatted: "73°46'41.2\" W",
@@ -182,18 +379,44 @@ const defaultHud: HudSnapshot = {
   reentryGlow: 0,
   navDestination: "KJFK",
   navDistanceNM: 0,
+  navBearing: 0,
   localizerDev: 0,
-  glideslopeDev: 0
+  glideslopeDev: 0,
+  locationLabel: "New York, United States",
+  latitude: 40.6413,
+  longitude: -73.7781,
+  destinationLatitude: 40.6413,
+  destinationLongitude: -73.7781,
+  routeStartLatitude: 40.6413,
+  routeStartLongitude: -73.7781,
+  mapTerrainContours: [],
+  mapRadiusMeters: 32_000,
+  mapElevationMin: 0,
+  mapElevationMax: 0,
+  mapSourceLabel: "Terrain scan",
+  zenActive: false,
+  zenPhase: "idle",
+  zenProgress: 0,
+  zenMessage: "",
+  traffic: []
 };
 
 const defaultSettings: GameSettings = {
+  worldSource: "cesium-standard",
   quality: "high",
   volume: 0.7,
   muted: false,
-  assist: true,
-  autoLevel: true,
+  flyByWire: true,
+  controlLaw: "assisted",
+  // Off by default: with it on, moving a trackpad steers the aeroplane, and a
+  // player who only meant to look around finds the nose has followed the
+  // pointer. Camera-only is what an unconfigured pointer should do.
+  mouseFlight: false,
+  devTelemetry: false,
+  envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: true,
+  liveTraffic: true,
   startOnRunway: true,
   shadows: true,
   pixelRatioCap: 2,
@@ -203,18 +426,46 @@ const defaultSettings: GameSettings = {
   worldSeed: 42_007
 };
 
+/** Exactly what `partialize` writes to localStorage. */
+type PersistedState = Pick<
+  GameState,
+  "settings" | "stuntPoints" | "stuntsLogged" | "flightsFlown"
+>;
+
+const defaultTraining: TrainingUiState = {
+  active: false,
+  lesson: null,
+  phase: "briefing",
+  stepIndex: 0,
+  stepCount: 0,
+  instruction: "",
+  hint: "",
+  progress: 0,
+  passed: null,
+  score: 0
+};
+
 let stuntCounter = 0;
 let airportCommandCounter = 0;
+let zenCommandCounter = 0;
+let trainingCommandCounter = 0;
 
 export const useGameStore = create<GameState>()(
   persist(
     (set) => ({
       phase: "menu",
-      selectedAircraftId: aircraft[0].id,
       paused: false,
       panel: "none",
       hud: defaultHud,
+      telemetry: null,
+      flightsFlown: 0,
       settings: defaultSettings,
+      worldSourceStatus: {
+        requested: defaultSettings.worldSource,
+        active: defaultSettings.worldSource,
+        state: "loading",
+        detail: "Preparing Cesium World Terrain"
+      },
       stunt: null,
       stuntPoints: 0,
       stuntsLogged: [],
@@ -227,16 +478,36 @@ export const useGameStore = create<GameState>()(
         detail: "",
         progress: 0
       },
+      zenFlight: {
+        active: false,
+        phase: "idle",
+        target: null,
+        progress: 0,
+        message: ""
+      },
+      zenCommand: null,
+      training: defaultTraining,
+      trainingCommand: null,
 
-      startFlight: () => set({ phase: "flying", panel: "none", paused: false }),
+      startFlight: () =>
+        set((state) => ({
+          phase: "flying",
+          panel: "none",
+          paused: false,
+          flightsFlown: state.flightsFlown + 1
+        })),
       returnToMenu: () => set({ phase: "menu", panel: "none", paused: false }),
-      setSelectedAircraft: (id) => set({ selectedAircraftId: id }),
       setPaused: (paused) => set({ paused }),
       togglePause: () => set((state) => ({ paused: !state.paused })),
       setPanel: (panel) => set({ panel }),
       updateHud: (hud) => set((state) => ({ hud: { ...state.hud, ...hud } })),
+      setTelemetry: (telemetry) => set({ telemetry }),
       updateSettings: (settings) =>
         set((state) => ({ settings: { ...state.settings, ...settings } })),
+      setWorldSourceStatus: (status) =>
+        set((state) => ({
+          worldSourceStatus: { ...state.worldSourceStatus, ...status }
+        })),
       awardStunt: (name, flavour, points) =>
         set((state) => {
           stuntCounter += 1;
@@ -249,7 +520,8 @@ export const useGameStore = create<GameState>()(
           };
         }),
       clearStunt: () => set({ stunt: null }),
-      resetProgress: () => set({ stuntPoints: 0, stuntsLogged: [], settings: defaultSettings }),
+      resetProgress: () =>
+        set({ stuntPoints: 0, stuntsLogged: [], flightsFlown: 0, settings: defaultSettings }),
       requestAirportAction: (kind, airport) => {
         airportCommandCounter += 1;
         set({
@@ -257,7 +529,7 @@ export const useGameStore = create<GameState>()(
           airportLoading: kind === "takeoff"
             ? {
                 active: true,
-                iata: airport.iata,
+                iata: airport.iata || airport.icao,
                 name: airport.name,
                 stage: "Preparing destination",
                 detail: "Reading airport and runway engineering data",
@@ -276,21 +548,101 @@ export const useGameStore = create<GameState>()(
       updateAirportLoading: (loading) =>
         set((state) => ({ airportLoading: { ...state.airportLoading, ...loading } })),
       finishAirportLoading: () =>
-        set((state) => ({ airportLoading: { ...state.airportLoading, active: false, progress: 1 } }))
+        set((state) => ({ airportLoading: { ...state.airportLoading, active: false, progress: 1 } })),
+      startZenFlight: (target) => {
+        zenCommandCounter += 1;
+        set({
+          phase: "flying",
+          panel: "none",
+          paused: false,
+          zenCommand: { nonce: zenCommandCounter, target },
+          zenFlight: {
+            active: true,
+            phase: "takeoff",
+            target,
+            progress: 0,
+            message: "ATC clearance received · preparing departure"
+          }
+        });
+      },
+      updateZenFlight: (state) =>
+        set((current) => ({ zenFlight: { ...current.zenFlight, ...state } })),
+      stopZenFlight: () =>
+        set({
+          zenFlight: {
+            active: false,
+            phase: "idle",
+            target: null,
+            progress: 0,
+            message: ""
+          }
+        }),
+      startTraining: (lesson) => {
+        trainingCommandCounter += 1;
+        set({
+          phase: "flying",
+          panel: "none",
+          paused: false,
+          trainingCommand: { nonce: trainingCommandCounter, lesson },
+          training: {
+            ...defaultTraining,
+            active: true,
+            lesson,
+            instruction: "Instructor on frequency · lesson starting"
+          }
+        });
+      },
+      updateTraining: (state) =>
+        set((current) => ({ training: { ...current.training, ...state } })),
+      stopTraining: () => set({ training: defaultTraining, trainingCommand: null })
     }),
     {
       name: SAVE_KEY,
       // Bump whenever the persisted shape changes. Discard stale cached states.
-      version: 3,
-      migrate: () => ({}) as Partial<GameState>,
+      version: 7,
+      migrate: (persisted, version): PersistedState => {
+        const saved = (persisted ?? {}) as Partial<PersistedState>;
+        // Older saves may contain a manual weather preset or an airborne-start
+        // flag from before runway starts became the standard. Preserve normal
+        // preferences and progress, while guaranteeing current live weather.
+        //
+        // Version 6 replaced the `assist` boolean with a three-way control law.
+        // A save that had turned assist off wanted full manual control, so it
+        // maps to Direct rather than being silently re-protected.
+        const legacyAssist = (saved.settings as { assist?: boolean } | undefined)?.assist;
+        const migratedLaw: ControlLawMode = version < 6 && legacyAssist === false
+          ? "direct"
+          : saved.settings?.controlLaw ?? "assisted";
+        return {
+          settings: {
+            ...defaultSettings,
+            ...(saved.settings ?? {}),
+            controlLaw: migratedLaw,
+            // Version 7 split the assist master switch out of the law picker,
+            // and turned mouse-flight off by default. A save from before that
+            // has neither field, and its stored `mouseFlight: true` is not a
+            // preference anyone expressed — it was the old default, and it is
+            // what made a trackpad steer the aeroplane. Both are reset.
+            flyByWire: version < 7
+              ? migratedLaw !== "direct"
+              : saved.settings?.flyByWire ?? true,
+            mouseFlight: version < 7 ? false : saved.settings?.mouseFlight ?? false,
+            startOnRunway: version < 4 ? true : saved.settings?.startOnRunway ?? true,
+            weather: "auto"
+          },
+          stuntPoints: saved.stuntPoints ?? 0,
+          stuntsLogged: saved.stuntsLogged ?? [],
+          flightsFlown: saved.flightsFlown ?? 0
+        };
+      },
       // Only durable preferences and progress are persisted — never the live
       // phase/HUD, or a reload would drop the player straight into a stale
       // flight with a frozen HUD.
       partialize: (state) => ({
-        selectedAircraftId: state.selectedAircraftId,
-        settings: state.settings,
+        settings: { ...state.settings, weather: "auto" as const },
         stuntPoints: state.stuntPoints,
-        stuntsLogged: state.stuntsLogged
+        stuntsLogged: state.stuntsLogged,
+        flightsFlown: state.flightsFlown
       }),
       // Guard against a partial or hand-edited save: always fill gaps in
       // `settings` from the defaults rather than trusting what was stored.
@@ -299,7 +651,7 @@ export const useGameStore = create<GameState>()(
         return {
           ...current,
           ...saved,
-          settings: { ...defaultSettings, ...(saved.settings ?? {}) }
+          settings: { ...defaultSettings, ...(saved.settings ?? {}), weather: "auto" }
         };
       }
     }

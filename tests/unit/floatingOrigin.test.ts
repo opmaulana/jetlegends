@@ -39,6 +39,17 @@ describe("FloatingOrigin Manager", () => {
     expect(callback).not.toHaveBeenCalled();
   });
 
+  it("does not rebase during an ordinary regional flight or climb", () => {
+    const origin = new FloatingOrigin({ latitude: 40.6413, longitude: -73.7781, altitude: 10 });
+    const callback = vi.fn();
+    origin.onRebase(callback);
+
+    expect(origin.setObserverRenderLocal(new THREE.Vector3(80_000, 60_000, 70_000))).toBe(false);
+    expect(callback).not.toHaveBeenCalled();
+    expect(origin.setObserverRenderLocal(new THREE.Vector3(260_000, 0, 0))).toBe(true);
+    expect(callback).toHaveBeenCalledOnce();
+  });
+
   it("triggers rebase when observer moves past threshold distance", () => {
     const initGeo: GeodeticCoord = { latitude: 40.6413, longitude: -73.7781, altitude: 10 };
     const origin = new FloatingOrigin(initGeo, 3000);
@@ -125,7 +136,10 @@ describe("FloatingOrigin Manager", () => {
   });
 
   it("rebases the physical runway with its visible airport", () => {
-    const oldFrame = new FloatingOrigin({ latitude: 40.6413, longitude: -73.7781, altitude: 4 });
+    const oldFrame = new FloatingOrigin(
+      { latitude: 40.6413, longitude: -73.7781, altitude: 4 },
+      20_000
+    );
     const site: AirportSite = {
       id: "rebase-test",
       x: 9000,

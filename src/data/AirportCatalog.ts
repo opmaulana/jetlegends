@@ -1,4 +1,5 @@
 import type { RealAirportSite } from "../world/airport/AirportRegistry";
+import { haversineDistance } from "../world/GeoCoordinates";
 
 export interface CatalogRunway {
   id: string;
@@ -42,24 +43,44 @@ export interface AirportCatalog {
 }
 
 let pendingCatalog: Promise<AirportCatalog> | null = null;
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+
+function searchText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase();
+}
+
+export function countryDisplayName(country: string): string {
+  const code = country.trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(code)) return regionNames.of(code) ?? country;
+  return country;
+}
 
 export function airportMatchesQuery(airport: AirportCatalogEntry, query: string): boolean {
-  const needle = query.trim().toLocaleLowerCase();
+  const needle = searchText(query.trim());
   if (!needle) return true;
-  return `${airport.iata} ${airport.icao} ${airport.name} ${airport.municipality} ${airport.country}`
-    .toLocaleLowerCase()
-    .includes(needle);
+  return searchText([
+    airport.iata,
+    airport.icao,
+    airport.name,
+    airport.municipality,
+    airport.country,
+    countryDisplayName(airport.country),
+    airport.region
+  ].join(" ")).includes(needle);
 }
 
 export function airportSearchRank(airport: AirportCatalogEntry, query: string): number {
-  const needle = query.trim().toLocaleLowerCase();
-  const iata = airport.iata.toLocaleLowerCase();
-  const icao = airport.icao.toLocaleLowerCase();
-  const city = airport.municipality.toLocaleLowerCase();
-  const name = airport.name.toLocaleLowerCase();
+  const needle = searchText(query.trim());
+  const iata = searchText(airport.iata);
+  const icao = searchText(airport.icao);
+  const city = searchText(airport.municipality);
+  const name = searchText(airport.name);
   if (iata === needle) return 0;
   if (icao === needle) return 1;
-  if (iata.startsWith(needle) || icao.startsWith(needle)) return 2;
+  if ((iata && iata.startsWith(needle)) || icao.startsWith(needle)) return 2;
   if (city === needle) return 3;
   if (city.startsWith(needle)) return 4;
   if (name.startsWith(needle)) return 5;
@@ -72,6 +93,26 @@ export function loadAirportCatalog(): Promise<AirportCatalog> {
     return response.json() as Promise<AirportCatalog>;
   });
   return pendingCatalog;
+}
+
+export function nearestCatalogPlace(
+  airports: readonly AirportCatalogEntry[],
+  latitude: number,
+  longitude: number
+): { airport: AirportCatalogEntry | null; distanceMeters: number } {
+  let nearest: AirportCatalogEntry | null = null;
+  let distanceMeters = Number.POSITIVE_INFINITY;
+  for (const airport of airports) {
+    const distance = haversineDistance(
+      { latitude, longitude, altitude: 0 },
+      { latitude: airport.latitude, longitude: airport.longitude, altitude: 0 }
+    );
+    if (distance < distanceMeters) {
+      nearest = airport;
+      distanceMeters = distance;
+    }
+  }
+  return { airport: nearest, distanceMeters };
 }
 
 export function catalogAirportToNav(airport: AirportCatalogEntry): RealAirportSite {

@@ -383,10 +383,15 @@ export function applyAirportFlattening(x: number, z: number, rawHeight: number):
 
 export interface RunwayFix {
   site: AirportSite;
+  /** Distance from the low-numbered threshold along the runway centreline, m. */
   alongRunway: number;
+  /** Full length of the runway the fix landed on, metres. */
+  runwayLength: number;
   lateral: number;
   onRunway: boolean;
   surfaceHeight: number;
+  /** Runway heading, radians (0 = North, PI/2 = East), toward the high end. */
+  heading: number;
 }
 
 export function findRunway(x: number, z: number): RunwayFix | null {
@@ -405,7 +410,15 @@ export function findRunway(x: number, z: number): RunwayFix | null {
         const progress = Math.min(1, Math.max(0, (along + halfLength) / runway.length));
         const surfaceHeight = site.elevation + runway.leElevation +
           (runway.heElevation - runway.leElevation) * progress;
-        return { site, alongRunway: along + halfLength, lateral, onRunway: true, surfaceHeight };
+        return {
+          site,
+          alongRunway: along + halfLength,
+          runwayLength: runway.length,
+          lateral,
+          onRunway: true,
+          surfaceHeight,
+          heading: runway.heading
+        };
       }
     }
   }

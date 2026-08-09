@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
 import type { WeatherSample } from "../world/weather/WeatherTypes";
 import { CelestialSphere } from "./CelestialSphere";
+import { customFogState } from "./CustomFog";
 import { SpaceEnvironment } from "./SpaceEnvironment";
+import { evaluateSkyModel, type SkyModelState } from "./SkyModel";
 
 /** Seconds of real time for one full in-game day. */
 export const DAY_LENGTH_SECONDS = 480;
@@ -12,8 +14,14 @@ const SUN_AZIMUTH = 2.1;
 
 /** Half-width of the sun's shadow box, in metres. */
 const SHADOW_EXTENT = 1400;
+/** Tight aircraft-only box used when the Cesium globe owns the ground. */
+const AIRCRAFT_SHADOW_EXTENT = 55;
 /** How far up the sun axis the shadow camera sits above its focus point. */
 const SHADOW_DISTANCE = 3000;
+
+/** Fixed axes for building the shadow's light-space snapping basis. */
+const UNIT_Y = new THREE.Vector3(0, 1, 0);
+const UNIT_Z = new THREE.Vector3(0, 0, 1);
 
 /**
  * Colour of direct sunlight at the horizon vs. overhead. The horizon tint is
@@ -31,8 +39,11 @@ const HORIZON_DAY = new THREE.Color(0xbcd9f0);
 const GROUND_BOUNCE = new THREE.Color(0x2c3a2a);
 /** Fog is pulled toward this deeper blue so distance doesn't wash out white. */
 const FOG_DEEP = new THREE.Color(0x5b7d96);
-/** Metres over which low-level haze thins out. */
-const HAZE_SCALE_HEIGHT = 1400;
+/**
+ * Tone-mapping exposure used while Cesium is drawing the world behind this
+ * layer, chosen to sit alongside Cesium's own HDR output rather than under it.
+ */
+const COMPOSITED_EXPOSURE = 0.95;
 
 /**
  * Owns everything that makes the sky look like a sky: the procedural `Sky`
@@ -73,11 +84,35 @@ export class Atmosphere {
   private readonly sunDirection = new THREE.Vector3(0, 1, 0);
   private readonly fogColor = new THREE.Color();
   private readonly horizonColor = new THREE.Color();
+  private skyModel: SkyModelState = {
+    turbidity: 10,
+    rayleigh: 3,
+    mieCoefficient: 0.005,
+    mieDirectionalG: 0.7,
+    cloudCoverage: 0.4,
+    cloudDensity: 0.4,
+    cloudElevation: 0.5,
+    showSunDisc: true
+  };
 
   /** Point the shadow frustum is centred on — normally the player. */
   private readonly shadowFocus = new THREE.Vector3();
+  /** World units per shadow-map texel this frame, for texel-snapping. */
+  private shadowExtent = SHADOW_EXTENT;
+  private shadowMapSize = 2048;
+  /** Scratch for the light-space basis used to snap the shadow focus. */
+  private readonly snapRight = new THREE.Vector3();
+  private readonly snapUp = new THREE.Vector3();
+  private readonly snapFocus = new THREE.Vector3();
   /** Camera altitude, used to thin the haze with height. */
   private viewAltitude = 0;
+  /** Terrain under the aircraft, used as the custom fog band's datum. */
+  private terrainElevation = 0;
+  private fogElapsed = 0;
+  private fogDensity = 0;
+  private fogBandTopMSL = 0;
+  private fogLatitude = 0;
+  private fogLongitude = 0;
 
   /** Guards the (expensive) PMREM re-bake so it only runs on real change. */
   private lastBakeKey = Number.NaN;
@@ -144,6 +179,7 @@ export class Atmosphere {
       this.timeOfDay = (this.timeOfDay + dt / DAY_LENGTH_SECONDS) % 1;
     }
     this.flash = Math.max(0, this.flash - dt * 3.2);
+    this.fogElapsed += dt;
     this.applyWeather(weather);
   }
 
@@ -158,6 +194,28 @@ export class Atmosphere {
   /** Tell the atmosphere how high the viewpoint is, for height-based haze. */
   setViewAltitude(altitude: number): void {
     this.viewAltitude = altitude;
+  }
+
+  /** Anchor the animated height-fog band to real terrain and geography. */
+  setFogLocation(terrainElevation: number, latitude: number, longitude: number): void {
+    this.terrainElevation = terrainElevation;
+    this.fogLatitude = latitude;
+    this.fogLongitude = longitude;
+  }
+
+  /** Density shared with Cesium so both canvases keep one coherent haze. */
+  getFogDensity(): number {
+    return this.fogDensity;
+  }
+
+  /** Physical top retained for the visible fog sheet after climb-out. */
+  getFogBandTopMSL(): number {
+    return this.fogBandTopMSL;
+  }
+
+  /** Three.js WebGPU-Sky-compatible parameters for the external globe sky. */
+  getSkyModel(): Readonly<SkyModelState> {
+    return this.skyModel;
   }
 
   /**
@@ -175,10 +233,68 @@ export class Atmosphere {
    * that lights its globe.
    */
   setExternalSky(external: boolean): void {
+    const changed = this.externalSky !== external;
     this.externalSky = external;
     this.sky.visible = !external;
     this.celestial.group.visible = !external;
     this.spaceEnv.group.visible = !external;
+    if (changed) this.configureShadowMap(external);
+  }
+
+  /**
+   * Spend the shadow budget on the aircraft instead of kilometres of invisible
+   * Three terrain while Cesium is active. A 1024² map over 110 m resolves gear,
+   * fins and wing edges at roughly 11 cm/texel and costs one quarter of the old
+   * 2048² pass.
+   */
+  private configureShadowMap(aircraftOnly: boolean): void {
+    const extent = aircraftOnly ? AIRCRAFT_SHADOW_EXTENT : SHADOW_EXTENT;
+    const mapSize = aircraftOnly ? 1024 : 2048;
+    this.shadowExtent = extent;
+    this.shadowMapSize = mapSize;
+    const camera = this.sun.shadow.camera;
+    camera.left = -extent;
+    camera.right = extent;
+    camera.top = extent;
+    camera.bottom = -extent;
+    camera.updateProjectionMatrix();
+    this.sun.shadow.bias = aircraftOnly ? -0.00008 : -0.0004;
+    this.sun.shadow.normalBias = aircraftOnly ? 0.035 : 0.9;
+
+    if (this.sun.shadow.mapSize.x !== mapSize) {
+      this.sun.shadow.mapSize.set(mapSize, mapSize);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  /**
+   * Snap a shadow-frustum focus point to whole shadow-map texels, in place.
+   *
+   * The map covers `2·extent` metres across `mapSize` texels, so one texel is
+   * `2·extent / mapSize` metres. Rounding the focus to that grid, measured in
+   * the plane perpendicular to the sun, is what stops the projected shadow from
+   * swimming as the aircraft moves — the single most visible shadow artefact at
+   * the tight aircraft-only frustum.
+   */
+  private snapShadowFocus(focus: THREE.Vector3): void {
+    const texel = (2 * this.shadowExtent) / this.shadowMapSize;
+    if (!(texel > 0)) return;
+    // Light-space basis: two axes perpendicular to the sun direction. Pick a
+    // reference up that is never parallel to the sun so the cross product is
+    // well defined even with the sun near the zenith.
+    const reference = Math.abs(this.sunDirection.y) > 0.99 ? UNIT_Z : UNIT_Y;
+    this.snapRight.crossVectors(reference, this.sunDirection).normalize();
+    this.snapUp.crossVectors(this.sunDirection, this.snapRight).normalize();
+    // Project onto the basis, round to the texel grid, and reconstruct.
+    const along = focus.dot(this.snapRight);
+    const up = focus.dot(this.snapUp);
+    const snappedAlong = Math.round(along / texel) * texel;
+    const snappedUp = Math.round(up / texel) * texel;
+    focus
+      .addScaledVector(this.snapRight, snappedAlong - along)
+      .addScaledVector(this.snapUp, snappedUp - up);
   }
 
   /**
@@ -246,25 +362,12 @@ export class Atmosphere {
     // the sun into a white wall and erased the satellite colour underneath.
     // Thin that component with absolute MSL altitude so the sky graduates to a
     // deeper blue as the aircraft climbs, including across origin rebases.
-    const highAltitude = THREE.MathUtils.smoothstep(this.viewAltitude, 2_500, 18_000);
-    const effectiveTurbidity = THREE.MathUtils.lerp(
-      weather.turbidity,
-      1.45,
-      highAltitude * 0.82
-    );
+    this.skyModel = evaluateSkyModel(weather, this.viewAltitude, elevation);
     (uniforms.sunPosition.value as THREE.Vector3).copy(this.sunDirection);
-    uniforms.turbidity.value = effectiveTurbidity;
-    // Rayleigh drops under cloud so an overcast sky reads grey, not blue.
-    const rayleigh = THREE.MathUtils.lerp(2.4, 0.35, overcast);
-    uniforms.rayleigh.value = THREE.MathUtils.lerp(rayleigh, 1.28, highAltitude * 0.72);
-    uniforms.mieCoefficient.value =
-      THREE.MathUtils.lerp(0.005, 0.021, overcast) * THREE.MathUtils.lerp(1, 0.18, highAltitude);
-    const mieDirectionalG = THREE.MathUtils.lerp(0.83, 0.62, overcast);
-    uniforms.mieDirectionalG.value = THREE.MathUtils.lerp(
-      mieDirectionalG,
-      0.46,
-      highAltitude * 0.88
-    );
+    uniforms.turbidity.value = this.skyModel.turbidity;
+    uniforms.rayleigh.value = this.skyModel.rayleigh;
+    uniforms.mieCoefficient.value = this.skyModel.mieCoefficient;
+    uniforms.mieDirectionalG.value = this.skyModel.mieDirectionalG;
 
     // ── Horizon / fog colour ────────────────────────────────────────────────
     // Night → dawn → day, then desaturated toward slate as cloud builds.
@@ -282,17 +385,24 @@ export class Atmosphere {
     const fog = this.scene.fog as THREE.FogExp2;
     fog.color.copy(this.fogColor);
 
-    // Height-based haze. `FogExp2` is uniform through the whole volume, so at
-    // altitude you were looking through as much murk as at sea level and the
-    // ground vanished. Real haze sits in the lower atmosphere, so thin the fog
-    // out as the viewpoint climbs — the view from height becomes crisp while
-    // low-level flying keeps its atmosphere.
-    const hazeFalloff = Math.exp(-Math.max(0, this.viewAltitude) / HAZE_SCALE_HEIGHT);
-    // Base haze thinned so the ground reads to the horizon instead of washing to
-    // white a few km out, and it clears almost completely with altitude (small
-    // floor) so high-altitude and orbital views are crisp. Weather still adds
-    // its own murk (mist/rain), just at a gentler weight.
-    fog.density = (0.0000085 + weather.fogDensity * 0.6) * (0.05 + 0.95 * hazeFalloff);
+    // The linked Three.js example combines a fixed-height band, animated
+    // two-octave tri-noise and distance haze. Evaluate that band at the flight
+    // camera so it can be shared by this WebGL canvas and Cesium's separate
+    // world canvas: valleys hold moving wisps while climbs break cleanly above
+    // the layer instead of carrying uniform FogExp2 murk into the stratosphere.
+    const customFog = customFogState({
+      cameraAltitudeMSL: this.viewAltitude,
+      terrainElevationMSL: this.terrainElevation,
+      latitude: this.fogLatitude,
+      longitude: this.fogLongitude,
+      elapsed: this.fogElapsed,
+      cloudiness: weather.cloudiness,
+      rainIntensity: weather.rainIntensity,
+      weatherFogDensity: weather.fogDensity
+    });
+    this.fogDensity = customFog.density;
+    this.fogBandTopMSL = customFog.bandTopMSL;
+    fog.density = this.fogDensity;
 
     // ── Lights ──────────────────────────────────────────────────────────────
     const cloudLoss = 1 - overcast * 0.78;
@@ -303,9 +413,17 @@ export class Atmosphere {
     // is a fixed-size box, so anchoring it to the world origin meant shadows
     // simply stopped existing once you flew a couple of kilometres away — which,
     // in an endless world, is almost immediately.
-    this.sun.target.position.copy(this.shadowFocus);
+    // ── Texel snapping ────────────────────────────────────────────────────────
+    // A directional light's shadow map is a fixed grid in light space. If the
+    // frustum centre follows the aircraft continuously, that grid slides by a
+    // fraction of a texel every frame and the cast shadow crawls and shimmers —
+    // the "racing/shaking" shadow. Snapping the focus to whole-texel increments
+    // in the light's own view plane pins the grid to the world, so a shadow that
+    // is stationary relative to the aircraft renders rock-steady.
+    this.snapShadowFocus(this.snapFocus.copy(this.shadowFocus));
+    this.sun.target.position.copy(this.snapFocus);
     this.sun.target.updateMatrixWorld();
-    this.sun.position.copy(this.shadowFocus).addScaledVector(this.sunDirection, SHADOW_DISTANCE);
+    this.sun.position.copy(this.snapFocus).addScaledVector(this.sunDirection, SHADOW_DISTANCE);
 
     const nightFactor = 1 - this.dayFactor;
     this.moon.intensity = 0.35 * nightFactor * cloudLoss;
@@ -322,8 +440,18 @@ export class Atmosphere {
     // ── Exposure ────────────────────────────────────────────────────────────
     // Slightly under 1 keeps ACES from blowing the sky out to white, which was
     // the main reason the old build looked bleached.
-    this.renderer.toneMappingExposure =
-      THREE.MathUtils.lerp(0.26, 0.46, this.dayFactor) * THREE.MathUtils.lerp(1, 0.88, overcast);
+    //
+    // That value is chosen to suit *this* renderer's own sky. When Cesium owns
+    // the sky, the globe behind is tone-mapped by Cesium's separate HDR pass at
+    // its own exposure, and the two layers share no depth or colour pipeline —
+    // so driving this layer down to a third of a stop left the aircraft and the
+    // contrails sitting in visibly different light from the terrain under them,
+    // right down to the aeroplane reading as a black silhouette against a still
+    // sunlit world. Compositing therefore holds a fixed, near-neutral exposure
+    // and lets the sun colour alone carry the time of day.
+    this.renderer.toneMappingExposure = this.externalSky
+      ? COMPOSITED_EXPOSURE * THREE.MathUtils.lerp(1, 0.92, overcast)
+      : THREE.MathUtils.lerp(0.26, 0.46, this.dayFactor) * THREE.MathUtils.lerp(1, 0.88, overcast);
 
     this.bakeEnvironmentIfNeeded(elevation, overcast);
   }
@@ -334,7 +462,12 @@ export class Atmosphere {
    * coarse key keeps it to a handful of bakes per in-game day instead of 60/s.
    */
   private bakeEnvironmentIfNeeded(elevation: number, overcast: number): void {
-    const key = Math.round(elevation * 40) * 100 + Math.round(overcast * 10);
+    // Cesium supplies the visible sky, while the PMREM is only a soft aircraft
+    // reflection. Coarser quantisation there avoids a multi-millisecond cube-map
+    // bake every few seconds without a perceptible lighting step.
+    const elevationSteps = this.externalSky ? 8 : 40;
+    const cloudSteps = this.externalSky ? 4 : 10;
+    const key = Math.round(elevation * elevationSteps) * 100 + Math.round(overcast * cloudSteps);
     if (key === this.lastBakeKey) return;
     this.lastBakeKey = key;
 

@@ -10,7 +10,7 @@ import {
 import { StuntDetector, type StuntEvent } from "../../src/aircraft/StuntDetector";
 import { getAircraftById } from "../../src/data/aircraft";
 
-const spec = getAircraftById("f-14-tomcat");
+const spec = getAircraftById("f-22-raptor");
 const NO_WIND = new THREE.Vector3();
 const DT = 1 / 60;
 
@@ -25,7 +25,7 @@ const neutral: FlightInput = {
   directLaw: false
 };
 
-const config: FlightConfig = { assist: true, autoLevel: false, infiniteFuel: true, crashesEnabled: false };
+const config: FlightConfig = { law: "assisted", envelopeProtection: false, infiniteFuel: true, crashesEnabled: false };
 
 function cruising(speed = 260): FlightState {
   const state = createFlightState(spec, new THREE.Vector3(0, 4000, 0), 0);

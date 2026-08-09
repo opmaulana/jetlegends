@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeAltitudeState } from "../../src/world/AltitudeAPI";
+import { altitudeAboveContact, computeAltitudeState } from "../../src/world/AltitudeAPI";
 import { TELEPORT_PRESETS } from "../../src/game/TeleportPresets";
 import { LandMaskProvider } from "../../src/world/LandMaskProvider";
 import { LandCoverProvider } from "../../src/world/LandCoverProvider";
@@ -17,6 +17,12 @@ describe("Canonical Altitude API & Geographic Systems", () => {
     const state = computeAltitudeState(200, 500);
     expect(state.altitudeMSL).toBe(200);
     expect(state.altitudeAGL).toBe(0);
+  });
+
+  it("calibrates a deployed landing gear contact to zero AGL", () => {
+    expect(altitudeAboveContact(1.834, 1.834)).toBe(0);
+    expect(altitudeAboveContact(101.834, 1.834)).toBeCloseTo(100);
+    expect(altitudeAboveContact(0.5, 1.834)).toBe(0);
   });
 
   it("verifies teleport presets contain valid geodetic coordinates", () => {

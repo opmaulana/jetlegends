@@ -1,23 +1,36 @@
+/**
+ * The canonical binding list.
+ *
+ * `ControlsPanel` renders its own annotated version for the in-game reference;
+ * this is the plain data behind the same scheme, for anything that needs the
+ * bindings without the prose.
+ */
 export const keyboardControls = [
-  ["W / S", "Throttle / brake"],
-  ["A / D", "Yaw and taxi steering"],
-  ["Arrow Up / Down", "Pitch"],
-  ["Q / E", "Roll"],
-  ["Shift / X", "Boost"],
-  ["Space / J", "Fire gun"],
-  ["K", "Launch missile"],
+  ["W / S", "Throttle — ground and air"],
+  ["A / D", "Rudder — yaw left / right"],
+  ["↑ / ↓", "Pitch — nose up / down"],
+  ["← / →", "Roll — bank left / right"],
+  ["Q / E", "Rudder (same as A / D)"],
+  ["+ / −", "Throttle (also PageUp / PageDown)"],
+  ["Space", "Afterburner on / off — also drives the throttle to full"],
+  ["Shift", "Direct law while held"],
+  ["L", "Cycle control law"],
+  [", / .", "Pitch trim · T resets"],
+  ["B", "Airbrake / wheel brakes"],
   ["G", "Landing gear"],
   ["C", "Camera"],
-  ["P", "Pause"],
-  ["1 / 2 / 3 / 4", "Free, academy, dogfight, race"]
+  ["X", "Pressure wave"],
+  ["R", "Restart"],
+  ["P / Esc", "Pause"]
 ] as const;
 
 export const gamepadControls = [
-  ["Left stick", "Bank, yaw, taxi"],
-  ["Right stick", "Pitch and camera feel"],
-  ["RT / LT", "Throttle and brake"],
-  ["A", "Boost"],
-  ["X", "Gun"],
-  ["Y", "Missile"],
-  ["B", "Landing gear"]
+  ["Left stick", "Roll and pitch"],
+  ["Right stick X", "Rudder"],
+  ["RT / LT", "Throttle up / down"],
+  ["A", "Afterburner"],
+  ["X", "Direct law"],
+  ["B", "Landing gear"],
+  ["Y", "Camera"],
+  ["LB", "Airbrake"]
 ] as const;

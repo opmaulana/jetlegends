@@ -15,6 +15,8 @@ interface LegacyAircraft {
   missiles: number;
   takeoff: number;
   scale: number;
+  /** Optional glTF served from `public/`, replacing the procedural mesh. */
+  model?: string;
   tags?: AircraftTag[];
   passengers?: number;
   cargoLoad?: string;
@@ -61,7 +63,7 @@ const legacyAircraft: LegacyAircraft[] = [
     role: "Elite stealth air dominance",
     color: "#d8e4ee",
     max: 4.55,
-    accel: 0.0155,
+    accel: 0.0205,
     turn: 0.019,
     pitch: 0.015,
     hp: 160,
@@ -70,6 +72,7 @@ const legacyAircraft: LegacyAircraft[] = [
     missiles: 8,
     takeoff: 1.65,
     scale: 1,
+    model: "/models/f22_raptor.glb",
     tags: ["stealth", "modern"]
   },
   {
@@ -403,6 +406,7 @@ export const aircraft: AircraftSpec[] = legacyAircraft.map((item) => ({
   missiles: item.missiles,
   takeoffSpeed: Math.round(item.takeoff * 66),
   scale: item.scale,
+  model: item.model,
   color: item.color,
   tags: item.tags ?? [],
   description: descriptionFor(item),

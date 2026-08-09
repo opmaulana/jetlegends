@@ -1,12 +1,8 @@
 import * as THREE from "three";
 import type { AircraftSpec } from "./AircraftData";
 import { hasAircraftTag } from "./AircraftData";
-import {
-  GEAR_CONTACT_POINTS,
-  GEAR_LEG_LENGTH,
-  GEAR_TYRE_TUBE,
-  GEAR_WHEEL_RADIUS
-} from "./GearGeometry";
+import { airframeFor } from "./AeroModel";
+import { gearLayoutFor, type GearLayout } from "./GearGeometry";
 
 /**
  * Procedural aircraft construction.
@@ -229,52 +225,64 @@ function buildVerticalSurface(
   return pivot;
 }
 
-/** Glowing afterburner cone. Additive so it reads as light, not plastic. */
-function buildAfterburner(name: string, radius: number, length: number): THREE.Mesh {
-  const geometry = new THREE.ConeGeometry(radius, length, 16, 1, true);
-  geometry.rotateX(Math.PI / 2);
-  const material = new THREE.MeshBasicMaterial({
-    color: 0x8fc4ff,
-    transparent: true,
-    opacity: 0.75,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.name = name;
-  return mesh;
-}
-
-function buildGear(spec: AircraftSpec, scale: number): THREE.Group {
+/**
+ * The undercarriage, drawn from the same layout the physics rests on.
+ *
+ * `layout` is in metres but the rest of the model is built in authoring units
+ * and scaled to size afterwards, so every dimension is divided by that same
+ * factor here. The wheels therefore land exactly on the contact points the
+ * suspension solves against, whatever the aircraft.
+ */
+function buildGear(layout: GearLayout, modelScale: number): THREE.Group {
   const gear = new THREE.Group();
   gear.name = "gear";
   const strutMaterial = new THREE.MeshStandardMaterial({ color: 0x2a2f38, metalness: 0.8, roughness: 0.4 });
   const tyreMaterial = new THREE.MeshStandardMaterial({ color: 0x14161a, metalness: 0.05, roughness: 0.9 });
 
-  const place = (x: number, z: number, legLength: number) => {
+  const toLocal = 1 / Math.max(1e-6, modelScale);
+  const legLength = layout.legLength * toLocal;
+  const wheelRadius = layout.wheelRadius * toLocal;
+  const tyreTube = layout.tyreTube * toLocal;
+  const strutRadius = Math.max(0.02, wheelRadius * 0.28);
+
+  for (const point of layout.points) {
     const leg = new THREE.Group();
-    const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.5 * scale, 0.5 * scale, legLength, 8), strutMaterial);
+    const strut = new THREE.Mesh(
+      new THREE.CylinderGeometry(strutRadius, strutRadius, legLength, 8),
+      strutMaterial
+    );
     strut.position.y = -legLength * 0.5;
     leg.add(strut);
     const wheel = new THREE.Mesh(
-      new THREE.TorusGeometry(GEAR_WHEEL_RADIUS * scale, GEAR_TYRE_TUBE * scale, 8, 14),
+      new THREE.TorusGeometry(wheelRadius, tyreTube, 8, 14),
       tyreMaterial
     );
     wheel.rotation.y = Math.PI / 2;
     wheel.position.y = -legLength;
     leg.add(wheel);
-    leg.position.set(x, 0, z);
+    leg.position.set(point.x * toLocal, 0, point.z * toLocal);
     leg.castShadow = true;
     gear.add(leg);
-  };
-
-  // Leg positions come from the shared contact-point table so the drawn wheels
-  // and the surface the physics rests on are the same geometry by construction.
-  const legLength = GEAR_LEG_LENGTH * scale;
-  for (const point of GEAR_CONTACT_POINTS) place(point.x * scale, point.z * scale, legLength);
-  void spec;
+  }
   return gear;
+}
+
+/**
+ * Resize a finished model so its wingspan matches the airframe the physics
+ * flies.
+ *
+ * The parts above are authored in their own units, where a fighter comes out 62
+ * long with a 65-unit span. `buildAirframe` sizes that same aircraft at around
+ * a 10 m span, so the drawn aeroplane was roughly six times larger than the one
+ * being simulated — which is why it towered over real runways and appeared to
+ * hover above the tarmac on stilts. Normalising against the airframe puts model,
+ * physics and world in one set of units.
+ */
+function fitToAirframe(group: THREE.Group, targetSpan: number): number {
+  const bounds = new THREE.Box3().setFromObject(group);
+  const span = bounds.max.x - bounds.min.x;
+  if (!Number.isFinite(span) || span <= 1e-6) return 1;
+  return targetSpan / span;
 }
 
 /**
@@ -442,21 +450,13 @@ export function createAircraftVisual(spec: AircraftSpec): THREE.Group {
       nozzle.rotation.x = Math.PI / 2;
       nozzle.position.set(side * bodyRadius * 0.55, 0, -bodyLength * 0.48);
       group.add(nozzle);
-
-      // Each nozzle needs its own name: getObjectByName returns the first
-      // match only, so two meshes sharing a name would leave one un-animated.
-      const flame = buildAfterburner(
-        side < 0 ? "afterburnerL" : "afterburnerR",
-        nozzleRadius * 0.85,
-        bodyRadius * 5
-      );
-      flame.position.set(side * bodyRadius * 0.55, 0, -bodyLength * 0.5 - bodyRadius * 2.4);
-      flame.rotation.x = Math.PI;
-      group.add(flame);
     }
   }
 
-  group.add(buildGear(spec, scale));
+  const airframe = airframeFor(spec);
+  const modelScale = fitToAirframe(group, airframe.span);
+  group.add(buildGear(gearLayoutFor(airframe), modelScale));
+  group.scale.setScalar(modelScale);
   return group;
 }
 
@@ -493,6 +493,9 @@ function buildHelicopter(
   rotor.position.y = 8 * scale;
   group.add(rotor);
 
-  group.add(buildGear(spec, scale));
+  const airframe = airframeFor(spec);
+  const modelScale = fitToAirframe(group, airframe.span);
+  group.add(buildGear(gearLayoutFor(airframe), modelScale));
+  group.scale.setScalar(modelScale);
   return group;
 }

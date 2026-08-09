@@ -1,34 +1,36 @@
+import { TARGET_FPS } from "../utils/constants";
+
 /**
- * Target frame time, milliseconds. 60 fps is the brief.
+ * Target frame time, milliseconds. This engine is tuned for a 120 Hz display.
  *
  * The governor works in frame *time*, not frame rate. Frame rate is a
  * reciprocal, so averaging it weights fast frames far too heavily and a run of
  * 15 ms frames punctuated by a 60 ms hitch reads as a comfortable 55 fps — the
  * hitch you actually feel disappears into the average.
  */
-const TARGET_MS = 1000 / 60;
+const TARGET_MS = 1000 / TARGET_FPS;
 
 /**
  * Frame time we act on. Sitting exactly at 16.67 means missing vsync regularly,
  * so the governor aims for a little headroom before it declares things fine.
  */
-const RELAX_MS = TARGET_MS * 0.72;
-const STRESS_MS = TARGET_MS * 1.02;
+const RELAX_MS = TARGET_MS * 0.82;
+const STRESS_MS = TARGET_MS * 1.04;
 
 /**
- * Render scale bounds. Below ~0.6 the image is soft enough that the frame rate
+ * Render scale bounds. Below 0.5 the image is soft enough that the frame rate
  * is no longer the thing hurting the experience, so the governor stops there
  * and lets other levers (shadows, post) take over.
  */
-const MIN_SCALE = 0.6;
+const MIN_SCALE = 0.5;
 
 /** Seconds of sustained evidence before a step, and the cooldown after one. */
-const EVIDENCE_SECONDS = 0.6;
-const COOLDOWN_SECONDS = 1.2;
+const EVIDENCE_SECONDS = 0.4;
+const COOLDOWN_SECONDS = 0.8;
 
 /** How far one step moves the render scale. */
-const STEP_DOWN = 0.12;
-const STEP_UP = 0.06;
+const STEP_DOWN = 0.1;
+const STEP_UP = 0.04;
 
 /**
  * Keeps the frame inside its budget by trading resolution for time.

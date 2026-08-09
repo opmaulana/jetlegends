@@ -1,17 +1,27 @@
 import { X } from "lucide-react";
-import { useGameStore, type QualityPreset, type WeatherChoice } from "../game/store";
+import type { ControlLawMode } from "../aircraft/FlyByWire";
+import { useGameStore, type QualityPreset } from "../game/store";
 
 const QUALITY: QualityPreset[] = ["low", "medium", "high", "ultra"];
-const WEATHER: Array<{ id: WeatherChoice; label: string }> = [
-  { id: "auto", label: "Auto" },
-  { id: "clear", label: "Clear" },
-  { id: "fair", label: "Fair" },
-  { id: "cloudy", label: "Cloud" },
-  { id: "mist", label: "Mist" },
-  { id: "rain", label: "Rain" },
-  { id: "storm", label: "Storm" }
+
+const CONTROL_LAWS: Array<[ControlLawMode, string]> = [
+  ["assisted", "Assisted"],
+  ["realistic", "Realistic"],
+  ["direct", "Direct"]
 ];
 
+/**
+ * One line each, because the difference between these is the whole feel of the
+ * aircraft and a player should not have to fly all three to find out.
+ */
+const CONTROL_LAW_HINT: Record<ControlLawMode, string> = {
+  assisted:
+    "Roll commands a rate and the bank you leave is the bank you keep. Pitch, trim and rudder look after themselves, and alpha and G are protected. Hold Shift for a momentary Direct override.",
+  realistic:
+    "The same fly-by-wire loops with the gameplay assistance removed: higher limits, weaker protection, no auto-trim, no departure recovery.",
+  direct:
+    "Stick position is surface deflection. Departures, spins and the Cobra are all available, and all yours."
+};
 function Toggle({
   label,
   on,
@@ -49,6 +59,30 @@ export function SettingsMenu(): JSX.Element {
 
         <div className="field">
           <div>
+            <div className="field__label">World source</div>
+            <span className="field__hint">
+              Google 3D uses ion asset 2275207 and reloads the world with a higher GPU/network cost.
+            </span>
+          </div>
+          <div className="segmented">
+            <button
+              data-active={settings.worldSource === "cesium-standard"}
+              onClick={() => updateSettings({ worldSource: "cesium-standard" })}
+            >
+              Cesium
+            </button>
+            <button
+              data-active={settings.worldSource === "google-photorealistic"}
+              disabled={!import.meta.env.VITE_CESIUM_ION_TOKEN?.trim()}
+              onClick={() => updateSettings({ worldSource: "google-photorealistic" })}
+            >
+              Google 3D
+            </button>
+          </div>
+        </div>
+
+        <div className="field">
+          <div>
             <div className="field__label">Graphics quality</div>
             <span className="field__hint">
               Higher settings add bloom, antialiasing and sharper shadows.
@@ -71,20 +105,10 @@ export function SettingsMenu(): JSX.Element {
           <div>
             <div className="field__label">Weather</div>
             <span className="field__hint">
-              Auto lets the sky roam between clear, cloud, mist, rain and thunderstorms.
+              Current Open-Meteo cloud, rain, visibility and wind observations follow the aircraft worldwide.
             </span>
           </div>
-          <div className="segmented">
-            {WEATHER.map((option) => (
-              <button
-                key={option.id}
-                data-active={settings.weather === option.id}
-                onClick={() => updateSettings({ weather: option.id })}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
+          <div className="liveWeatherBadge"><i /> Live actual</div>
         </div>
 
         <div className="field">
@@ -120,28 +144,71 @@ export function SettingsMenu(): JSX.Element {
 
         <div className="field">
           <div>
-            <div className="field__label">Flight assist</div>
+            <div className="field__label">Fly-by-wire</div>
             <span className="field__hint">
-              On enables stability and envelope protection. Off is persistent full-manual Direct
-              Law; hold Shift for a temporary override while assist is on.
+              On, the flight-control computer interprets the stick and keeps the aircraft inside
+              its envelope. Off, it is full manual — stick straight to the control surfaces, every
+              departure and every recovery yours. Press <kbd>L</kbd> in flight to switch, or hold{" "}
+              <kbd>Shift</kbd> for a momentary manual override.
             </span>
           </div>
           <Toggle
-            label="Flight assist"
-            on={settings.assist}
-            onChange={(value) => updateSettings({ assist: value })}
+            label="Fly-by-wire"
+            on={settings.flyByWire}
+            onChange={(value) => updateSettings({ flyByWire: value })}
+          />
+        </div>
+
+        {settings.flyByWire ? (
+          <div className="field">
+            <div>
+              <div className="field__label">Control law</div>
+              <span className="field__hint">{CONTROL_LAW_HINT[settings.controlLaw]}</span>
+            </div>
+            <div className="segmented">
+              {CONTROL_LAWS.map(([law, label]) => (
+                <button
+                  key={law}
+                  data-active={settings.controlLaw === law}
+                  onClick={() => updateSettings({ controlLaw: law })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="field">
+          <div>
+            <div className="field__label">Bank protection</div>
+            <span className="field__hint">
+              Any bank up to about 55° is held when you let go. On, the aircraft will not roll
+              past its limit and eases a steeper bank back to that band. Off, steep bank is only
+              resisted, so a full deflection still rolls all the way round.
+            </span>
+          </div>
+          <Toggle
+            label="Bank protection"
+            on={settings.envelopeProtection}
+            onChange={(value) => updateSettings({ envelopeProtection: value })}
           />
         </div>
 
         <div className="field">
           <div>
-            <div className="field__label">Auto level</div>
-            <span className="field__hint">Gently rolls the wings level when you let go.</span>
+            <div className="field__label">Fly with the mouse</div>
+            <span className="field__hint">
+              Off by default: the pointer and the trackpad move the <em>camera</em> only, and never
+              the aeroplane. Turn this on and holding the left button makes the mouse a virtual
+              stick — up climbs, left and right bank. Release to hand the pointer back to
+              free-look; right-click recentres.
+            </span>
           </div>
           <Toggle
-            label="Auto level"
-            on={settings.autoLevel}
-            onChange={(value) => updateSettings({ autoLevel: value })}
+            label="Mouse flight"
+            on={settings.mouseFlight}
+            onChange={(value) => updateSettings({ mouseFlight: value })}
           />
         </div>
 
@@ -157,6 +224,21 @@ export function SettingsMenu(): JSX.Element {
             label="Crash damage"
             on={settings.crashesEnabled}
             onChange={(value) => updateSettings({ crashesEnabled: value })}
+          />
+        </div>
+
+        <div className="field">
+          <div>
+            <div className="field__label">Live air traffic</div>
+            <span className="field__hint">
+              Real aircraft from the OpenSky Network fly their actual routes around you. Your
+              active runway stays clear while you take off and land.
+            </span>
+          </div>
+          <Toggle
+            label="Live air traffic"
+            on={settings.liveTraffic}
+            onChange={(value) => updateSettings({ liveTraffic: value })}
           />
         </div>
 

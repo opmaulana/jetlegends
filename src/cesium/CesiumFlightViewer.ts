@@ -1,29 +1,42 @@
 import {
   Cartesian3,
+  Cartographic,
   Cesium3DTileset,
   CesiumTerrainProvider,
   Credit,
   DynamicAtmosphereLightingType,
   ImageryLayer,
   Ion,
+  IonGeocodeProviderType,
   JulianDate,
   Math as CesiumMath,
   OpenStreetMapImageryProvider,
   ShadowMode,
+  SkyAtmosphere,
   TerrainProvider,
   UrlTemplateImageryProvider,
   Viewer,
   WebMercatorTilingScheme,
+  createGooglePhotorealistic3DTileset,
   createOsmBuildingsAsync,
   createWorldImageryAsync,
-  createWorldTerrainAsync
+  createWorldTerrainAsync,
+  sampleTerrainMostDetailed
 } from "cesium";
+import type { SkyModelState } from "../game/SkyModel";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
 import { CesiumAirportLayer } from "./CesiumAirportLayer";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
 import { CesiumProceduralTerrainLayer } from "./CesiumProceduralTerrainLayer";
+import type { CesiumSurfaceSampler } from "./CesiumRunwayElevations";
+import {
+  GOOGLE_PHOTOREALISTIC_ION_ASSET_ID,
+  cesiumWorldLoadPlan,
+  resolveCesiumWorldSource,
+  type CesiumWorldSource
+} from "./CesiumWorldSource";
 
 /**
  * Point Cesium's sun at the game's time of day.
@@ -57,15 +70,83 @@ export interface FlightFrameState {
   speedMetersPerSecond: number;
 }
 
+/**
+ * The subset of `Cesium3DTileset` streaming knobs that decide whether a city
+ * loads as one coherent region or as a checkerboard of finished tiles.
+ * Structural, so tests can verify the policy without booting a real tileset.
+ */
+export interface BuildingStreamingTileset {
+  maximumScreenSpaceError: number;
+  preloadWhenHidden: boolean;
+  cullRequestsWhileMoving: boolean;
+  cullRequestsWhileMovingMultiplier: number;
+  progressiveResolutionHeightFraction: number;
+  foveatedScreenSpaceError: boolean;
+  dynamicScreenSpaceError: boolean;
+  dynamicScreenSpaceErrorDensity: number;
+  dynamicScreenSpaceErrorFactor: number;
+  dynamicScreenSpaceErrorHeightFalloff: number;
+}
+
+/** Baseline building refinement error; the performance controller floats above it. */
+export const BUILDING_BASE_SCREEN_SPACE_ERROR = 16;
+
+/**
+ * Make city streaming a *regional* decision instead of per-tile pop-in.
+ *
+ * Cesium's defaults optimise for a mostly stationary map camera, and each one
+ * works against a fast, low aircraft in its own way:
+ *
+ *  - Foveated deferral refines the screen centre first, so one patch of a city
+ *    gets full skyscrapers while its neighbours in the same view stay flat.
+ *    Off: every tile at the same screen-space error refines together.
+ *  - Request culling while moving cancels loads whenever the camera moves
+ *    faster than a map pan — which for a jet is always. Tiles then only stream
+ *    once the aircraft arrives on top of them, which is exactly "buildings
+ *    appear as the aircraft approaches". The multiplier is lowered so flight
+ *    speed no longer starves streaming; culling stays on so genuinely
+ *    left-behind requests are still dropped.
+ *  - The progressive-resolution pass loads a coarse full-coverage
+ *    representation of the visible region *first* and refines afterwards:
+ *    coverage before detail, which is the regional-handoff behaviour.
+ *  - Dynamic screen-space error relaxes refinement for tiles far down the
+ *    view ray when the camera is low, so the horizon simplifies smoothly with
+ *    distance instead of alternating between full detail and nothing.
+ */
+export function configureBuildingStreaming(tileset: BuildingStreamingTileset): void {
+  tileset.maximumScreenSpaceError = BUILDING_BASE_SCREEN_SPACE_ERROR;
+  tileset.preloadWhenHidden = true;
+  tileset.cullRequestsWhileMoving = true;
+  tileset.cullRequestsWhileMovingMultiplier = 8;
+  tileset.progressiveResolutionHeightFraction = 0.5;
+  tileset.foveatedScreenSpaceError = false;
+  tileset.dynamicScreenSpaceError = true;
+  tileset.dynamicScreenSpaceErrorDensity = 0.0006;
+  tileset.dynamicScreenSpaceErrorFactor = 8;
+  tileset.dynamicScreenSpaceErrorHeightFalloff = 0.35;
+}
+
 export interface CesiumFlightRuntime {
   viewer: Viewer;
+  /** The source actually on screen; may be standard after a safe fallback. */
+  worldSource: CesiumWorldSource;
+  requestedWorldSource: CesiumWorldSource;
+  fallbackReason?: string;
   performance: CesiumFlightPerformanceController;
   /** Earth-fixed catalogue runways, clamped in Cesium's terrain depth pass. */
   airports: CesiumAirportLayer;
   /** Procedural classification shaded directly on Cesium World Terrain. */
-  terrainDetails: CesiumProceduralTerrainLayer;
+  terrainDetails?: CesiumProceduralTerrainLayer;
+  /** Height queries against the one world source that is actually selected. */
+  surface: CesiumSurfaceSampler;
+  /** Apply the same Three.js SkyMesh scattering contract to Cesium's sky. */
+  setSkyModel(state: Readonly<SkyModelState>): void;
   /** Undefined when ion is not configured or the tileset failed to load. */
   osmBuildings?: Cesium3DTileset;
+  /** Google Photorealistic 3D Tiles, ion asset 2275207. */
+  googlePhotorealistic?: Cesium3DTileset;
+  /** True once the currently framed terrain/tilesets have no pending tiles. */
+  isInitialViewReady(): boolean;
   destroy(): void;
 }
 
@@ -95,7 +176,7 @@ async function createGeodataSources(config: CesiumFlightConfig): Promise<{
       // sun-specular water surface instead of painting them as flat imagery —
       // the difference between the Atlantic off JFK reading as a sheet of teal
       // card and reading as water. It costs one extra byte-array per terrain
-      // tile, which the 60 fps headroom now covers.
+      // tile; the 120 Hz governor can still trade resolution under load.
       createWorldTerrainAsync({ requestVertexNormals: true, requestWaterMask: true })
     ]);
     return { baseLayer: new ImageryLayer(imageryProvider), terrainProvider };
@@ -131,7 +212,7 @@ async function createGeodataSources(config: CesiumFlightConfig): Promise<{
  * sky model takes, so the result stays coherent as the sun moves rather than
  * being a look tuned for one time of day.
  */
-function configureAtmosphere(viewer: Viewer): void {
+function configureAtmosphere(viewer: Viewer): (state: Readonly<SkyModelState>) => void {
   const { scene } = viewer;
 
   // Drive both the sky dome and the ground haze from the sun's actual
@@ -146,6 +227,8 @@ function configureAtmosphere(viewer: Viewer): void {
   // aerosol term that produces haze and the bright disc around the sun.
   const rayleigh = new Cartesian3(5.5e-6, 13.0e-6, 28.4e-6);
   const mie = new Cartesian3(21e-6, 21e-6, 21e-6);
+  const liveRayleigh = new Cartesian3();
+  const liveMie = new Cartesian3();
 
   scene.atmosphere.rayleighCoefficient = rayleigh;
   scene.atmosphere.mieCoefficient = mie;
@@ -177,32 +260,83 @@ function configureAtmosphere(viewer: Viewer): void {
   scene.fog.enabled = true;
   scene.fog.density = 0.0002;
   scene.fog.minimumBrightness = 0.03;
+
+  return (state: Readonly<SkyModelState>) => {
+    Cartesian3.multiplyByScalar(rayleigh, state.rayleigh / 3, liveRayleigh);
+    Cartesian3.multiplyByScalar(mie, state.mieCoefficient / 0.005, liveMie);
+    scene.atmosphere.rayleighCoefficient = liveRayleigh;
+    scene.atmosphere.mieCoefficient = liveMie;
+    scene.atmosphere.mieAnisotropy = state.mieDirectionalG;
+    scene.atmosphere.lightIntensity = state.showSunDisc ? 10 : 6.5;
+    if (scene.skyAtmosphere) {
+      scene.skyAtmosphere.atmosphereRayleighCoefficient = liveRayleigh;
+      scene.skyAtmosphere.atmosphereMieCoefficient = liveMie;
+      scene.skyAtmosphere.atmosphereMieAnisotropy = state.mieDirectionalG;
+      scene.skyAtmosphere.atmosphereLightIntensity = state.showSunDisc ? 50 : 32;
+    }
+  };
 }
 
 /**
- * Creates the Cesium globe that owns terrain, imagery and ground structures.
- * The aircraft and airborne effects stay in the Three.js layer above it.
+ * Creates exactly one selected Earth renderer. Standard mode owns terrain and
+ * imagery through a Cesium globe; Google mode owns a globe-less photorealistic
+ * tileset. The aircraft and airborne effects stay in the Three.js layer above.
  */
 export async function createCesiumFlightViewer(
   container: Element | string,
   config: CesiumFlightConfig = readCesiumFlightConfig()
 ): Promise<CesiumFlightRuntime> {
-  const { baseLayer, terrainProvider } = await createGeodataSources(config);
+  const requestedWorldSource = config.worldSource;
+  const configuredWorldSource = resolveCesiumWorldSource(requestedWorldSource, config.useIon);
+  const googleRequested = configuredWorldSource === "google-photorealistic";
 
-  const viewer = new Viewer(container, {
+  let googlePhotorealistic: Cesium3DTileset | undefined;
+  let fallbackReason: string | undefined;
+  if (requestedWorldSource === "google-photorealistic" && !config.useIon) {
+    fallbackReason = "Google Photorealistic 3D Tiles requires a Cesium ion access token.";
+    console.warn(`${fallbackReason} Using the standard Cesium world.`);
+  }
+
+  let worldSource: CesiumWorldSource = configuredWorldSource;
+  if (googleRequested) Ion.defaultAccessToken = config.ionToken;
+  // This branch is the load boundary: Google never constructs imagery or a
+  // terrain provider, and standard mode never requests the Google tileset.
+  const loadPlan = cesiumWorldLoadPlan(worldSource);
+  let standardSources: Awaited<ReturnType<typeof createGeodataSources>> | undefined =
+    loadPlan.standardGeodata
+    ? await createGeodataSources(config)
+    : undefined;
+
+  const instantiateViewer = (
+    googleMode: boolean,
+    sources?: Awaited<ReturnType<typeof createGeodataSources>>
+  ): Viewer => new Viewer(container, {
     animation: false,
     baseLayerPicker: false,
     fullscreenButton: false,
-    geocoder: false,
+    // Google Photorealistic Tiles may only be paired with Google's geocoder.
+    // The toolbar remains hidden in this flight UI, but the provider is still
+    // configured correctly for any future search surface.
+    geocoder: googleMode ? IonGeocodeProviderType.GOOGLE : false,
     homeButton: false,
     infoBox: false,
     navigationHelpButton: false,
     sceneModePicker: false,
     selectionIndicator: false,
     timeline: false,
-    baseLayer,
-    terrainProvider,
+    ...(sources
+      ? {
+        baseLayer: sources.baseLayer,
+        terrainProvider: sources.terrainProvider
+      }
+      : {
+        baseLayer: false as const,
+        globe: false as const
+      }),
     scene3DOnly: true,
+    // A globe-less Google viewer otherwise suppresses Cesium's sky dome. The
+    // flight compositor delegates its sky to Cesium, so provide it explicitly.
+    skyAtmosphere: googleMode ? new SkyAtmosphere() : undefined,
     requestRenderMode: false,
     targetFrameRate: config.targetFrameRate,
     useBrowserRecommendedResolution: false,
@@ -226,22 +360,56 @@ export async function createCesiumFlightViewer(
     }
   });
 
-  const { globe } = viewer.scene;
-  globe.maximumScreenSpaceError = config.maximumScreenSpaceError;
-  globe.tileCacheSize = config.tileCacheSize;
-  globe.loadingDescendantLimit = 20;
-  globe.preloadAncestors = true;
-  globe.preloadSiblings = false;
-  globe.depthTestAgainstTerrain = true;
-  globe.showSkirts = true;
-  globe.enableLighting = true;
-  globe.dynamicAtmosphereLighting = true;
-  globe.dynamicAtmosphereLightingFromSun = true;
+  let viewer = instantiateViewer(googleRequested, standardSources);
+  if (googleRequested) {
+    try {
+      // The viewer's WebGL context initializes Cesium's GPU limits before a
+      // tileset constructs its environment maps. This shell contains no globe,
+      // imagery or terrain, so it still loads only the selected Google source.
+      googlePhotorealistic = await createGooglePhotorealistic3DTileset(
+        { onlyUsingWithGoogleGeocoder: true },
+        {
+          maximumScreenSpaceError: config.googleMaximumScreenSpaceError,
+          cacheBytes: config.googleCacheMegabytes * 1024 * 1024,
+          maximumCacheOverflowBytes: config.googleCacheOverflowMegabytes * 1024 * 1024,
+          cullRequestsWhileMoving: true,
+          cullRequestsWhileMovingMultiplier: 80,
+          dynamicScreenSpaceError: true,
+          dynamicScreenSpaceErrorFactor: 28,
+          foveatedScreenSpaceError: true,
+          progressiveResolutionHeightFraction: 0.25,
+          enableCollision: true,
+          showCreditsOnScreen: true
+        }
+      );
+    } catch (error) {
+      fallbackReason = "Google tiles could not be opened with this token or network connection.";
+      console.warn(`${fallbackReason} Using the standard Cesium world.`, error);
+      viewer.destroy();
+      worldSource = "cesium-standard";
+      standardSources = await createGeodataSources(config);
+      viewer = instantiateViewer(false, standardSources);
+    }
+  }
 
-  configureAtmosphere(viewer);
+  const globe = worldSource === "cesium-standard" ? viewer.scene.globe : undefined;
+  if (globe) {
+    globe.maximumScreenSpaceError = config.maximumScreenSpaceError;
+    globe.tileCacheSize = config.tileCacheSize;
+    globe.loadingDescendantLimit = 20;
+    globe.preloadAncestors = true;
+    globe.preloadSiblings = false;
+    globe.depthTestAgainstTerrain = true;
+    globe.showSkirts = true;
+    globe.enableLighting = true;
+    globe.dynamicAtmosphereLighting = true;
+    globe.dynamicAtmosphereLightingFromSun = true;
+    globe.baseColor.alpha = 1;
+  }
+
+  const setSkyModel = configureAtmosphere(viewer);
   viewer.scene.highDynamicRange = viewer.scene.highDynamicRangeSupported;
   viewer.scene.postProcessStages.fxaa.enabled = config.msaaSamples <= 1;
-  viewer.scene.globe.baseColor.alpha = 1;
   viewer.resolutionScale = config.maximumResolutionScale;
   viewer.scene.screenSpaceCameraController.minimumZoomDistance = 2;
   viewer.scene.screenSpaceCameraController.maximumZoomDistance = 80_000_000;
@@ -254,14 +422,43 @@ export async function createCesiumFlightViewer(
   // it and lets the player drift away from the aeroplane.
   viewer.scene.screenSpaceCameraController.enableInputs = false;
 
+  if (googlePhotorealistic) {
+    viewer.scene.primitives.add(googlePhotorealistic);
+    console.info(
+      `Google Photorealistic 3D Tiles active (Cesium ion asset ${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}).`
+    );
+  }
+
+  const surface: CesiumSurfaceSampler = googlePhotorealistic
+    ? {
+      key: `google-photorealistic-${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}`,
+      sampleMostDetailed: (positions: Cartographic[]) =>
+        viewer.scene.sampleHeightMostDetailed(positions, [], 0.2),
+      getHeight: (position: Cartographic) => {
+        if (!viewer.scene.sampleHeightSupported) return undefined;
+        try {
+          return viewer.scene.sampleHeight(position, [], 0.2);
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    : {
+      key: config.useIon ? "cesium-world-terrain" : `terrain-${config.terrainUrl}`,
+      sampleMostDetailed: (positions: Cartographic[]) =>
+        sampleTerrainMostDetailed(viewer.terrainProvider, positions),
+      getHeight: (position: Cartographic) => globe?.getHeight(position)
+    };
+
   // Real OpenStreetMap building footprints. This is what replaces the
   // procedural grey-box cityscape, and at airports it supplies genuine terminal,
   // hangar and tower outlines. Coverage is uneven — sparse or absent at small
   // fields like Lukla — so AirportAssetKit stays as the fallback.
   let osmBuildings: Cesium3DTileset | undefined;
-  if (config.useIon && config.osmBuildings) {
+  if (worldSource === "cesium-standard" && config.useIon && config.osmBuildings) {
     try {
       osmBuildings = await createOsmBuildingsAsync();
+      configureBuildingStreaming(osmBuildings);
       viewer.scene.primitives.add(osmBuildings);
     } catch (error) {
       // A missing OSM Buildings entitlement must not take the globe down with
@@ -274,7 +471,11 @@ export async function createCesiumFlightViewer(
   // faint preserves satellite colour while making the real road network useful
   // to procedural settlements and airport approaches.
   let roadLayer: ImageryLayer | undefined;
-  if (config.roadOverlay && config.roadOverlayAlpha > 0) {
+  if (
+    worldSource === "cesium-standard"
+    && config.roadOverlay
+    && config.roadOverlayAlpha > 0
+  ) {
     try {
       roadLayer = viewer.imageryLayers.addImageryProvider(
         new OpenStreetMapImageryProvider({
@@ -292,25 +493,39 @@ export async function createCesiumFlightViewer(
   }
 
   const airports = new CesiumAirportLayer(viewer);
-  const terrainDetails = new CesiumProceduralTerrainLayer(viewer);
+  const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
   const performance = new CesiumFlightPerformanceController(
     viewer,
     config,
     roadLayer,
-    terrainDetails
+    terrainDetails,
+    googlePhotorealistic,
+    osmBuildings
   );
   performance.start();
 
   return {
     viewer,
+    worldSource,
+    requestedWorldSource,
+    fallbackReason,
     performance,
     airports,
     terrainDetails,
+    surface,
+    setSkyModel,
     osmBuildings,
+    googlePhotorealistic,
+    isInitialViewReady() {
+      const terrainReady = globe?.tilesLoaded ?? true;
+      const googleReady = googlePhotorealistic?.tilesLoaded ?? true;
+      const buildingsReady = osmBuildings?.tilesLoaded ?? true;
+      return terrainReady && googleReady && buildingsReady;
+    },
     destroy() {
       performance.destroy();
       airports.destroy();
-      terrainDetails.destroy();
+      terrainDetails?.destroy();
       if (!viewer.isDestroyed()) viewer.destroy();
     }
   };
@@ -323,7 +538,7 @@ export async function createCesiumFlightViewer(
  */
 export class CesiumFlightPerformanceController {
   private frameState: FlightFrameState = { altitudeMeters: 0, speedMetersPerSecond: 0 };
-  private frameTimeEmaMs = 1000 / 60;
+  private frameTimeEmaMs: number;
   private previousFrameTimeMs = 0;
   private lastAdjustmentMs = 0;
   private removePostRender?: () => void;
@@ -333,8 +548,12 @@ export class CesiumFlightPerformanceController {
     private readonly viewer: Viewer,
     private readonly config: CesiumFlightConfig,
     private readonly roadLayer?: ImageryLayer,
-    private readonly terrainDetails?: CesiumProceduralTerrainLayer
-  ) {}
+    private readonly terrainDetails?: CesiumProceduralTerrainLayer,
+    private readonly googlePhotorealistic?: Cesium3DTileset,
+    private readonly osmBuildings?: Cesium3DTileset
+  ) {
+    this.frameTimeEmaMs = 1000 / config.targetFrameRate;
+  }
 
   /** Current near-field contribution for the Three.js procedural world. */
   get proceduralWorldOpacity(): number {
@@ -378,7 +597,7 @@ export class CesiumFlightPerformanceController {
     if (deltaMs <= 0 || deltaMs > 250) return;
 
     this.frameTimeEmaMs += (deltaMs - this.frameTimeEmaMs) * 0.08;
-    if (now - this.lastAdjustmentMs < 500) return;
+    if (now - this.lastAdjustmentMs < 250) return;
     this.lastAdjustmentMs = now;
 
     const targetFrameMs = 1000 / this.config.targetFrameRate;
@@ -388,18 +607,49 @@ export class CesiumFlightPerformanceController {
     const travelPressure = Math.max(speedPressure, altitudePressure * 0.65);
 
     const desiredSse = CesiumMath.clamp(
-      this.config.maximumScreenSpaceError + travelPressure * 2 + pressure * 3,
+      this.config.maximumScreenSpaceError + travelPressure * 2 + pressure * 6,
       this.config.maximumScreenSpaceError,
-      10
+      14
     );
     const desiredScale = CesiumMath.clamp(
-      this.config.maximumResolutionScale - pressure * 0.24 - travelPressure * 0.08,
+      this.config.maximumResolutionScale - pressure * 0.62 - travelPressure * 0.08,
       this.config.minimumResolutionScale,
       this.config.maximumResolutionScale
     );
 
-    const globe = this.viewer.scene.globe;
-    globe.maximumScreenSpaceError += (desiredSse - globe.maximumScreenSpaceError) * 0.25;
-    this.viewer.resolutionScale += (desiredScale - this.viewer.resolutionScale) * 0.2;
+    // FXAA is a full-screen pass. Keep it when the 120 Hz budget is healthy,
+    // but shed it before reducing geometry or lighting when frames are late.
+    if (this.config.msaaSamples <= 1) {
+      const fxaa = this.viewer.scene.postProcessStages.fxaa;
+      if (pressure > 0.15) fxaa.enabled = false;
+      else if (pressure < 0.05) fxaa.enabled = true;
+    }
+
+    const globe = this.googlePhotorealistic ? undefined : this.viewer.scene.globe;
+    if (globe) {
+      globe.maximumScreenSpaceError += (desiredSse - globe.maximumScreenSpaceError) * 0.35;
+    }
+    if (this.googlePhotorealistic) {
+      const googleDesiredSse = CesiumMath.clamp(
+        this.config.googleMaximumScreenSpaceError + travelPressure * 4 + pressure * 10,
+        this.config.googleMaximumScreenSpaceError,
+        30
+      );
+      this.googlePhotorealistic.maximumScreenSpaceError +=
+        (googleDesiredSse - this.googlePhotorealistic.maximumScreenSpaceError) * 0.35;
+    }
+    if (this.osmBuildings) {
+      // Late frames degrade the whole visible city uniformly — a higher error
+      // for every building tile at once — rather than starving the request
+      // queue and leaving detailed islands beside empty blocks.
+      const buildingDesiredSse = CesiumMath.clamp(
+        BUILDING_BASE_SCREEN_SPACE_ERROR + travelPressure * 4 + pressure * 12,
+        BUILDING_BASE_SCREEN_SPACE_ERROR,
+        36
+      );
+      this.osmBuildings.maximumScreenSpaceError +=
+        (buildingDesiredSse - this.osmBuildings.maximumScreenSpaceError) * 0.35;
+    }
+    this.viewer.resolutionScale += (desiredScale - this.viewer.resolutionScale) * 0.35;
   }
 }

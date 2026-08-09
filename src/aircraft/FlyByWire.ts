@@ -1,36 +1,77 @@
 import * as THREE from "three";
 import type { AirframeModel } from "./AeroModel";
 import type { ControlDeflection } from "./Aerodynamics";
+import { approach } from "../utils/smoothing";
 
 /**
  * The assist layer between the player's stick and the control surfaces.
  *
- * Underneath is now a real airframe that will happily depart, spin and mush
- * into the ground if mishandled — which is the point. But a raw airframe on a
- * keyboard is unflyable: a key is fully deflected or not at all, with none of
- * the fine modulation a stick gives. So normal law converts the stick into a
- * *demand* and closes a loop around it, exactly as a real fly-by-wire aircraft
- * does, while direct law hands the surfaces straight to the player.
+ * Underneath is a real airframe that will happily depart, spin and mush into
+ * the ground if mishandled — which is the point. What changes between the three
+ * control laws is not the aeroplane but what the stick *means*:
  *
- *  - **Normal law** — pitch commands a load factor, roll commands a rate, and
- *    the protections hold alpha and bank inside the envelope. Hands off, the
- *    aircraft holds its attitude.
- *  - **Direct law** — surface deflection is the stick position. Departures,
- *    spins and the Cobra are all available, and all your problem.
+ *  - **Assisted** — the default, and the one a first-time player meets. Roll
+ *    commands a roll *rate* and the aircraft holds whatever bank it is left in;
+ *    pitch commands a blended load-factor / pitch-rate demand; yaw coordinates
+ *    itself; trim looks after itself; alpha and g are progressively protected;
+ *    and a genuine departure gets a light recovery hand on the controls.
+ *  - **Realistic** — the same loops with the gameplay assistance taken out:
+ *    higher limits, weaker protections, no departure recovery, no auto-trim.
+ *    Modern fly-by-wire, not a safety net.
+ *  - **Direct** — surface deflection *is* stick position. Departures, spins and
+ *    the Cobra are all available, and all your problem.
+ *
+ * One flight model, three interpretations of the stick. Nothing below changes
+ * the aerodynamics, the mass or the thrust.
+ *
+ * ## Why roll is a rate command with a bank memory
+ *
+ * The obvious keyboard failure is a rate command with no memory: hold the key
+ * for two seconds at 195°/s and the aircraft rolls through 390°, inverted and
+ * still going. The obvious over-correction is an *angle* command, where the key
+ * slews a bank reference — that cannot run away, but it also cannot roll, so
+ * aerobatics disappear and the aircraft feels like it is on rails.
+ *
+ * What a pilot actually expects is both: the stick sets a roll rate, and
+ * releasing it stops the roll *where it is*. So the reference tracks the
+ * aircraft while the stick is deflected and freezes the moment it is released.
+ * Bank at 35° and let go, and the aeroplane stays at 35° and keeps turning —
+ * which is the single behaviour that makes turning comprehensible without
+ * anyone explaining it.
+ *
+ * ## Why pitch is a C* law
+ *
+ * A pure load-factor command is meaningless at low speed, where the wing cannot
+ * make the g being demanded, and a pure pitch-rate command is unpleasant at
+ * high speed, where a modest rate is an enormous load. The classic answer is
+ * C\* — a weighted blend of load factor and pitch rate whose crossover sits at a
+ * chosen speed. Below it the pitch-rate term dominates and the stick behaves
+ * like a rate command; above it the load-factor term dominates and the stick
+ * behaves like a g command. The blend is continuous, so nothing switches.
  */
+
+/** The three interpretations of the stick. One flight model underneath. */
+export type ControlLawMode = "assisted" | "realistic" | "direct";
 
 export interface FlyByWireInput {
   pitch: number;
-  /** -1..1 pitch trim: the flight path normal law holds hands-off. */
+  /** -1..1 pitch trim: a standing bias on the pitch demand. */
   pitchTrim: number;
   roll: number;
   yaw: number;
-  /** True to bypass the protections entirely. */
-  directLaw: boolean;
-  /** Auto-level the wings when the stick is centred. */
-  autoLevel: boolean;
-  /** Finish levelling after a rudder-only turn. */
-  recoverBank: boolean;
+  /** Which control law owns the surfaces this frame. */
+  law: ControlLawMode;
+  /**
+   * Keep the aircraft inside its attitude envelope.
+   *
+   * On, the assisted law will not roll past its bank limit or pitch past its
+   * attitude limit however long the key is held, and eases a steep bank back
+   * to the hold band when the stick is centred — which is what makes a held
+   * key survivable for a first-time player. Off, both are only *resisted*, so
+   * a deliberate full deflection still rolls the aircraft all the way round
+   * and a sustained pull still flies a loop.
+   */
+  envelopeProtection: boolean;
 }
 
 export interface FlyByWireSense {
@@ -52,37 +93,265 @@ export interface FlyByWireSense {
   loadFactor: number;
   /** Bank angle, radians, positive right-wing-down. */
   bank: number;
+  /** Nose elevation above the horizon, radians. */
+  pitchAttitude: number;
   /** Sideslip angle, radians, positive with the relative wind from the right. */
   beta: number;
   airspeed: number;
   /** True while any wheel is on the ground. */
   onGround: boolean;
+  /** Landing configuration — softens the protections for the flare. */
+  gearDown: boolean;
+  /** Signed error from the runway heading captured at spawn/taxi, radians. */
+  groundHeadingError: number;
 }
 
-/** Alpha the protection will not let the aircraft exceed, as a fraction of stall. */
-const ALPHA_PROTECTION = 0.92;
-/** Positive load-factor limit under normal law. */
-const G_LIMIT = 8.5;
-/** Bank the protection rolls back from, radians (~67°). */
-const BANK_LIMIT = 1.17;
-/** Bank the aircraft will simply hold with the stick centred, radians (~33°). */
-const BANK_HOLD_LIMIT = 0.58;
+/** Everything the development telemetry panel and the tests read back. */
+export interface ControlTelemetry {
+  law: ControlLawMode;
+  /** rad/s the roll loop is being asked for, and what the airframe is doing. */
+  rollRateCommand: number;
+  rollRate: number;
+  /** Bank the law is holding, and the measured bank, radians. */
+  bankReference: number;
+  bank: number;
+  /** C* demand and the measured C*, both in g-equivalent units. */
+  pitchDemand: number;
+  cStar: number;
+  loadFactor: number;
+  pitchRate: number;
+  alpha: number;
+  beta: number;
+  elevator: number;
+  aileron: number;
+  rudder: number;
+  autoTrim: number;
+  /** 0 = no authority removed, 1 = fully protected. */
+  alphaProtection: number;
+  gProtection: number;
+  bankProtection: number;
+  /** 0..1 how hard the departure-recovery layer is currently intervening. */
+  departure: number;
+}
+
+/**
+ * Everything that differs between Assisted and Realistic.
+ *
+ * Direct law never reaches this table — it hands the surfaces straight over.
+ */
+interface LawGains {
+  /** Peak commanded roll rate at full stick, rad/s. */
+  maxRollRate: number;
+  /** Bank the aircraft simply holds with the stick centred, radians. */
+  bankHold: number;
+  /**
+   * Hard bank the law will not roll past, radians.
+   *
+   * `Infinity` means the law does not limit bank at all — it is still rate
+   * commanded and still holds what it is left in, but a determined pilot can
+   * roll the aircraft right round.
+   */
+  bankLimit: number;
+  /** Pitch attitude beyond which nose-up authority starts fading, radians. */
+  pitchLimitUp: number;
+  /** Pitch attitude beyond which nose-down authority starts fading, radians. */
+  pitchLimitDown: number;
+  /** Load factor a full pull adds to the C* demand. */
+  pullDemand: number;
+  /** Load factor a full push subtracts. */
+  pushDemand: number;
+  /** Positive load-factor limit. */
+  gLimit: number;
+  /** Negative load-factor limit. */
+  gLimitNegative: number;
+  /** Alpha ceiling, as a fraction of the wing's stall angle. */
+  alphaProtection: number;
+  /** Turn-coordination strength, 0..1. */
+  coordination: number;
+  /** Auto-trim integrator gain; zero disables it. */
+  autoTrimGain: number;
+  /** Departure-recovery strength; zero disables it. */
+  departureRecovery: number;
+}
+
+const ASSISTED: LawGains = {
+  maxRollRate: 3.4,
+  bankHold: 0.96,
+  bankLimit: 1.24,
+  pitchLimitUp: 1.16,
+  pitchLimitDown: 0.96,
+  pullDemand: 8,
+  pushDemand: 3.2,
+  gLimit: 8.5,
+  gLimitNegative: -2.6,
+  alphaProtection: 0.9,
+  coordination: 1,
+  autoTrimGain: 0.14,
+  departureRecovery: 1
+};
+
+const REALISTIC: LawGains = {
+  maxRollRate: 4.2,
+  bankHold: 1.3,
+  // Modern fighter fly-by-wire limits roll *rate*, not bank angle. Realistic
+  // therefore rolls all the way round on a held stick, and it is the pilot's
+  // job to stop it.
+  bankLimit: Infinity,
+  pitchLimitUp: Infinity,
+  pitchLimitDown: Infinity,
+  pullDemand: 11,
+  pushDemand: 4.5,
+  gLimit: 9.5,
+  gLimitNegative: -3.4,
+  alphaProtection: 1.06,
+  coordination: 0.55,
+  autoTrimGain: 0,
+  departureRecovery: 0
+};
+
+export function gainsForLaw(law: ControlLawMode): LawGains {
+  return law === "realistic" ? REALISTIC : ASSISTED;
+}
+
+/** Stick travel below which an axis counts as released. */
+const STICK_DEADBAND = 0.04;
+/** Bank error → commanded roll rate, per second. */
+const BANK_TRACK_GAIN = 3.2;
+/** Roll-rate error → aileron. */
+const ROLL_RATE_GAIN = 0.5;
+/** How fast a bank steeper than the hold band eases back to it, per second. */
+const BANK_WASHOUT = 0.7;
+/**
+ * Roll deceleration the protection assumes it has available, rad/s².
+ *
+ * The bank limit is enforced as a braking curve — the fastest roll rate that
+ * can still be stopped in the bank remaining — rather than as a fade over a
+ * fixed band. A fixed band is the wrong shape: at 195°/s a 16° band is crossed
+ * in a tenth of a second, so the commanded rate collapses almost as abruptly
+ * as the hard stop it was meant to replace. `√(2·a·margin)` decelerates
+ * smoothly from wherever the roll happens to be and reaches zero exactly at
+ * the limit, at any rate and from any bank.
+ */
+const ROLL_BRAKE = 12;
+/**
+ * C* crossover speed, m/s.
+ *
+ * Below this the pitch-rate term dominates the blend, above it the load-factor
+ * term does. 122 m/s (~237 kt) is the conventional value and sits sensibly
+ * between this airframe's approach speed and its cruise.
+ */
+const CSTAR_CROSSOVER = 122;
+const GRAVITY = 9.81;
+/** C* error → elevator. */
+const CSTAR_GAIN = 0.3;
+/**
+ * Pitch rate a full stick commands on the ground, for rotation, rad/s.
+ *
+ * A real rotation is a deliberate ~5–8°/s raise of the nose to the liftoff
+ * attitude, not a snap. The previous 0.55 (~31°/s) drove the aircraft to 40°
+ * alpha in a second: the mains never carried the roll, the wing stalled on the
+ * runway, and the jet either rocketed vertically or thrashed. Held to a real
+ * rate, the nose comes up, the attitude is captured (see GROUND_ROTATE_ATTITUDE)
+ * and the aircraft flies off when it has the speed to.
+ */
+const GROUND_PITCH_RATE = 0.12;
+/**
+ * Nose-up attitude the ground rotation eases toward, radians (~11°).
+ *
+ * Past this the nose-up rate command is faded out, so back-stick on the runway
+ * settles at a liftoff attitude and holds it instead of continuing to pitch the
+ * aircraft over onto its tail.
+ */
+const GROUND_ROTATE_ATTITUDE = 0.19;
+/**
+ * Largest standing bias auto-trim may accumulate.
+ *
+ * Deliberately small. This exists to null the residual of a proportional loop
+ * in steady flight, and nothing else; a trim authority large enough to fly the
+ * aircraft is a trim authority that can quietly *become* the pilot's input.
+ */
+const AUTO_TRIM_LIMIT = 0.18;
 
 export class FlyByWire {
-  /** Integrated pitch trim, so the aircraft holds an attitude hands-off. */
-  private pitchTrim = 0;
+  /**
+   * The bank the pilot has left the aircraft in, radians.
+   *
+   * Held between frames, which is what separates a deliberate bank from a
+   * disturbance. Rudder, a gust and dihedral effect all move the *measured*
+   * bank; only the roll axis moves this. The tracker then rejects the
+   * difference — so a rudder input yaws the aeroplane without quietly undoing
+   * the turn the pilot rolled into.
+   */
+  private bankReference = 0;
+  /**
+   * Seconds the roll stick has been held near full deflection.
+   *
+   * A tap is a gentle, protected correction; a *sustained* full-stick hold is a
+   * deliberate request for a full aileron roll. Timing the hold is what lets the
+   * assisted law offer both from the same key: below the threshold the bank
+   * protection still catches an accidental over-bank, and past it the cap is
+   * lifted so the aircraft rolls all the way round without dropping to a manual
+   * law. Reset the instant the stick eases, so the next tap is protected again.
+   */
+  private rollHoldTime = 0;
+  /**
+   * False until the reference has been synchronised to the airframe once.
+   *
+   * A fresh controller has no idea what attitude it has been handed — a respawn
+   * mid-turn, or control passing back from direct law. Adopting the measured
+   * bank exactly once, rather than continuously, is the whole trick: continuous
+   * adoption makes the reference a neutral integrator that follows the aircraft
+   * wherever the spiral mode walks it, so a set bank quietly bleeds off over
+   * ten seconds instead of being held.
+   */
+  private hasReference = false;
+  /** Standing elevator bias the trim integrator has worked out. */
+  private autoTrim = 0;
+  /** Smoothed departure severity, so the recovery layer fades rather than snaps. */
+  private departure = 0;
+
+  private readonly state: ControlTelemetry = {
+    law: "assisted",
+    rollRateCommand: 0,
+    rollRate: 0,
+    bankReference: 0,
+    bank: 0,
+    pitchDemand: 1,
+    cStar: 1,
+    loadFactor: 1,
+    pitchRate: 0,
+    alpha: 0,
+    beta: 0,
+    elevator: 0,
+    aileron: 0,
+    rudder: 0,
+    autoTrim: 0,
+    alphaProtection: 0,
+    gProtection: 0,
+    bankProtection: 0,
+    departure: 0
+  };
+
+  /** Live controller state, for the development telemetry panel and tests. */
+  get telemetry(): Readonly<ControlTelemetry> {
+    return this.state;
+  }
 
   reset(): void {
-    this.pitchTrim = 0;
+    this.bankReference = 0;
+    this.hasReference = false;
+    this.autoTrim = 0;
+    this.departure = 0;
+    this.rollHoldTime = 0;
   }
 
   /**
    * Turn stick into surface deflections.
    *
-   * Control authority is scaled by dynamic pressure so the surfaces do less at
-   * high speed — without it, full deflection at Mach 1 commands a rate no
-   * airframe or pilot would survive, and the aircraft feels twitchy exactly
-   * where a real one stiffens up.
+   * Control authority is scaled by airspeed so the surfaces do less at high
+   * speed — without it, full deflection at Mach 1 commands a rate no airframe
+   * or pilot would survive, and the aircraft feels twitchy exactly where a real
+   * one stiffens up.
    */
   compute(
     input: FlyByWireInput,
@@ -91,127 +360,504 @@ export class FlyByWire {
     controls: ControlDeflection,
     dt: number
   ): void {
-    const speedRatio = THREE.MathUtils.clamp(sense.airspeed / Math.max(40, airframe.stallSpeed * 5), 0, 1);
-    // Gain schedule: full authority at low speed where it is needed to rotate,
-    // tapering to about a third at the top of the envelope.
-    const authority = THREE.MathUtils.lerp(1, 0.34, speedRatio * speedRatio);
+    this.state.law = input.law;
+    this.state.bank = sense.bank;
+    this.state.rollRate = sense.rollRate;
+    this.state.pitchRate = sense.pitchRate;
+    this.state.loadFactor = sense.loadFactor;
+    this.state.alpha = sense.alpha;
+    this.state.beta = sense.beta;
 
-    if (input.directLaw) {
-      // No gain schedule in direct law — the whole point is unmediated
-      // authority, and scaling it back put the Cobra out of reach.
-      controls.elevator = input.pitch;
-      controls.aileron = input.roll;
-      controls.rudder = input.yaw;
-      // Trim decays back to neutral so returning to normal law is not a jolt.
-      this.pitchTrim *= 1 - Math.min(1, dt * 2);
+    if (input.law === "direct") {
+      // ── Direct law: unprotected, but not violent ────────────────────────────
+      // The old direct law was a raw surface passthrough — full stick was full
+      // deflection at any speed, so a flick of aileron at 400 kt commanded a
+      // ~200°/s snap the pilot could neither meter nor stop. A real F-22 has no
+      // mechanical reversion; even its most manual mode is still fly-by-wire,
+      // where control power falls with dynamic pressure and a rate damper keeps
+      // the axes from running away. So this keeps the *protections* off — no
+      // bank, g, alpha or attitude limit, so loops, full rolls and the Cobra are
+      // all still available — while scheduling authority with airspeed and
+      // adding a light damper, which is what turns "violent and uncontrollable"
+      // into "manual and demanding". Low-speed authority stays near full, so the
+      // high-alpha handling the direct law exists for is untouched.
+      const speedRatio = THREE.MathUtils.clamp(
+        sense.airspeed / Math.max(40, airframe.stallSpeed * 5),
+        0,
+        1
+      );
+      const q = speedRatio * speedRatio;
+      const rollAuthority = THREE.MathUtils.lerp(1, 0.4, q);
+      const pitchAuthority = THREE.MathUtils.lerp(1, 0.62, q);
+      // Deliberately far lighter than the assisted rate loops: enough that a
+      // commanded rate settles instead of accelerating without bound, not so
+      // much that it flattens the response into normal law. Pitch is left
+      // undamped so the Cobra's aft-stick snap still departs cleanly.
+      const rollDamp = sense.rollRate * 0.09;
+      const yawDamp = sense.yawRate * 0.06;
+      controls.elevator = THREE.MathUtils.clamp(
+        (input.pitch + input.pitchTrim) * pitchAuthority,
+        -1,
+        1
+      );
+      controls.aileron = THREE.MathUtils.clamp(input.roll * rollAuthority - rollDamp, -1, 1);
+      controls.rudder = THREE.MathUtils.clamp(input.yaw * rollAuthority - yawDamp, -1, 1);
+      // Keep the reference under the aircraft, so handing control back to an
+      // assisted law holds the attitude it is actually in rather than snapping
+      // to a stale one.
+      this.bankReference = sense.bank;
+      this.hasReference = true;
+      this.autoTrim = 0;
+      this.departure = 0;
+      this.publish(controls, 0, 0, 0, 0, 0, 1);
       return;
     }
 
-    // ── Pitch: load-factor demand with alpha and g protection ───────────────
-    const alphaLimit = airframe.stallAlpha * ALPHA_PROTECTION;
-    // How much of the alpha budget is already spent. As this approaches 1 the
-    // protection washes out nose-up authority entirely, so the stick simply
-    // stops producing more alpha rather than stalling the wing.
-    const alphaMargin = THREE.MathUtils.clamp(1 - sense.alpha / alphaLimit, 0, 1);
-    const gMargin = THREE.MathUtils.clamp(1 - sense.loadFactor / G_LIMIT, 0, 1);
-    const noseUpAllowed = Math.min(alphaMargin, gMargin);
+    const gains = gainsForLaw(input.law);
+    const speedRatio = THREE.MathUtils.clamp(
+      sense.airspeed / Math.max(40, airframe.stallSpeed * 5),
+      0,
+      1
+    );
+    // Gain schedule: full authority at low speed where it is needed to rotate,
+    // tapering to about a third at the top of the envelope.
+    const authority = THREE.MathUtils.lerp(1, 0.36, speedRatio * speedRatio);
 
-    // Pilot trim biases the demand, so a trimmed climb is held hands-off.
-    const stick = THREE.MathUtils.clamp(input.pitch + input.pitchTrim, -1, 1);
-    let pitchCommand = stick >= 0 ? stick * noseUpAllowed : stick;
+    this.updateDeparture(sense, airframe, gains, dt);
 
-    // Hands off, hold the current attitude: integrate the residual pitch rate
-    // into trim so the aeroplane stops drifting nose-up or nose-down.
-    if (Math.abs(input.pitch) < 0.05 && !sense.onGround) {
-      // Integral of the rate *error* (target zero), so a nose that is dropping
-      // winds in nose-up trim. Reinforcing the rate instead of opposing it is
-      // positive feedback, and pitches the aircraft straight into the ground.
-      this.pitchTrim -= sense.pitchRate * dt * 1.6;
-      this.pitchTrim = THREE.MathUtils.clamp(this.pitchTrim, -0.6, 0.6);
+    const roll = this.rollCommand(input, sense, airframe, gains, dt);
+    const pitch = this.pitchCommand(input, sense, airframe, gains, authority, dt);
+    const yaw = this.yawCommand(input, sense, gains, roll.aileron);
+
+    // ── Departure recovery ────────────────────────────────────────────────────
+    // Only reached under a genuine loss of control: high alpha *and* large
+    // sideslip *and* real rotation. It does not teleport the attitude, zero the
+    // rates or fake velocity — it flies the recovery a pilot would, by unloading
+    // alpha, damping the rotation and using rudder rather than aileron while
+    // the wing is separated.
+    const severity = this.departure;
+    if (severity > 0.001) {
+      const unload = THREE.MathUtils.clamp(-0.4 - sense.pitchRate * 0.55, -1, 0.1);
+      const dampRoll = THREE.MathUtils.clamp(-sense.rollRate * 0.22, -0.5, 0.5);
+      const antiSpin = THREE.MathUtils.clamp(-sense.yawRate * 0.7 + sense.beta * 0.5, -1, 1);
+      controls.elevator = THREE.MathUtils.lerp(pitch.elevator, unload, severity);
+      controls.aileron = THREE.MathUtils.lerp(roll.aileron, dampRoll, severity);
+      controls.rudder = THREE.MathUtils.lerp(yaw, antiSpin, severity);
     } else {
-      this.pitchTrim *= 1 - Math.min(1, dt * 0.8);
-    }
-    pitchCommand += this.pitchTrim;
-
-    // Load-factor demand — the heart of the system.
-    //
-    // Lift acts perpendicular to the wings, so in a bank only cos(φ) of it
-    // opposes gravity: holding altitude needs n = 1/cos(φ). This closes the
-    // loop on the *measured* load factor rather than feeding forward from bank
-    // angle, so it self-corrects instead of guessing — a pure feed-forward term
-    // either under-pulls and descends or over-pulls and balloons, depending
-    // entirely on speed.
-    if (!sense.onGround && Math.abs(input.pitch) < 0.05) {
-      const cosBank = Math.max(0.25, Math.cos(sense.bank));
-      const demand = Math.min(1 / cosBank, 4);
-      pitchCommand += THREE.MathUtils.clamp((demand - sense.loadFactor) * 2.4, -0.6, 2.0);
+      controls.elevator = pitch.elevator;
+      controls.aileron = roll.aileron;
+      controls.rudder = yaw;
     }
 
-    // Rate damping. This is the term that removes the wallowing oscillation:
-    // it opposes whatever pitch rate the airframe has that the pilot did not
-    // ask for.
-    const pitchRateError = pitchCommand * 1.7 - sense.pitchRate;
-    controls.elevator = THREE.MathUtils.clamp(pitchRateError * 0.55 * authority, -1, 1);
+    this.publish(
+      controls,
+      roll.rateCommand,
+      pitch.demand,
+      pitch.cStar,
+      pitch.alphaProtection,
+      pitch.gProtection,
+      roll.bankProtection
+    );
+  }
 
-    // ── Roll: rate demand with bank protection ──────────────────────────────
-    let rollCommand = input.roll;
-    if (Math.abs(input.roll) < 0.05) {
-      const overBank = Math.abs(sense.bank) - BANK_LIMIT;
-      if (input.recoverBank) {
-        // A/D is a rudder-axis command, not an invitation for dihedral effect to
-        // roll the aircraft into a knife edge. Hold wings level while the pedal
-        // is down and complete the rollout after release. A deliberate bank from
-        // the roll axis still takes priority because this branch only runs with
-        // the stick centred.
-        rollCommand = THREE.MathUtils.clamp(-sense.bank * 1.35, -1, 1);
-      } else if (overBank > 0) {
-        // Past the limit, roll back toward it.
-        rollCommand = -Math.sign(sense.bank) * THREE.MathUtils.clamp(overBank * 1.4, 0, 1);
-      } else if (input.autoLevel && !sense.onGround && Math.abs(sense.bank) > BANK_HOLD_LIMIT) {
-        // Only roll back from a *steep* bank. Snapping to wings-level on every
-        // release means the aircraft cannot be left in a turn at all — you have
-        // to hold the stick for the whole circle. Real fly-by-wire holds any
-        // bank inside this band and only recovers from beyond it.
-        rollCommand = -Math.sign(sense.bank) * Math.min(1, (Math.abs(sense.bank) - BANK_HOLD_LIMIT) * 1.8);
+  private publish(
+    controls: ControlDeflection,
+    rollRateCommand: number,
+    pitchDemand: number,
+    cStar: number,
+    alphaProtection: number,
+    gProtection: number,
+    bankAllowance: number
+  ): void {
+    this.state.rollRateCommand = rollRateCommand;
+    this.state.bankReference = this.bankReference;
+    this.state.pitchDemand = pitchDemand;
+    this.state.cStar = cStar;
+    this.state.elevator = controls.elevator;
+    this.state.aileron = controls.aileron;
+    this.state.rudder = controls.rudder;
+    this.state.autoTrim = this.autoTrim;
+    this.state.alphaProtection = alphaProtection;
+    this.state.gProtection = gProtection;
+    this.state.bankProtection = 1 - bankAllowance;
+    this.state.departure = this.departure;
+  }
+
+  /**
+   * How far outside the flight envelope the aircraft actually is.
+   *
+   * All three conditions have to hold at once. A high-alpha pass with the ball
+   * centred is a manoeuvre, not a departure, and intervening there would delete
+   * exactly the flying the aircraft exists for.
+   */
+  private updateDeparture(
+    sense: FlyByWireSense,
+    airframe: AirframeModel,
+    gains: LawGains,
+    dt: number
+  ): void {
+    if (gains.departureRecovery <= 0 || sense.onGround) {
+      this.departure = approach(this.departure, 0, 6, dt);
+      return;
+    }
+    const alphaRatio = Math.abs(sense.alpha) / Math.max(0.05, airframe.stallAlpha);
+    const rateMagnitude = Math.hypot(sense.rollRate, sense.yawRate, sense.pitchRate);
+    const severity =
+      THREE.MathUtils.smoothstep(alphaRatio, 1.15, 1.65)
+      * THREE.MathUtils.smoothstep(Math.abs(sense.beta), 0.26, 0.55)
+      * THREE.MathUtils.smoothstep(rateMagnitude, 1.2, 2.6)
+      * gains.departureRecovery;
+    // Fade in quickly, out slowly: the recovery has to arrive before the spin
+    // develops, and leaving early hands back a still-departed aeroplane.
+    this.departure = approach(this.departure, severity, severity > this.departure ? 7 : 1.6, dt);
+  }
+
+  /**
+   * Roll: a rate command that remembers where it was let go.
+   *
+   * While the stick is deflected the reference simply tracks the aircraft, so
+   * the loop is a pure rate command and the fighter rolls like a fighter. The
+   * frame the stick centres, the reference freezes and the same loop becomes a
+   * bank hold. There is no mode switch and nothing to see at the transition —
+   * the commanded rate is continuous across it.
+   */
+  private rollCommand(
+    input: FlyByWireInput,
+    sense: FlyByWireSense,
+    airframe: AirframeModel,
+    gains: LawGains,
+    dt: number
+  ): { aileron: number; rateCommand: number; bankProtection: number } {
+    if (!this.hasReference) {
+      this.bankReference = sense.bank;
+      this.hasReference = true;
+    }
+
+    const stick = THREE.MathUtils.clamp(input.roll, -1, 1);
+    const magnitude = Math.abs(stick);
+    const bank = sense.bank;
+
+    // ── Tap versus hold ───────────────────────────────────────────────────────
+    // Near-full deflection held for longer than a tap unlocks a full aileron
+    // roll even with the protection on. A brief nudge never reaches the
+    // threshold, so it stays a gentle, bank-limited correction; holding the key
+    // rolls the aircraft continuously all the way round. The aircraft has to be
+    // flying for it — on the runway this is nose-wheel territory, not aerobatics.
+    const held = magnitude > 0.82 && !sense.onGround;
+    this.rollHoldTime = held ? this.rollHoldTime + dt : 0;
+    const aerobatic = THREE.MathUtils.smoothstep(this.rollHoldTime, 0.3, 0.85);
+
+    // Bank protection as a braking curve: the fastest roll rate that can still
+    // be arrested in the bank remaining. Rolling *away* from the limit is never
+    // restricted. With the protection off the curve keeps a third of the
+    // commanded rate, so steep bank is resisted — nothing is over-banked by
+    // accident — but a deliberate full deflection still rolls right round and
+    // aerobatics stay available without dropping to direct law.
+    const margin = Math.max(0, gains.bankLimit - Math.abs(bank));
+    const brakeRate = Number.isFinite(margin) ? Math.sqrt(2 * ROLL_BRAKE * margin) : Infinity;
+    let bankAllowance = 1;
+
+    let rateCommand: number;
+    if (magnitude > STICK_DEADBAND) {
+      // Stick deflected: rate command, with the reference following the
+      // aircraft so releasing holds whatever bank has been reached.
+      this.bankReference = bank;
+      rateCommand = stick * gains.maxRollRate;
+      const increasingBank = bank === 0 || Math.sign(rateCommand) === Math.sign(bank);
+      if (increasingBank) {
+        // With protection off, a third of the rate always survives. With it on,
+        // the floor starts at zero (fully protected tap) and lifts toward the
+        // full commanded rate as the hold passes the tap threshold — that is
+        // what turns a held key into a continuous roll.
+        const floor = input.envelopeProtection
+          ? Math.abs(rateCommand) * aerobatic
+          : Math.abs(rateCommand) * 0.34;
+        const capped = Math.min(Math.abs(rateCommand), Math.max(brakeRate, floor));
+        bankAllowance = capped / Math.max(1e-6, Math.abs(rateCommand));
+        rateCommand = Math.sign(rateCommand) * capped;
       }
-    }
-    const rollRateError = rollCommand * 3.4 - sense.rollRate;
-    controls.aileron = THREE.MathUtils.clamp(rollRateError * 0.42, -1, 1);
-
-    // ── Yaw: pilot rudder plus turn coordination ────────────────────────────
-    // A banked turn needs rudder to stay balanced; without it the nose slides
-    // out of the turn and the aircraft skids. Real fly-by-wire does this
-    // silently, and it is most of why an assisted turn feels clean.
-    // A yaw damper closing the loop on measured sideslip, which is what a real
-    // turn coordinator does. Feeding forward from bank angle or roll rate only
-    // guesses at the slip the turn will produce; driving the measured value to
-    // zero handles adverse yaw, the established turn and a gust identically.
-    // Positive beta means the relative wind is from the right, i.e. the nose
-    // is left of the velocity vector — so the correction is right rudder, the
-    // same sign as beta. Getting this backwards drove the slip it was meant to
-    // remove, and with too much gain on top it diverged into a flat spin.
-    // The damper stands down while the pilot is on the pedals: a deliberate
-    // slip, a crosswind landing or a flat-plate yaw all need the sideslip the
-    // damper exists to remove, and fighting the pilot for it made full rudder
-    // barely move the nose.
-    const pedal = Math.abs(input.yaw) > 0.05;
-    if (sense.onGround) {
-      // On the runway the same axis is direct nose-wheel/rudder steering.
-      controls.rudder = input.yaw;
-    } else if (pedal) {
-      // Normal law commands a yaw *rate*, not unlimited rudder deflection. Raw
-      // rudder at speed drove the lightly damped Dutch-roll mode past 600°/s,
-      // which looked like a random teleport/roll rather than a turn.
-      const targetYawRate = input.yaw * 0.7;
-      controls.rudder = THREE.MathUtils.clamp((targetYawRate - sense.yawRate) * 0.9, -1, 1);
     } else {
-      // With the pedals released, damp both yaw rate and sideslip. Positive beta
-      // needs positive rudder to weathercock the nose into the relative wind.
-      controls.rudder = THREE.MathUtils.clamp(
-        sense.beta * 0.9 - sense.yawRate * 0.58,
-        -0.75,
-        0.75
+      // Stick centred: hold the bank the pilot left behind.
+      if (input.envelopeProtection && Math.abs(this.bankReference) > gains.bankHold) {
+        // Only *steep* banks roll out, and only to the edge of the hold band.
+        // Snapping to wings-level on every release means the aircraft cannot be
+        // left in a turn at all, and you have to hold the stick for the whole
+        // circle.
+        const edge = Math.sign(this.bankReference) * gains.bankHold;
+        this.bankReference = approach(this.bankReference, edge, BANK_WASHOUT, dt);
+      }
+      if (input.envelopeProtection) {
+        this.bankReference = THREE.MathUtils.clamp(
+          this.bankReference,
+          -gains.bankLimit,
+          gains.bankLimit
+        );
+      }
+      rateCommand = THREE.MathUtils.clamp(
+        (this.bankReference - bank) * BANK_TRACK_GAIN,
+        -gains.maxRollRate,
+        gains.maxRollRate
       );
     }
+
+    // Past the hard limit — arrived at through a departure, a gust or direct
+    // law — add a gentle roll back toward it. This is a tendency, not a snap,
+    // and it is part of the protection rather than something imposed on a pilot
+    // who has deliberately turned the protection off.
+    const excess = Math.abs(bank) - gains.bankLimit;
+    if (input.envelopeProtection && excess > 0) {
+      // Faded out while a deliberate roll is unlocked, so the roll-back tendency
+      // does not fight the very rotation the held key is asking for.
+      rateCommand -= (1 - aerobatic) * Math.sign(bank) * Math.min(excess * 1.6, 1.2);
+    }
+
+    // Model-based feed-forward: the aileron deflection this airframe actually
+    // needs to *sustain* the commanded rate, from its own roll-damping
+    // derivative. Without it a proportional loop always runs 20-30 % short of
+    // the rate it was asked for, and the shortfall changes with speed — which
+    // is precisely the "unpredictable" part of a keyboard roll.
+    const speed = Math.max(50, sense.airspeed);
+    const feedForward = THREE.MathUtils.clamp(
+      (-airframe.clP * ((rateCommand * airframe.span) / (2 * speed))) / Math.max(0.01, airframe.clAileron),
+      -0.85,
+      0.85
+    );
+    const aileron = THREE.MathUtils.clamp(
+      feedForward + (rateCommand - sense.rollRate) * ROLL_RATE_GAIN,
+      -1,
+      1
+    );
+    return { aileron, rateCommand, bankProtection: bankAllowance };
+  }
+
+  /**
+   * Pitch: a C* demand with continuous alpha and g protection.
+   *
+   * Lift acts perpendicular to the wings, so in a bank only cos φ of it opposes
+   * gravity: holding the flight path needs n = 1/cos φ. That compensation is
+   * always on rather than gated behind "the pilot is not touching pitch" —
+   * gating it meant a bank produced no turn at all unless the stick happened to
+   * be centred.
+   */
+  private pitchCommand(
+    input: FlyByWireInput,
+    sense: FlyByWireSense,
+    airframe: AirframeModel,
+    gains: LawGains,
+    authority: number,
+    dt: number
+  ): {
+    elevator: number;
+    demand: number;
+    cStar: number;
+    alphaProtection: number;
+    gProtection: number;
+  } {
+    const stick = THREE.MathUtils.clamp(input.pitch + input.pitchTrim, -1, 1);
+
+    if (sense.onGround) {
+      // Rotation is a direct pitch-rate command. A load-factor loop is
+      // meaningless with the wheels carrying the weight — it would demand 1 g
+      // of lift the wing cannot make at taxi speed and hold full nose-up.
+      this.autoTrim = 0;
+      // Fade the nose-up command out as the liftoff attitude is reached, so the
+      // nose rises to it and holds rather than pitching the aircraft over onto
+      // its tail. Nose-down authority is never faded — the pilot can always
+      // lower the nose back to the runway.
+      const attitudeFade = stick > 0
+        ? 1 - THREE.MathUtils.smoothstep(
+          sense.pitchAttitude,
+          GROUND_ROTATE_ATTITUDE * 0.6,
+          GROUND_ROTATE_ATTITUDE
+        )
+        : 1;
+      const rateCommand = stick * GROUND_PITCH_RATE * attitudeFade;
+      const elevator = THREE.MathUtils.clamp((rateCommand - sense.pitchRate) * 1.15, -1, 1);
+      return { elevator, demand: rateCommand, cStar: sense.pitchRate, alphaProtection: 0, gProtection: 0 };
+    }
+
+    // ── Protections ───────────────────────────────────────────────────────────
+    // Both are continuous authority reductions, not switches. As the aircraft
+    // approaches a limit the share of nose-up (or nose-down) command that
+    // survives is faded toward zero, so the stick progressively stops producing
+    // more of whatever is running out. The pilot feels the aircraft giving them
+    // everything physics safely allows, rather than the game ignoring them.
+    const alphaLimit = airframe.stallAlpha * gains.alphaProtection;
+    const alphaUsed = THREE.MathUtils.smoothstep(sense.alpha, alphaLimit * 0.72, alphaLimit);
+    const gUsed = THREE.MathUtils.smoothstep(sense.loadFactor, gains.gLimit * 0.78, gains.gLimit);
+    const negativeGUsed = THREE.MathUtils.smoothstep(
+      -sense.loadFactor,
+      -gains.gLimitNegative * 0.75,
+      -gains.gLimitNegative
+    );
+
+    // Pitch attitude protection. Alpha and g protection alone do not stop a
+    // held back-stick from flying a loop — the aircraft is comfortably inside
+    // its envelope the whole way round — and a first-time player holding W into
+    // a loop at low level is exactly the "runaway from a long keypress" this
+    // exists to prevent. Like every other protection here it is a continuous
+    // fade rather than a switch, and it only ever removes authority in the
+    // direction the nose is already going, so recovery from any attitude stays
+    // fully available. Realistic and Direct do not have it, so a loop remains a
+    // manoeuvre rather than a bug.
+    const limited = input.envelopeProtection;
+    const pitchUpUsed = limited && Number.isFinite(gains.pitchLimitUp)
+      ? THREE.MathUtils.smoothstep(
+        sense.pitchAttitude,
+        gains.pitchLimitUp * 0.62,
+        gains.pitchLimitUp
+      )
+      : 0;
+    const pitchDownUsed = limited && Number.isFinite(gains.pitchLimitDown)
+      ? THREE.MathUtils.smoothstep(
+        -sense.pitchAttitude,
+        gains.pitchLimitDown * 0.62,
+        gains.pitchLimitDown
+      )
+      : 0;
+
+    const noseUpAllowed = (1 - alphaUsed) * (1 - gUsed) * (1 - pitchUpUsed);
+    const noseDownAllowed = (1 - negativeGUsed) * (1 - pitchDownUsed);
+
+    // ── Neutral stick holds the flight path, not one g ────────────────────────
+    // Steady flight at climb angle γ needs lift = W·cos γ, so the load factor
+    // that *sustains* a climb is cos γ — not 1. Commanding a flat 1 g leaves a
+    // standing lift excess of W(1 − cos γ), which curves the trajectory upward:
+    // with the stick centred the nose creeps up, that grows γ, which grows the
+    // excess, which lifts the nose further. It is a slow divergence with no
+    // equilibrium short of the vertical, and it is why a hands-off aircraft
+    // wandered from 29° to 38° of pitch and 26 000 ft in fifty seconds with the
+    // pilot commanding nothing at all.
+    //
+    // Compensating with cos(pitch attitude) makes centred stick mean "hold the
+    // path you are on", level or climbing, which is both the correct
+    // flight-path-stable behaviour and the only one a player can predict.
+    const cosBank = Math.max(0.25, Math.cos(sense.bank));
+    const pathHold = Math.cos(THREE.MathUtils.clamp(sense.pitchAttitude, -1.45, 1.45));
+    // Turn compensation, capped so an over-banked recovery cannot demand a load
+    // factor the wing has no hope of making.
+    const holdG = Math.min(pathHold / cosBank, 4);
+    // A level turn is not a zero-pitch-rate condition: the nose has to track
+    // round the horizon at q = (g/V)·sin φ·tan φ. Since C* counts pitch rate as
+    // part of the demand, leaving that term out means the loop reads a
+    // correctly-flown turn as *over*-pulling and quietly lets the nose drop —
+    // roughly 150 m of altitude in fifteen seconds at 45°. Adding the pitch rate
+    // the turn genuinely requires makes the compensation exact at any bank.
+    const turnPitchRate = Math.min(
+      2.5,
+      (CSTAR_CROSSOVER * Math.abs(Math.sin(sense.bank) * Math.tan(THREE.MathUtils.clamp(sense.bank, -1.4, 1.4))))
+      / Math.max(60, sense.airspeed)
+    );
+    const holdCStar = holdG + turnPitchRate;
+
+    let demand = stick >= 0
+      ? holdCStar + stick * gains.pullDemand * noseUpAllowed
+      : holdCStar + stick * gains.pushDemand * noseDownAllowed;
+    demand = THREE.MathUtils.clamp(demand, gains.gLimitNegative, gains.gLimit + 6);
+
+    // C*: load factor blended with pitch rate. The pitch-rate term is what makes
+    // the nose answer *immediately* at low speed, where waiting for the wing to
+    // build g would feel like a delay; the load-factor term is what keeps a pull
+    // at Mach 1.5 from being a structural event.
+    const cStar = sense.loadFactor + (CSTAR_CROSSOVER / GRAVITY) * sense.pitchRate;
+    const error = demand - cStar;
+
+    // ── Auto-trim ─────────────────────────────────────────────────────────────
+    // A proportional loop cannot hold a demand exactly; the residual error is
+    // the standing elevator bias the pilot would otherwise trim out by hand. An
+    // integrator removes it — but only while the aircraft is somewhere an
+    // integrator makes sense. It stops during manoeuvring, near the stall and
+    // on the ground, so it can never wind up and hand back a kick on release.
+    // "Steady flight" is a narrow definition on purpose. The integrator has no
+    // way of knowing whether a persistent error is a trim residual or a
+    // manoeuvre it should keep out of, so it only runs where the two cannot be
+    // confused: stick centred, wings roughly level, nose near the horizon, no
+    // meaningful rotation and well clear of the stall. Outside that it freezes
+    // where it is rather than winding up — a saturated integrator is a standing
+    // nose-up command the pilot never asked for, and it will fly the aircraft
+    // into a climb on its own.
+    const manoeuvring = Math.abs(stick) > 0.12
+      || Math.abs(sense.loadFactor - 1) > 0.7
+      || Math.abs(sense.bank) > 0.7
+      || Math.abs(sense.pitchAttitude) > 0.3
+      || Math.abs(sense.pitchRate) > 0.06
+      || alphaUsed > 0.25
+      || this.departure > 0.01;
+    if (gains.autoTrimGain > 0 && !manoeuvring) {
+      this.autoTrim = THREE.MathUtils.clamp(
+        this.autoTrim + error * gains.autoTrimGain * dt,
+        -AUTO_TRIM_LIMIT,
+        AUTO_TRIM_LIMIT
+      );
+    } else if (gains.autoTrimGain <= 0) {
+      this.autoTrim = 0;
+    }
+
+    let command = error * CSTAR_GAIN * authority + this.autoTrim;
+    // The protections only ever remove authority in the direction that is
+    // running out; recovery in the opposite direction stays available at any
+    // alpha or load factor.
+    if (command > 0) command *= noseUpAllowed;
+    else command *= noseDownAllowed;
+
+    return {
+      elevator: THREE.MathUtils.clamp(command, -1, 1),
+      demand,
+      cStar,
+      alphaProtection: alphaUsed,
+      gProtection: gUsed
+    };
+  }
+
+  /**
+   * Yaw: pilot rudder plus turn coordination.
+   *
+   * A banked turn needs rudder to stay balanced; without it the nose slides out
+   * of the turn and the aircraft skids. Real fly-by-wire does this silently,
+   * and it is most of why an assisted turn feels clean.
+   *
+   * The damper closes the loop on measured sideslip, which is what a real turn
+   * coordinator does. Feeding forward from bank angle only guesses at the slip
+   * the turn will produce; driving the measured value to zero handles adverse
+   * yaw, the established turn and a gust identically. Positive beta means the
+   * relative wind is from the right, i.e. the nose is left of the velocity
+   * vector — so the correction is right rudder, the same sign as beta. Getting
+   * this backwards drove the slip it was meant to remove.
+   *
+   * The damper stands down while the pilot is on the pedals: a deliberate slip,
+   * a crosswind landing or a flat-plate yaw all need the sideslip the damper
+   * exists to remove.
+   */
+  private yawCommand(
+    input: FlyByWireInput,
+    sense: FlyByWireSense,
+    gains: LawGains,
+    aileron: number
+  ): number {
+    if (sense.onGround) {
+      // On the runway the same axis is nose-wheel/rudder steering. Keep a yaw
+      // damper behind the pilot's command so a crosswind cannot start a ground
+      // loop while the controls are centred; this damps rotation, it does not
+      // point the nose into the wind or apply wind as a direct ground force.
+      return THREE.MathUtils.clamp(
+        input.yaw + sense.groundHeadingError * 2.6 - sense.yawRate * 2.2,
+        -1,
+        1
+      );
+    }
+    if (Math.abs(input.yaw) > STICK_DEADBAND) {
+      // Normal law commands a yaw *rate*, not unlimited rudder deflection. Raw
+      // rudder at speed drove the lightly damped Dutch-roll mode past 600°/s,
+      // which looked like a random teleport rather than a turn.
+      const targetYawRate = input.yaw * 0.7;
+      return THREE.MathUtils.clamp((targetYawRate - sense.yawRate) * 0.9, -1, 1);
+    }
+    // Aileron produces adverse yaw, and the amount is known: cancel it directly
+    // rather than waiting for the sideslip it causes to show up in beta. That
+    // feed-forward is what keeps a rolling entry clean instead of fishtailing
+    // into the turn and then correcting.
+    const adverseYaw = aileron * 0.07;
+    const damper = sense.beta * 0.95 - sense.yawRate * 0.62 + adverseYaw;
+    return THREE.MathUtils.clamp(damper * gains.coordination, -0.75, 0.75);
   }
 }

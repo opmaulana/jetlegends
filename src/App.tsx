@@ -3,7 +3,8 @@ import { AlertTriangle } from "lucide-react";
 import { Game } from "./game/Game";
 import { useGameStore } from "./game/store";
 import { ControlsPanel } from "./ui/ControlsPanel";
-import { HangarMenu } from "./ui/HangarMenu";
+import { DevTelemetryPanel } from "./ui/DevTelemetryPanel";
+import { FlightOnboarding } from "./ui/FlightOnboarding";
 import { Hud } from "./ui/Hud";
 import { LoadingScreen } from "./ui/LoadingScreen";
 import { MainMenu } from "./ui/MainMenu";
@@ -12,6 +13,12 @@ import { SettingsMenu } from "./ui/SettingsMenu";
 import { TouchControls } from "./ui/TouchControls";
 import { AirportMenu } from "./ui/AirportMenu";
 import { AirportLoadingScreen } from "./ui/AirportLoadingScreen";
+import { ZenFlightMenu } from "./ui/ZenFlightMenu";
+import { TrainingMenu } from "./ui/TrainingMenu";
+import {
+  FlightLaunchScreen,
+  type FlightLaunchRequest
+} from "./ui/FlightLaunchScreen";
 import {
   REAL_SURFACE_ATTRIBUTION,
   REAL_SURFACE_ATTRIBUTION_URL
@@ -19,16 +26,33 @@ import {
 
 export function App(): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const gameRef = useRef<Game | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [flightReady, setFlightReady] = useState(false);
+  const [launchRequest, setLaunchRequest] = useState<FlightLaunchRequest | null>(null);
+  const [launchSceneReady, setLaunchSceneReady] = useState(false);
 
   const phase = useGameStore((state) => state.phase);
   const panel = useGameStore((state) => state.panel);
   const paused = useGameStore((state) => state.paused);
+  const zenActive = useGameStore((state) => state.zenFlight.active);
+  const activeWorldSource = useGameStore((state) => state.worldSourceStatus.active);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return undefined;
+    setReady(false);
+    setFlightReady(false);
+    setError(null);
+    const initialWorldSource = useGameStore.getState().settings.worldSource;
+    useGameStore.getState().setWorldSourceStatus({
+      requested: initialWorldSource,
+      state: "loading",
+      detail: initialWorldSource === "google-photorealistic"
+        ? "Connecting to Google Photorealistic 3D Tiles · asset 2275207"
+        : "Preparing Cesium World Terrain"
+    });
 
     // A WebGL context is bound to its canvas for the canvas's whole lifetime —
     // once disposed it can never be revived. So each Game gets a *freshly
@@ -48,43 +72,56 @@ export function App(): JSX.Element {
     container.appendChild(canvas);
 
     let game: Game | null = null;
-    // Guards the async reveal against a StrictMode/HMR unmount landing first.
+    // Guards the async reveal against an HMR unmount landing first.
     let cancelled = false;
     try {
       game = new Game(canvas, cesiumHost);
+      gameRef.current = game;
       game.start();
       if (import.meta.env.DEV) {
         // Dev-only handle so the running game can be inspected and posed from
         // the console while tuning visuals.
         (window as unknown as Record<string, unknown>).__JL = game;
-        // Visual-regression entry point: e.g. `?teleport=everest`. Keeping this
-        // dev-only prevents test locations from becoming a player-facing cheat.
-        const params = new URLSearchParams(window.location.search);
-        const teleportPreset = params.get("teleport");
-        const altitudeParam = Number(params.get("altitude"));
-        const captureMode = params.get("capture") === "1";
-        const cameraMode = params.get("camera");
-        if (captureMode) useGameStore.getState().startFlight();
-        if (teleportPreset) {
-          game.teleportPreset(
-            teleportPreset,
-            Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
-          );
-        }
-        if (captureMode) game.prepareDebugCapture();
-        if (cameraMode) game.setDebugCamera(cameraMode);
       }
-      // Hold the loading screen until the globe, the real airport and the
-      // terrain under it have all settled. Revealing the world earlier meant
-      // watching it rebuild itself, and taking off mid-assembly departed from
-      // whichever airfield existed at that moment rather than the final one.
-      // Reveal the menu only once the world behind it is final. The menu still
-      // comes first — it is the entry point — but it is now shown over KJFK's
-      // runway threshold as it will actually be flown, rather than over a world
-      // that keeps rebuilding itself while the player reads the buttons.
       const booting = game;
-      void booting.ready.then(() => {
+      void booting.menuReady.then(() => {
         if (!cancelled) setReady(true);
+      });
+      void booting.ready.then(() => {
+        if (cancelled) return;
+        setFlightReady(true);
+        if (import.meta.env.DEV) {
+          // Apply visual-regression poses only after boot has installed the
+          // final airport. Previously boot's last runway launch silently
+          // overwrote high-altitude query poses before they could be inspected.
+          const params = new URLSearchParams(window.location.search);
+          const teleportPreset = params.get("teleport");
+          const altitudeParam = Number(params.get("altitude"));
+          const captureMode = params.get("capture") === "1";
+          if (captureMode) useGameStore.getState().startFlight();
+          if (teleportPreset) {
+            booting.teleportPreset(
+              teleportPreset,
+              Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
+            );
+          }
+          if (captureMode) booting.prepareDebugCapture();
+          const weatherPreset = params.get("weather");
+          if (weatherPreset) booting.setDebugWeather(weatherPreset);
+          const cloudProfile = params.get("clouds");
+          if (cloudProfile) booting.setDebugCloudProfile(cloudProfile);
+          if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
+          const cameraMode = params.get("camera");
+          if (cameraMode) booting.setDebugCamera(cameraMode);
+        }
+      }).catch((caught) => {
+        if (cancelled) return;
+        console.warn("World preparation completed in fallback mode", caught);
+        useGameStore.getState().setWorldSourceStatus({
+          state: "fallback",
+          detail: "Optional scenery unavailable · runway flight is ready"
+        });
+        setFlightReady(true);
       });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -92,17 +129,50 @@ export function App(): JSX.Element {
 
     return () => {
       cancelled = true;
+      if (gameRef.current === game) gameRef.current = null;
       game?.dispose();
       canvas.remove();
       cesiumHost.remove();
-      // Drop the dev handle with the instance it points at. StrictMode mounts
-      // twice in development, so leaving it behind means `__JL` can name a
+      // Drop the dev handle with the instance it points at. HMR can remount in
+      // development, so leaving it behind means `__JL` can name a
       // disposed Game whose stats are frozen — which reads exactly like an
       // engine bug and sends you chasing one.
       const globals = window as unknown as Record<string, unknown>;
       if (globals.__JL === game) delete globals.__JL;
     };
   }, []);
+
+  useEffect(() => {
+    if (!launchRequest || !flightReady) return undefined;
+    let cancelled = false;
+    const delay = (milliseconds: number): Promise<void> =>
+      new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+    void (async () => {
+      await Promise.all([
+        gameRef.current?.prepareLaunchView() ?? Promise.resolve(),
+        delay(900)
+      ]);
+      if (cancelled) return;
+      setLaunchSceneReady(true);
+      await delay(300);
+      if (cancelled) return;
+      const store = useGameStore.getState();
+      if (launchRequest.mode === "zen" && launchRequest.target) {
+        store.startZenFlight(launchRequest.target);
+      } else {
+        store.startFlight();
+      }
+      // The fully opaque transition stays above the canvases while the new
+      // phase renders several final airport/aircraft frames behind it.
+      await delay(450);
+      if (cancelled) return;
+      setLaunchRequest(null);
+      setLaunchSceneReady(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [flightReady, launchRequest]);
 
   return (
     <main className="appShell">
@@ -118,19 +188,42 @@ export function App(): JSX.Element {
         </section>
       ) : null}
 
-      {ready && phase === "menu" ? <MainMenu /> : null}
+      {ready && phase === "menu" ? (
+        <MainMenu
+          flightReady={flightReady}
+          onTakeOff={() => {
+            setLaunchSceneReady(false);
+            setLaunchRequest({ mode: "manual" });
+          }}
+        />
+      ) : null}
       {ready && phase === "flying" ? <Hud /> : null}
-      {ready && phase === "flying" ? <TouchControls /> : null}
+      {ready && phase === "flying" ? <FlightOnboarding /> : null}
+      {ready ? <DevTelemetryPanel /> : null}
+      {ready && phase === "flying" && !zenActive ? <TouchControls /> : null}
       {ready && phase === "flying" && paused ? <PauseMenu /> : null}
 
-      {panel === "hangar" ? <HangarMenu /> : null}
       {panel === "airports" ? <AirportMenu /> : null}
       {panel === "settings" ? <SettingsMenu /> : null}
       {panel === "controls" ? <ControlsPanel /> : null}
+      {panel === "training" ? <TrainingMenu /> : null}
+      {panel === "zen" ? (
+        <ZenFlightMenu
+          onLaunch={(target) => {
+            setLaunchSceneReady(false);
+            setLaunchRequest({ mode: "zen", target });
+          }}
+        />
+      ) : null}
 
       <AirportLoadingScreen />
+      {launchRequest ? (
+        <FlightLaunchScreen request={launchRequest} ready={launchSceneReady} />
+      ) : null}
 
-      {ready && import.meta.env.VITE_DISABLE_REAL_SURFACE !== "true" ? (
+      {ready
+      && activeWorldSource !== "google-photorealistic"
+      && import.meta.env.VITE_DISABLE_REAL_SURFACE !== "true" ? (
         <a
           className="surfaceAttribution"
           href={REAL_SURFACE_ATTRIBUTION_URL}
@@ -138,6 +231,16 @@ export function App(): JSX.Element {
           rel="noreferrer"
         >
           {REAL_SURFACE_ATTRIBUTION}
+        </a>
+      ) : null}
+      {ready ? (
+        <a
+          className="weatherAttribution"
+          href="https://open-meteo.com/"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Weather data by Open-Meteo.com
         </a>
       ) : null}
     </main>

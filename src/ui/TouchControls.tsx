@@ -8,6 +8,7 @@ type TouchAction =
   | "direct"
   | "gear"
   | "camera"
+  | "shockwave"
   | "pause";
 
 function emitStick(x: number, y: number): void {
@@ -22,6 +23,7 @@ const BUTTONS: Array<[TouchAction, string]> = [
   ["throttleUp", "Thr +"],
   ["throttleDown", "Thr −"],
   ["afterburner", "Burner"],
+  ["shockwave", "Boom"],
   ["direct", "Direct"],
   ["camera", "View"],
   ["pause", "Menu"]

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { cloudBaseRenderY } from "../../src/world/weather/CloudLayer";
+import {
+  aboveWeatherDeckOpacity,
+  cloudBaseRenderY,
+  cloudFieldRadiusForAltitude
+} from "../../src/world/weather/CloudLayer";
 import { rainAltitudeFactor } from "../../src/world/weather/RainSystem";
 
 describe("cloud altitude across floating-origin rebases", () => {
@@ -19,5 +23,12 @@ describe("cloud altitude across floating-origin rebases", () => {
     expect(rainAltitudeFactor(500)).toBe(1);
     expect(rainAltitudeFactor(3_500)).toBeCloseTo(0.5);
     expect(rainAltitudeFactor(5_000)).toBe(0);
+  });
+
+  it("expands the high-altitude footprint and retains the deck below the camera", () => {
+    expect(cloudFieldRadiusForAltitude(2_000, 3_000)).toBe(16_000);
+    expect(cloudFieldRadiusForAltitude(100_000, 3_000)).toBeGreaterThan(150_000);
+    expect(aboveWeatherDeckOpacity(2_900, 3_000, 0.8)).toBe(0);
+    expect(aboveWeatherDeckOpacity(8_000, 3_000, 0.8)).toBeCloseTo(0.8);
   });
 });

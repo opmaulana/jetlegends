@@ -15,6 +15,7 @@ import {
 } from "../../src/world/airport/AirportRegistry";
 
 const spec = getAircraftById("f-14-tomcat");
+const f22 = getAircraftById("f-22-raptor");
 const NO_WIND = new THREE.Vector3();
 const DT = 1 / 60;
 /** The airfield sits at this elevation; ground height is constant in these tests. */
@@ -32,8 +33,8 @@ const neutral: FlightInput = {
 };
 
 const flying: FlightConfig = {
-  assist: true,
-  autoLevel: true,
+  law: "assisted",
+  envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: true
 };
@@ -116,6 +117,25 @@ function step(
 }
 
 describe("takeoff", () => {
+  it("stays chocked at idle in a strong crosswind", () => {
+    const state = onRunway();
+    const start = state.position.clone();
+    const attitude = state.orientation.clone();
+    const dynamics = new FlightDynamics();
+    const crosswind = new THREE.Vector3(25, 0, 8);
+
+    for (let i = 0; i < 10 / DT; i += 1) {
+      dynamics.update(state, spec, neutral, flying, crosswind, FIELD_ELEVATION, DT);
+    }
+
+    expect(Math.hypot(state.position.x - start.x, state.position.z - start.z)).toBeLessThan(0.05);
+    expect(state.velocity.x).toBe(0);
+    expect(state.velocity.z).toBe(0);
+    expect(state.angularVelocity.length()).toBe(0);
+    expect(state.orientation.angleTo(attitude)).toBeLessThan(1e-6);
+    expect(state.landed).toBe(true);
+  });
+
   it("accelerates down the runway and rotates into the air", () => {
     const state = onRunway();
     const dynamics = new FlightDynamics();
@@ -136,6 +156,66 @@ describe("takeoff", () => {
     step(state, { throttle: 1, pitch: 0.3 }, 6, dynamics);
     expect(state.position.y).toBeGreaterThan(FIELD_ELEVATION + 60);
     expect(state.crashed).toBe(false);
+  });
+
+  it("tracks the centreline during a full-throttle crosswind takeoff roll", () => {
+    const state = onRunway();
+    const dynamics = new FlightDynamics();
+    const crosswind = new THREE.Vector3(15, 0, 0);
+    const fullThrottle = { ...neutral, throttle: 1 };
+
+    for (let i = 0; i < 6 / DT; i += 1) {
+      dynamics.update(state, spec, fullThrottle, flying, crosswind, FIELD_ELEVATION, DT);
+    }
+
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
+    const headingError = Math.abs(Math.atan2(forward.x, forward.z));
+    expect(Math.abs(state.position.x)).toBeLessThan(5);
+    expect(headingError).toBeLessThan(THREE.MathUtils.degToRad(8));
+    expect(state.position.z).toBeGreaterThan(-1000);
+    expect(state.crashed).toBe(false);
+  });
+
+  it("keeps the default F-22 straight under full power in a 30-knot crosswind", () => {
+    const state = createFlightState(f22, new THREE.Vector3(0, 6 * f22.scale, -1100), 0);
+    state.landed = true;
+    state.gearDown = true;
+    state.throttle = 0;
+    const startingAttitude = state.orientation.clone();
+    const startingX = state.position.x;
+    const dynamics = new FlightDynamics();
+    const fullThrottle = { ...neutral, throttle: 1 };
+
+    for (let i = 0; i < 6 / DT; i += 1) {
+      dynamics.update(
+        state,
+        f22,
+        fullThrottle,
+        flying,
+        new THREE.Vector3(15, 0, 0),
+        FIELD_ELEVATION,
+        DT
+      );
+    }
+
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
+    expect(state.position.x).toBe(startingX);
+    expect(state.velocity.x).toBe(0);
+    expect(state.orientation.angleTo(startingAttitude)).toBeLessThan(1e-8);
+    expect(Math.abs(Math.atan2(forward.x, forward.z))).toBeLessThan(1e-8);
+    expect(state.crashed).toBe(false);
+  });
+
+  it("releases the exact ground lock only for an explicit attitude control", () => {
+    const state = onRunway();
+    const dynamics = new FlightDynamics();
+    const startingAttitude = state.orientation.clone();
+
+    step(state, { throttle: 1 }, 3, dynamics);
+    expect(state.orientation.angleTo(startingAttitude)).toBeLessThan(1e-8);
+
+    step(state, { throttle: 1, yaw: 0.7 }, 2, dynamics);
+    expect(state.orientation.angleTo(startingAttitude)).toBeGreaterThan(THREE.MathUtils.degToRad(0.1));
   });
 
   it("will not rotate below rotation speed", () => {
@@ -161,10 +241,16 @@ describe("takeoff", () => {
 });
 
 describe("landing", () => {
-  // Approaches are flown with the assist off. With it on, the flight-path hold
-  // deliberately refuses to descend on a centred stick — correct behaviour for
-  // an FPA-hold autopilot, but it means a hands-off aircraft simply floats.
-  const manual: FlightConfig = { ...flying, assist: false, autoLevel: false };
+  // Deliberate mishandling — a dive at the runway, or arriving with the wheels
+  // up — is flown with the assist off, so nothing rescues the aircraft on the
+  // way down and the test measures what it says it measures.
+  //
+  // A normal approach is flown assisted. The load-factor law holds whatever
+  // flight path it is given on a centred stick, so an aircraft established on
+  // final stays on the glidepath and flares onto the runway. The previous law
+  // could not: it fought any descent, so these tests had to switch the assist
+  // off to get the aeroplane down at all.
+  const manual: FlightConfig = { ...flying, law: "direct", envelopeProtection: false };
 
   /** An aircraft established on final, low over the runway. */
   function onApproach(descentRate: number, gearDown = true): FlightState {
@@ -179,7 +265,7 @@ describe("landing", () => {
   it("accepts a gentle touchdown on the runway", () => {
     const state = onApproach(3);
     const dynamics = new FlightDynamics();
-    step(state, {}, 20, dynamics, manual);
+    step(state, {}, 20, dynamics, flying);
 
     expect(state.crashed).toBe(false);
     expect(state.landed).toBe(true);

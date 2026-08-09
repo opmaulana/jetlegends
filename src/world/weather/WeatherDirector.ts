@@ -2,9 +2,8 @@ import * as THREE from "three";
 import { blendWeather, type WeatherPreset, type WeatherSample } from "./WeatherTypes";
 
 /**
- * The weather presets the world moves between. Values are deliberately gentle
- * at the calm end — Zen Flight spends most of its time in `clear`/`fair`, and
- * storms are an occasional bit of drama rather than the norm.
+ * Manual weather choices and the stable startup fallback. Auto mode replaces
+ * these values with real observations; it never chooses between them randomly.
  */
 export const WEATHER_PRESETS: WeatherPreset[] = [
   {
@@ -84,21 +83,16 @@ export const WEATHER_PRESETS: WeatherPreset[] = [
 /** Absolute ceiling on wind, m/s (~120 kt). A storm is dramatic, not fatal. */
 const MAX_WIND_SPEED = 62;
 
-/** How likely each preset is to be chosen next, keyed by id. */
-const PRESET_WEIGHTS: Record<string, number> = {
-  clear: 4,
-  fair: 4,
-  cloudy: 2.5,
-  mist: 1.2,
-  rain: 1.5,
-  storm: 0.7
-};
+function weatherValues(preset: WeatherPreset): WeatherSample {
+  const sample = { ...preset } as Partial<WeatherPreset>;
+  delete sample.id;
+  delete sample.label;
+  return sample as WeatherSample;
+}
 
 /**
- * Drives the weather as a slow crossfade between presets. Nothing in the game
- * reads the preset list directly — they all read `current`, which is a fully
- * blended `WeatherSample`. That keeps transitions continuous everywhere at once
- * (light, fog, rain density, wind, cloud cover) with no popping.
+ * Smooths observed or explicitly selected weather. Auto mode no longer picks
+ * random presets: `setObservation` is the only way live conditions change.
  */
 export class WeatherDirector {
   /** The blended weather every other system should read. */
@@ -115,15 +109,8 @@ export class WeatherDirector {
   private transition = 1;
   /** Seconds the current crossfade takes. */
   private transitionDuration = 45;
-  /** Seconds left before the next change is picked. */
-  private holdTimer = 60;
   private lightningTimer = 0;
-  /** Slowly wandering prevailing wind, independent of the weather preset. */
-  private prevailingDirection: number;
-  private prevailingTarget: number;
-  private prevailingStrength = 1;
-  private prevailingTimer = 0;
-  /** Gust state: a fast oscillation layered on top of the steady wind. */
+  /** Observed gust ceiling is animated without changing the prevailing data. */
   private gustPhase = 0;
   private readonly random: () => number;
 
@@ -135,12 +122,8 @@ export class WeatherDirector {
     const start = WEATHER_PRESETS.find((preset) => preset.id === startId) ?? WEATHER_PRESETS[0];
     this.from = start;
     this.to = start;
-    this.base = { ...start };
-    this.current = { ...start };
-    // The world starts with a random prevailing wind, so no two flights drift
-    // the same way.
-    this.prevailingDirection = random() * Math.PI * 2;
-    this.prevailingTarget = this.prevailingDirection;
+    this.base = weatherValues(start);
+    this.current = weatherValues(start);
   }
 
   /** Human-readable name of the weather being moved toward. */
@@ -155,9 +138,16 @@ export class WeatherDirector {
     this.from = preset;
     this.to = preset;
     this.transition = 1;
-    this.holdTimer = 90;
-    this.base = { ...preset };
-    this.current = { ...preset };
+    this.base = weatherValues(preset);
+    this.current = weatherValues(preset);
+  }
+
+  /** Crossfade to the latest real model observation without visual popping. */
+  setObservation(observation: WeatherSample & { label: string }): void {
+    this.from = { id: "observed-from", label: this.label, ...this.current };
+    this.to = { id: "observed", ...observation };
+    this.transition = 0;
+    this.transitionDuration = 12;
   }
 
   update(dt: number): void {
@@ -167,9 +157,6 @@ export class WeatherDirector {
       // ramping linearly into place.
       const eased = this.transition * this.transition * (3 - 2 * this.transition);
       this.base = blendWeather(this.from, this.to, eased);
-    } else {
-      this.holdTimer -= dt;
-      if (this.holdTimer <= 0) this.beginTransition();
     }
 
     // `current` is rebuilt from the pure preset blend every frame. It must never
@@ -179,45 +166,17 @@ export class WeatherDirector {
     // infinite airspeed and NaN attitude, position and terrain coordinates.
     this.current = { ...this.base };
 
+    this.applyObservedGust(dt);
     this.updateLightning(dt);
-    this.updatePrevailingWind(dt);
   }
 
-  /**
-   * The world has its own wind, separate from the weather preset's.
-   *
-   * It wanders slowly toward a new heading every minute or so and carries a
-   * gust component, so the aircraft is always being pushed by something that
-   * outlives the current weather. Flying a heading means crabbing into it, and
-   * landings have a crosswind to allow for.
-   */
-  private updatePrevailingWind(dt: number): void {
-    this.prevailingTimer -= dt;
-    if (this.prevailingTimer <= 0) {
-      this.prevailingTimer = 45 + this.random() * 90;
-      this.prevailingTarget = this.random() * Math.PI * 2;
-      this.prevailingStrength = 0.5 + this.random() * 1.3;
-    }
-
-    // Ease toward the new heading the short way round.
-    const twoPi = Math.PI * 2;
-    let delta = (this.prevailingTarget - this.prevailingDirection) % twoPi;
-    if (delta > Math.PI) delta -= twoPi;
-    if (delta < -Math.PI) delta += twoPi;
-    this.prevailingDirection += delta * Math.min(1, 0.08 * dt);
-
-    // Gusts: two incommensurate sine waves so the pattern never repeats
-    // obviously.
+  private applyObservedGust(dt: number): void {
     this.gustPhase += dt;
-    const gust =
-      Math.sin(this.gustPhase * 0.37) * 0.6 + Math.sin(this.gustPhase * 1.13 + 2.1) * 0.4;
-
-    this.current.windDirection = this.prevailingDirection;
-    // Derived from the preset's base wind, not from last frame's value, and
-    // hard-capped so no combination of gust and strength can run away.
-    const windSpeed = this.base.windSpeed * this.prevailingStrength * (1 + gust * 0.35);
+    const steady = this.current.windSpeed;
+    const ceiling = Math.max(steady, this.current.windGust ?? steady);
+    const pulse = Math.sin(this.gustPhase * 0.37) * 0.5 + 0.5;
     this.current.windSpeed = THREE.MathUtils.clamp(
-      Number.isFinite(windSpeed) ? windSpeed : 0,
+      steady + (ceiling - steady) * pulse * 0.35,
       0,
       MAX_WIND_SPEED
     );
@@ -229,28 +188,6 @@ export class WeatherDirector {
     degrees = ((degrees % 360) + 360) % 360;
     const knots = Math.round(this.current.windSpeed * 1.94384);
     return `${String(Math.round(degrees)).padStart(3, "0")}° / ${knots} kt`;
-  }
-
-  private beginTransition(): void {
-    this.from = this.to;
-    this.to = this.pickNext();
-    this.transition = 0;
-    // Bigger swings in cloud cover get longer crossfades so a jump from clear
-    // sky to thunderstorm still feels like weather rolling in.
-    const delta = Math.abs(this.to.cloudiness - this.from.cloudiness);
-    this.transitionDuration = 30 + delta * 70;
-    this.holdTimer = 55 + this.random() * 90;
-  }
-
-  private pickNext(): WeatherPreset {
-    const candidates = WEATHER_PRESETS.filter((preset) => preset.id !== this.from.id);
-    const total = candidates.reduce((sum, preset) => sum + (PRESET_WEIGHTS[preset.id] ?? 1), 0);
-    let roll = this.random() * total;
-    for (const preset of candidates) {
-      roll -= PRESET_WEIGHTS[preset.id] ?? 1;
-      if (roll <= 0) return preset;
-    }
-    return candidates[candidates.length - 1];
   }
 
   private updateLightning(dt: number): void {

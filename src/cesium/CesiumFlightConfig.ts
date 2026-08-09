@@ -1,3 +1,5 @@
+import type { CesiumWorldSource } from "./CesiumWorldSource";
+
 const DEFAULTS = {
   ionToken: "",
   osmBuildings: true,
@@ -14,11 +16,13 @@ const DEFAULTS = {
   // budget freed by dropping the runway ground primitives and the composer
   // passes is what pays for it, and the adaptive governor still raises this
   // under load.
-  maximumScreenSpaceError: 2,
-  targetFrameRate: 60,
-  minimumResolutionScale: 0.68,
+  maximumScreenSpaceError: 2.5,
+  targetFrameRate: 120,
+  minimumResolutionScale: 0.5,
   maximumResolutionScale: 1,
-  msaaSamples: 2,
+  // One sample plus Cesium's FXAA is substantially cheaper than multisampling
+  // the full globe canvas and leaves budget for the detailed aircraft shadow.
+  msaaSamples: 1,
   proceduralTransitionStartMeters: 12_000,
   proceduralTransitionEndMeters: 26_000,
   // Off by default: the standard OSM raster is a *map*, not a road layer. It
@@ -28,10 +32,15 @@ const DEFAULTS = {
   // reads as a rendering fault, not as context. Re-enable with
   // VITE_CESIUM_ROAD_OVERLAY=true if the labelled map is wanted.
   roadOverlay: false,
-  roadOverlayAlpha: 0.14
+  roadOverlayAlpha: 0.14,
+  googleMaximumScreenSpaceError: 10,
+  googleCacheMegabytes: 256,
+  googleCacheOverflowMegabytes: 128
 } as const;
 
 export interface CesiumFlightConfig {
+  /** Selected visual world. Google mode still retains terrain for flight physics. */
+  worldSource: CesiumWorldSource;
   /**
    * Cesium ion access token. Empty means ion is unavailable and the viewer
    * falls back to the self-hosted endpoints below.
@@ -62,6 +71,11 @@ export interface CesiumFlightConfig {
   /** Faint OSM cartography used as road-network context over aerial imagery. */
   roadOverlay: boolean;
   roadOverlayAlpha: number;
+  /** Base visual-detail budget for Google Photorealistic 3D Tiles. */
+  googleMaximumScreenSpaceError: number;
+  /** Resident and overflow tile-cache budgets, in MiB. */
+  googleCacheMegabytes: number;
+  googleCacheOverflowMegabytes: number;
 }
 
 function readNumber(value: string | undefined, fallback: number): number {
@@ -104,6 +118,7 @@ export function readCesiumFlightConfig(
   );
 
   return {
+    worldSource: "cesium-standard",
     ionToken,
     // A blank token is the normal "not configured yet" state, not an error: the
     // viewer degrades to the self-hosted endpoints rather than failing to boot.
@@ -154,6 +169,31 @@ export function readCesiumFlightConfig(
       readNumber(environment.VITE_CESIUM_ROAD_OVERLAY_ALPHA, DEFAULTS.roadOverlayAlpha),
       0,
       0.4
+    ),
+    googleMaximumScreenSpaceError: clamp(
+      readNumber(
+        environment.VITE_CESIUM_GOOGLE_MAXIMUM_SSE,
+        DEFAULTS.googleMaximumScreenSpaceError
+      ),
+      4,
+      32
+    ),
+    googleCacheMegabytes: Math.round(
+      clamp(
+        readNumber(environment.VITE_CESIUM_GOOGLE_CACHE_MB, DEFAULTS.googleCacheMegabytes),
+        128,
+        1_536
+      )
+    ),
+    googleCacheOverflowMegabytes: Math.round(
+      clamp(
+        readNumber(
+          environment.VITE_CESIUM_GOOGLE_CACHE_OVERFLOW_MB,
+          DEFAULTS.googleCacheOverflowMegabytes
+        ),
+        64,
+        1_024
+      )
     )
   };
 }

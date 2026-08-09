@@ -1,0 +1,401 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import type { Aircraft } from "../../src/aircraft/Aircraft";
+import { CameraController, MAX_FRAME_LAG } from "../../src/game/CameraController";
+import { EngineSmoke } from "../../src/effects/EngineSmoke";
+import { geodeticToECEF } from "../../src/world/GeoCoordinates";
+
+/**
+ * The camera is part of the control feel, so it gets the same treatment as the
+ * control law: the properties that make aggressive flying readable, written
+ * down as things that can fail.
+ */
+
+/** A stand-in aircraft whose attitude the test drives directly. */
+function makeAircraft(): Aircraft & { setAttitude(bank: number, pitch: number): void } {
+  const orientation = new THREE.Quaternion();
+  const stub = {
+    visualSpan: 13.6,
+    position: new THREE.Vector3(0, 3_000, 0),
+    orientation,
+    forwardVector: new THREE.Vector3(0, 0, 1),
+    rightVector: new THREE.Vector3(1, 0, 0),
+    upVector: new THREE.Vector3(0, 1, 0),
+    state: {
+      airspeed: 260,
+      gForce: 1,
+      afterburnerLevel: 0
+    },
+    setAttitude(bank: number, pitch: number) {
+      orientation
+        .setFromAxisAngle(new THREE.Vector3(1, 0, 0), -pitch)
+        .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -bank));
+      stub.forwardVector.set(0, 0, 1).applyQuaternion(orientation);
+      stub.rightVector.set(1, 0, 0).applyQuaternion(orientation);
+      stub.upVector.set(0, 1, 0).applyQuaternion(orientation);
+    }
+  };
+  return stub as unknown as Aircraft & { setAttitude(bank: number, pitch: number): void };
+}
+
+function camera(): THREE.PerspectiveCamera {
+  return new THREE.PerspectiveCamera(60, 16 / 9, 2, 30_000);
+}
+
+describe("chase camera spring", () => {
+  it("settles behind the aircraft without overshooting or ringing", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+
+    // Displace the camera, then let the spring recover.
+    view.position.set(0, 3_400, 400);
+    const distances: number[] = [];
+    for (let frame = 0; frame < 240; frame += 1) {
+      controller.update(aircraft, 1 / 60, 0);
+      distances.push(view.position.distanceTo(aircraft.position));
+    }
+    const settled = distances.at(-1)!;
+    // A critically damped spring approaches its target from one side only, so
+    // the distance must not dip below the settled value and come back.
+    const tail = distances.slice(60);
+    expect(Math.min(...tail)).toBeGreaterThan(settled * 0.9);
+    expect(Math.max(...tail)).toBeLessThan(settled * 1.25);
+  });
+
+  it("frames the aircraft identically at 30, 60 and 144 fps", () => {
+    const framed = [30, 60, 144].map((fps) => {
+      const view = camera();
+      const controller = new CameraController(view);
+      const aircraft = makeAircraft();
+      controller.snapTo(aircraft);
+      view.position.set(0, 3_400, 400);
+      for (let frame = 0; frame < Math.round(2 * fps); frame += 1) {
+        controller.update(aircraft, 1 / fps, 0);
+      }
+      return view.position.clone();
+    });
+    expect(framed[0].distanceTo(framed[1])).toBeLessThan(0.6);
+    expect(framed[2].distanceTo(framed[1])).toBeLessThan(0.6);
+  });
+
+  it("lags a fast roll so the motion is readable, but only so far", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    controller.update(aircraft, 1 / 60, 0);
+
+    // Roll hard for a second and a half — well past the point at which an
+    // unbounded lag would leave the aircraft sideways in frame.
+    let bank = 0;
+    let peakLag = 0;
+    for (let frame = 0; frame < 90; frame += 1) {
+      bank += 3.4 / 60;
+      aircraft.setAttitude(bank, 0);
+      controller.update(aircraft, 1 / 60, 0);
+      peakLag = Math.max(peakLag, controller.lagDegrees);
+    }
+    // There *is* lag — that is the whole point…
+    expect(peakLag).toBeGreaterThan(5);
+    // …and it is bounded, so the camera can never be left facing the wrong way.
+    expect(peakLag).toBeLessThanOrEqual((MAX_FRAME_LAG * 180) / Math.PI + 0.01);
+
+    // Stop rolling and the camera catches up.
+    for (let frame = 0; frame < 120; frame += 1) controller.update(aircraft, 1 / 60, 0);
+    expect(controller.lagDegrees).toBeLessThan(1);
+  });
+
+  it("keeps the horizon partly stabilised rather than welded to the aircraft", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    aircraft.setAttitude(Math.PI / 3, 0); // 60° of bank
+    for (let frame = 0; frame < 240; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    const cameraRoll = Math.acos(
+      THREE.MathUtils.clamp(view.up.dot(new THREE.Vector3(0, 1, 0)), -1, 1)
+    );
+    // Neither locked to the world (0°, so the roll would be invisible) nor to
+    // the airframe (60°, so the horizon would spin).
+    expect((cameraRoll * 180) / Math.PI).toBeGreaterThan(4);
+    expect((cameraRoll * 180) / Math.PI).toBeLessThan(40);
+  });
+
+  it("stretches the field of view with speed without pumping it", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    for (let frame = 0; frame < 180; frame += 1) controller.update(aircraft, 1 / 60, 0);
+    const cruise = view.fov;
+
+    (aircraft.state as { airspeed: number }).airspeed = 620;
+    (aircraft.state as { afterburnerLevel: number }).afterburnerLevel = 1;
+    const samples: number[] = [];
+    for (let frame = 0; frame < 180; frame += 1) {
+      controller.update(aircraft, 1 / 60, 0);
+      samples.push(view.fov);
+    }
+    expect(view.fov).toBeGreaterThan(cruise + 3);
+    // A handful of degrees, arriving smoothly — not an arcade zoom.
+    expect(view.fov - cruise).toBeLessThan(12);
+    for (let index = 1; index < samples.length; index += 1) {
+      expect(Math.abs(samples[index] - samples[index - 1])).toBeLessThan(0.6);
+    }
+  });
+
+  it("buffets as continuous motion rather than per-frame jitter", () => {
+    // Buffet used to be a fresh Math.random() every frame — white noise
+    // sampled at the frame rate. The tell is the size of a single frame's
+    // step: for motion that is a function of elapsed time, halving dt halves
+    // the step, and in the limit the camera moves smoothly. For a per-frame
+    // random draw the step is the same size however fast the frames arrive,
+    // which is exactly what reads on screen as jitter.
+    const largestStep = (dt: number): { peak: number; travel: number } => {
+      const view = camera();
+      const controller = new CameraController(view);
+      const aircraft = makeAircraft();
+      controller.snapTo(aircraft);
+      // Settle first, so what is measured is the buffet and not the approach.
+      for (let frame = 0; frame < Math.round(2 / dt); frame += 1) {
+        controller.addShake(1);
+        controller.update(aircraft, dt, 0);
+      }
+      let peak = 0;
+      let travel = 0;
+      const previous = view.position.clone();
+      for (let frame = 0; frame < Math.round(1 / dt); frame += 1) {
+        controller.addShake(1);
+        controller.update(aircraft, dt, 0);
+        const step = view.position.distanceTo(previous);
+        peak = Math.max(peak, step);
+        travel += step;
+        previous.copy(view.position);
+      }
+      return { peak, travel };
+    };
+
+    const slow = largestStep(1 / 30);
+    const fast = largestStep(1 / 120);
+    expect(slow.peak).toBeGreaterThan(0);
+    // Four times the frame rate, and each individual step is far smaller.
+    // A per-frame random walk would score roughly equal at both rates.
+    expect(fast.peak).toBeLessThan(slow.peak * 0.5);
+    // …and the distance actually travelled in that second is the same motion
+    // either way, rather than four times as much shaking.
+    expect(fast.travel).toBeLessThan(slow.travel * 1.5);
+    expect(fast.travel).toBeGreaterThan(slow.travel * 0.67);
+  });
+
+  it("holds a steady framing distance at cruise speed instead of vibrating", () => {
+    // A damped spring chasing a moving target carries a standing lag
+    // proportional to target speed. Without velocity feed-forward the camera
+    // could never reach its framing distance in fast flight, so the
+    // containment clamp fired every frame and fought the spring — the
+    // aircraft visibly shook in the frame. The distance the camera holds must
+    // settle, and must not depend much on how fast the aircraft is going.
+    const settledDistance = (speed: number): { mean: number; ripple: number } => {
+      const view = camera();
+      const controller = new CameraController(view);
+      const aircraft = makeAircraft();
+      const velocity = new THREE.Vector3(0, 0, speed);
+      (aircraft.state as unknown as { velocity: THREE.Vector3 }).velocity = velocity;
+      (aircraft.state as unknown as { airspeed: number }).airspeed = speed;
+      controller.snapTo(aircraft);
+
+      const dt = 1 / 60;
+      // Fly straight and level for four seconds to settle.
+      for (let frame = 0; frame < 240; frame += 1) {
+        aircraft.position.addScaledVector(velocity, dt);
+        controller.update(aircraft, dt, 0);
+      }
+      // Then measure the framing distance over the next two seconds.
+      const samples: number[] = [];
+      for (let frame = 0; frame < 120; frame += 1) {
+        aircraft.position.addScaledVector(velocity, dt);
+        controller.update(aircraft, dt, 0);
+        samples.push(view.position.distanceTo(aircraft.position));
+      }
+      const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+      const ripple = Math.max(...samples) - Math.min(...samples);
+      return { mean, ripple };
+    };
+
+    const slow = settledDistance(90);
+    const fast = settledDistance(600);
+
+    // The shot holds still: no measurable in-and-out at either speed.
+    expect(slow.ripple).toBeLessThan(0.5);
+    expect(fast.ripple).toBeLessThan(0.5);
+    // And a jet at Mach 1.8 is framed at essentially the same distance as one
+    // on approach, rather than being dragged out to the envelope boundary.
+    expect(Math.abs(fast.mean - slow.mean)).toBeLessThan(slow.mean * 0.2);
+  });
+
+  it("holds the framing through a full-power takeoff acceleration", () => {
+    // The case velocity feed-forward could not fix. A follower chasing a
+    // world-space target trails by an amount proportional to speed, so while
+    // the aircraft is *accelerating* the trail is growing every frame and the
+    // aeroplane slides backwards in the shot — the jerk felt on the takeoff
+    // roll. Smoothing the offset instead of the position makes translation
+    // contribute nothing at all, at any acceleration.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    const velocity = new THREE.Vector3(0, 0, 0);
+    (aircraft.state as unknown as { velocity: THREE.Vector3 }).velocity = velocity;
+    aircraft.position.set(0, 20, 0);
+    controller.snapTo(aircraft);
+
+    const dt = 1 / 60;
+    controller.update(aircraft, dt, 0);
+    const settled = view.position.distanceTo(aircraft.position);
+
+    // Accelerate hard from a standstill to Mach 1 over twenty seconds, the
+    // way a fighter leaves a runway.
+    let worst = 0;
+    for (let frame = 0; frame < 1_200; frame += 1) {
+      velocity.z = Math.min(340, velocity.z + 17 * dt);
+      (aircraft.state as unknown as { airspeed: number }).airspeed = velocity.z;
+      aircraft.position.addScaledVector(velocity, dt);
+      controller.update(aircraft, dt, 0);
+      worst = Math.max(worst, Math.abs(view.position.distanceTo(aircraft.position) - settled));
+    }
+
+    // The aircraft never moves in the frame, however hard it is accelerating.
+    expect(worst).toBeLessThan(0.5);
+  });
+
+  it("orbits the full sphere around the aircraft on free-look", () => {
+    // Free-look used to cover a band around the aircraft's waist: the pitch
+    // limit was applied to the player's input, and the chase shot's own ~14 deg
+    // of elevation was subtracted from it, so the view could never actually
+    // get above or below the aeroplane. Both axes must reach their stated
+    // range, and the aircraft must stay the same size throughout.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    for (let frame = 0; frame < 120; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    const spherical = () => {
+      const delta = view.position.clone().sub(aircraft.position);
+      return {
+        azimuth: (THREE.MathUtils.radToDeg(Math.atan2(delta.x, delta.z)) + 360) % 360,
+        elevation: THREE.MathUtils.radToDeg(Math.asin(delta.y / delta.length())),
+        radius: delta.length()
+      };
+    };
+    const drag = (x: number, y: number, frames = 90) => {
+      for (let frame = 0; frame < frames; frame += 1) {
+        controller.look(x, y);
+        controller.update(aircraft, 1 / 60, 0);
+      }
+    };
+
+    // A full lap: every azimuth is reachable.
+    const seen = new Set<number>();
+    for (let step = 0; step < 24; step += 1) {
+      drag(40, 0, 10);
+      seen.add(Math.floor(spherical().azimuth / 45));
+    }
+    expect(seen.size).toBe(8);
+
+    // Straight down on the aircraft from above…
+    drag(0, -60);
+    expect(spherical().elevation).toBeGreaterThan(80);
+    const high = spherical().radius;
+    // …and up at it from underneath.
+    drag(0, 60);
+    expect(spherical().elevation).toBeLessThan(-80);
+    const low = spherical().radius;
+
+    // Looking around never changes how big the aircraft is in frame.
+    expect(Math.abs(high - low)).toBeLessThan(0.5);
+  });
+
+  it("recovers immediately when the look is dragged back off the limit", () => {
+    // Anti-windup: the accumulator must not keep climbing past the elevation
+    // clamp, or the player drags back and nothing happens until the surplus
+    // has been unwound.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    for (let frame = 0; frame < 60; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    const elevation = () => {
+      const delta = view.position.clone().sub(aircraft.position);
+      return THREE.MathUtils.radToDeg(Math.asin(delta.y / delta.length()));
+    };
+
+    // Push hard into the top stop for a long time.
+    for (let frame = 0; frame < 600; frame += 1) {
+      controller.look(0, -80);
+      controller.update(aircraft, 1 / 60, 0);
+    }
+    expect(elevation()).toBeGreaterThan(80);
+
+    // A short drag the other way must move the view straight away.
+    for (let frame = 0; frame < 30; frame += 1) {
+      controller.look(0, 80);
+      controller.update(aircraft, 1 / 60, 0);
+    }
+    expect(elevation()).toBeLessThan(60);
+  });
+
+  it("carries its hidden spring state through a floating-origin rebase", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    for (let frame = 0; frame < 60; frame += 1) controller.update(aircraft, 1 / 60, 0);
+    const before = view.position.distanceTo(aircraft.position);
+
+    const oldOrigin = geodeticToECEF({ latitude: 40.64, longitude: -73.78, altitude: 0 });
+    const newOrigin = geodeticToECEF({ latitude: 40.9, longitude: -73.2, altitude: 0 });
+    controller.rebase(oldOrigin, newOrigin);
+    // The caller rebases the visible camera and the aircraft; the controller
+    // rebases what it hides. Nothing should jump on the next frame.
+    controller.update(aircraft, 1 / 60, 0);
+    expect(Math.abs(view.position.distanceTo(aircraft.position) - before)).toBeLessThan(2);
+  });
+});
+
+describe("exhaust soot across a floating-origin rebase", () => {
+  it("moves with the world instead of being wiped or left behind", () => {
+    const smoke = new EngineSmoke();
+    smoke.emit(
+      1,
+      1,
+      [new THREE.Vector3(0, 0, 0)],
+      new THREE.Vector3(0, 0, -1),
+      new THREE.Vector3(0, 0, 120),
+      60,
+      1
+    );
+    smoke.update(1 / 60, new THREE.Vector3());
+    const mesh = smoke.group.children[0] as THREE.InstancedMesh;
+    const matrix = new THREE.Matrix4();
+    mesh.getMatrixAt(0, matrix);
+    const before = new THREE.Vector3().setFromMatrixPosition(matrix);
+    expect(smoke.activeCount).toBeGreaterThan(0);
+
+    const oldOrigin = geodeticToECEF({ latitude: 40.64, longitude: -73.78, altitude: 0 });
+    const newOrigin = geodeticToECEF({ latitude: 40.65, longitude: -73.77, altitude: 0 });
+    smoke.rebase(oldOrigin, newOrigin);
+    smoke.update(1 / 60, new THREE.Vector3());
+
+    mesh.getMatrixAt(0, matrix);
+    const after = new THREE.Vector3().setFromMatrixPosition(matrix);
+    // Still alive…
+    expect(smoke.activeCount).toBeGreaterThan(0);
+    // …and shifted by the frame change rather than left at the old coordinates.
+    expect(after.distanceTo(before)).toBeGreaterThan(500);
+    expect(Number.isFinite(after.length())).toBe(true);
+    smoke.dispose();
+  });
+});

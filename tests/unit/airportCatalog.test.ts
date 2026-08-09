@@ -31,4 +31,17 @@ describe("global airport search", () => {
     const incidental = airport("DWC", "Dubai", "Dubai World Central");
     expect(airportSearchRank(exact, "DXB")).toBeLessThan(airportSearchRank(incidental, "DXB"));
   });
+
+  it("searches country names and ignores accents", () => {
+    const entry = airport("NCE", "Nice", "Nice-Côte d'Azur Airport");
+    entry.country = "FR";
+    expect(airportMatchesQuery(entry, "Cote d'Azur")).toBe(true);
+    expect(airportMatchesQuery(entry, "France")).toBe(true);
+  });
+
+  it("finds airports that only have an ICAO or local identifier", () => {
+    const entry = airport("", "Bensalem", "Total RF Heliport");
+    entry.icao = "K00A";
+    expect(airportMatchesQuery(entry, "K00A")).toBe(true);
+  });
 });

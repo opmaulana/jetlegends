@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import type { Aircraft } from "../aircraft/Aircraft";
-import { rebaseRenderPosition } from "./FloatingOrigin";
+import { rebaseRenderPosition, renderFrameRotation } from "./FloatingOrigin";
 import type { ECEFCoord } from "../world/GeoCoordinates";
+import { CriticalDamper, approachFactor } from "../utils/smoothing";
 
 /** Never let the camera get closer than this to the ground. */
 const GROUND_CLEARANCE = 4;
@@ -19,15 +20,135 @@ const NOSE_TO_CAMERA = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3
 /**
  * Follows the aircraft with a soft, cinematic hand.
  *
- * Chase and Cinematic deliberately lag: the camera eases toward its ideal spot
- * rather than being welded there, so hard maneuvers swing the framing around
- * and the aircraft moves within the frame instead of being nailed to the
- * centre. That lag is most of what makes flight footage feel good.
+ * ## The camera is part of the control feel
+ *
+ * A fighter can roll at 200°/s. Welded to that, the chase camera makes the
+ * whole world spin, and the player loses the horizon exactly when they most
+ * need it — low, fast, close to terrain. The instinct is to slow the aircraft
+ * down. That is the wrong fix: the agility is the point, and it is the *camera*
+ * that is failing to communicate it.
+ *
+ * So the camera and the airframe are deliberately decoupled:
+ *
+ *  - The chase offset is built from a **smoothed** copy of the aircraft's
+ *    attitude, not the instantaneous one, so a fast rotation swings the framing
+ *    around behind the aeroplane instead of dragging the world with it. The lag
+ *    is bounded, so the camera always catches up and never lets the jet leave
+ *    the frame.
+ *  - The camera's own roll follows only a **fraction** of the aircraft's. Fully
+ *    locked and the horizon spins; fully stabilised and it reads as an arcade
+ *    camera bolted to the sky. A third of the way in between keeps the roll
+ *    legible while the horizon stays a horizon.
+ *  - Position, distance and field of view each get their **own** critically
+ *    damped spring. Sharing one smoothing constant means whichever channel is
+ *    tuned last wins, and coupling distance to position is what made hard
+ *    manoeuvres feel like the camera was being thrown around.
+ *
+ * Every spring is `dt`-correct: the framing is identical at 30, 60 and 144 fps.
  */
+
+/** Radians of free-look per pixel of pointer travel. */
+const LOOK_SENSITIVITY = 0.0022;
+/**
+ * Backstop on the accumulated look pitch, radians.
+ *
+ * Deliberately larger than the elevation limit below: the real constraint is
+ * on the resulting view angle, which `applyLook` applies (with anti-windup) so
+ * a mode's own framing offset cannot eat into the player's range. This value
+ * only exists so the accumulator stays finite for modes that consume it
+ * directly, such as the cockpit head-turn.
+ */
+const LOOK_PITCH_LIMIT = 1.95;
+/**
+ * How close to straight up or straight down the orbit may get, radians (~85°).
+ *
+ * Applied to the *resulting* elevation rather than to the player's input, so
+ * it is a real limit on the view angle instead of one that a mode's own
+ * framing offset silently eats into. Short of 90° so the view never crosses
+ * the pole and flips.
+ */
+const MAX_LOOK_ELEVATION = 1.48;
+/** Bounds on the chase distance multiplier from the scroll wheel. */
+const ZOOM_MIN = 0.72;
+const ZOOM_MAX = 2.8;
+/** Close default framing: just aft of the tail, not several wingspans away. */
+export const CHASE_DISTANCE_SPANS = 1.28;
+export const CHASE_HEIGHT_SPANS = 0.32;
+
+/**
+ * How quickly the camera's reference frame chases the airframe's attitude.
+ *
+ * Low enough that a snap roll visibly swings the framing; high enough that the
+ * camera is back behind the tail within a few tenths of a second.
+ */
+const FRAME_TRACK_RATE = 9.0;
+/**
+ * Hard ceiling on how far the camera frame may lag, radians (~18°).
+ *
+ * Without it a sustained high roll rate walks the lag up without bound and the
+ * aircraft ends up sideways in frame. With it the camera has a defined worst
+ * case, which is what keeps terrain-proximity flying readable.
+ */
+export const MAX_FRAME_LAG = 0.32;
+/** Share of the aircraft's roll the camera adopts. */
+const HORIZON_ROLL_BLEND = 0.32;
+/** Natural frequency of the position spring, rad/s. */
+const POSITION_SPRING = 12.0;
+const POSITION_SPRING_CINEMATIC = 5.5;
+
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Critically damped spring on a vector, closed form.
+ *
+ * Same solution the position spring uses, but operating on a caller-supplied
+ * velocity so several independent quantities can each be sprung without
+ * sharing state. Closed form rather than integrated, so it is exact at any
+ * frame rate and can never overshoot.
+ */
+function springVector(
+  current: THREE.Vector3,
+  target: THREE.Vector3,
+  velocity: THREE.Vector3,
+  frequency: number,
+  dt: number
+): void {
+  if (!(dt > 0)) return;
+  const omega = Math.max(0.0001, frequency);
+  const decay = Math.exp(-omega * dt);
+  for (const axis of ["x", "y", "z"] as const) {
+    const error = current[axis] - target[axis];
+    const scaled = (velocity[axis] + omega * error) * dt;
+    current[axis] = target[axis] + (error + scaled) * decay;
+    velocity[axis] = (velocity[axis] - omega * scaled) * decay;
+  }
+}
+
 export class CameraController {
   private modeIndex = 0;
   private orbitAngle = 0;
   private shake = 0;
+  /** Elapsed seconds driving the buffet oscillator. */
+  private shakeTime = 0;
+  /** Buffet displacement currently baked into the camera, removed each frame. */
+  private readonly shakeOffset = new THREE.Vector3();
+  /** Elapsed seconds driving the slow Zen cinematic camera moves. */
+  private zenTime = 0;
+
+  /**
+   * Free-look offset, radians, relative to whatever the mode would frame.
+   *
+   * Held rather than sprung back: a player checking their six or watching a
+   * target through a turn wants the view to stay where they put it. It is
+   * cleared on a teleport and on a mode change, where the old angles would be
+   * meaningless.
+   */
+  private lookYaw = 0;
+  private lookPitch = 0;
+  /** Chase distance multiplier from the wheel. */
+  private zoom = 1;
+  private readonly lookRotation = new THREE.Quaternion();
+  private readonly lookEuler = new THREE.Euler(0, 0, 0, "YXZ");
 
   private readonly desiredPosition = new THREE.Vector3();
   private readonly lookTarget = new THREE.Vector3();
@@ -35,6 +156,40 @@ export class CameraController {
   private readonly offset = new THREE.Vector3();
   private readonly targetQuaternion = new THREE.Quaternion();
   private readonly tmp = new THREE.Vector3();
+  /** Scratch for the pole guard that keeps `lookAt` defined overhead. */
+  private readonly viewDirection = new THREE.Vector3();
+  private readonly poleUp = new THREE.Vector3();
+
+  /**
+   * The camera's own attitude reference — a lagged copy of the airframe's.
+   *
+   * This, not the aircraft's live orientation, is what the chase offset is
+   * built from. It is the single piece of state that separates "the camera
+   * shows the aircraft manoeuvring" from "the camera manoeuvres".
+   */
+  private readonly frameQuaternion = new THREE.Quaternion();
+  private frameInitialised = false;
+  private frameLag = 0;
+  private readonly frameForward = new THREE.Vector3();
+  private readonly frameRight = new THREE.Vector3();
+  private readonly frameUp = new THREE.Vector3();
+  private readonly cameraUp = new THREE.Vector3(0, 1, 0);
+
+  /** Velocity of the position spring, so it is a spring and not a lerp. */
+  private readonly positionVelocity = new THREE.Vector3();
+  /**
+   * The chase offset actually in use, and its spring velocity.
+   *
+   * Smoothing the offset rather than the world position is what makes the
+   * shot immune to the aircraft's own motion; see `updateChase`.
+   */
+  private readonly smoothedOffset = new THREE.Vector3();
+  private readonly offsetVelocity = new THREE.Vector3();
+  private offsetInitialised = false;
+  private readonly distanceSpring = new CriticalDamper(1);
+  private readonly fovSpring = new CriticalDamper(60);
+  /** Longitudinal camera compression under acceleration and g. */
+  private readonly inertiaSpring = new CriticalDamper(0);
 
   constructor(private readonly camera: THREE.PerspectiveCamera) {}
 
@@ -42,14 +197,59 @@ export class CameraController {
     return MODES[this.modeIndex];
   }
 
+  /** Degrees the camera frame is currently behind the airframe. */
+  get lagDegrees(): number {
+    return (this.frameLag * 180) / Math.PI;
+  }
+
   cycle(): CameraMode {
     this.modeIndex = (this.modeIndex + 1) % MODES.length;
+    this.recentre();
+    // Orbit sweeps continuously from the moment the controller is built, so
+    // without this it was entered at whatever azimuth the clock happened to be
+    // at — the aircraft appeared from a different angle every time, which is
+    // most of why cycling through the modes looked like each one framed the
+    // aeroplane differently. Every mode now starts from directly astern.
+    this.orbitAngle = 0;
     return this.mode;
+  }
+
+  /**
+   * Pan the view by a pointer delta, in pixels.
+   *
+   * Fed from the pointer-lock stream, so this is raw hand movement with no
+   * screen edge to run into and no button to hold.
+   */
+  look(deltaX: number, deltaY: number): void {
+    if (deltaX === 0 && deltaY === 0) return;
+    this.lookYaw -= deltaX * LOOK_SENSITIVITY;
+    this.lookPitch = THREE.MathUtils.clamp(
+      this.lookPitch - deltaY * LOOK_SENSITIVITY,
+      -LOOK_PITCH_LIMIT,
+      LOOK_PITCH_LIMIT
+    );
+  }
+
+  /** Pull the chase camera in or push it out, from a wheel delta. */
+  zoomBy(delta: number): void {
+    if (delta === 0) return;
+    this.zoom = THREE.MathUtils.clamp(this.zoom * Math.exp(delta * 0.0012), ZOOM_MIN, ZOOM_MAX);
+  }
+
+  /** Drop the free-look offset back to the mode's own framing. */
+  recentre(): void {
+    this.lookYaw = 0;
+    this.lookPitch = 0;
   }
 
   /** Add a camera shake impulse (0..1), used for buffet and hard landings. */
   addShake(amount: number): void {
     this.shake = Math.min(1, this.shake + amount);
+  }
+
+  /** Remove residual buffet/crash impulses before a stabilized camera ride. */
+  clearShake(): void {
+    this.shake = 0;
   }
 
   /**
@@ -59,12 +259,24 @@ export class CameraController {
    * frame or off it entirely.
    */
   snapTo(aircraft: Aircraft): void {
-    const scale = aircraft.spec.scale;
+    const size = aircraft.visualSpan;
+    this.recentre();
     this.camera.position
       .copy(aircraft.position)
-      .addScaledVector(aircraft.forwardVector, -130 * scale);
-    this.camera.position.y += 34 * scale;
+      .addScaledVector(aircraft.forwardVector, -CHASE_DISTANCE_SPANS * size * this.zoom);
+    this.camera.position.y += CHASE_HEIGHT_SPANS * size;
     this.smoothedLook.copy(aircraft.position);
+    this.positionVelocity.set(0, 0, 0);
+    // Let the next frame seat the chase offset from scratch rather than
+    // easing across from wherever the previous flight left it.
+    this.offsetInitialised = false;
+    this.offsetVelocity.set(0, 0, 0);
+    this.distanceSpring.reset(1);
+    this.inertiaSpring.reset(0);
+    this.frameInitialised = false;
+    this.frameLag = 0;
+    this.zenTime = 0;
+    this.cameraUp.set(0, 1, 0);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.smoothedLook);
   }
@@ -75,46 +287,122 @@ export class CameraController {
    * `desiredPosition` kilometres away in the old frame; the next update then
    * eases toward those stale points and produces the periodic position jump the
    * player sees during long flights.
+   *
+   * The spring's *velocity* and the camera's attitude reference are vectors in
+   * that frame too, and a tangent-frame change rotates them. Translating the
+   * positions but leaving these behind puts a small false rotation into the
+   * framing on every rebase, which over a long flight accumulates.
    */
   rebase(oldOrigin: ECEFCoord, newOrigin: ECEFCoord): void {
     rebaseRenderPosition(this.desiredPosition, oldOrigin, newOrigin, this.desiredPosition);
     rebaseRenderPosition(this.lookTarget, oldOrigin, newOrigin, this.lookTarget);
     rebaseRenderPosition(this.smoothedLook, oldOrigin, newOrigin, this.smoothedLook);
+
+    const rotation = renderFrameRotation(oldOrigin, newOrigin);
+    this.positionVelocity.applyQuaternion(rotation);
+    // The chase offset is a direction in the render frame, so a rebase turns
+    // it with the frame. Left alone it would point somewhere else entirely
+    // and the camera would swing round the aircraft on the next frame.
+    this.smoothedOffset.applyQuaternion(rotation);
+    this.offsetVelocity.applyQuaternion(rotation);
+    if (this.frameInitialised) this.frameQuaternion.premultiply(rotation).normalize();
+    this.cameraUp.applyQuaternion(rotation).normalize();
   }
 
-  update(aircraft: Aircraft, dt: number, groundElevation = 0): void {
-    this.shake = Math.max(0, this.shake - dt * 1.6);
+  update(
+    aircraft: Aircraft,
+    dt: number,
+    groundElevation = 0,
+    stableRide = false,
+    zenCinematic = false
+  ): void {
+    // A non-finite aircraft position would propagate NaN irreversibly through
+    // every spring and leave the camera permanently dead. The flight model
+    // sanitises its own state, but the camera must never trust it blindly.
+    if (!Number.isFinite(aircraft.position.lengthSq())) return;
 
-    const position = aircraft.position;
-    const forward = aircraft.forwardVector;
-    const up = aircraft.upVector;
+    // Take last frame's buffet back out before anything reads the camera.
+    // Buffet is a presentation offset, not a change of where the camera is: if
+    // it stays baked into `camera.position` the position spring sees it as
+    // real error next frame, generates velocity to correct it, and the two
+    // fight each other. That feedback loop — not the noise itself — was most
+    // of the violence, and it made a single frame's step as large at 120 fps
+    // as at 30.
+    this.camera.position.sub(this.shakeOffset);
+    this.shakeOffset.set(0, 0, 0);
+    this.shake = stableRide ? 0 : Math.max(0, this.shake - dt * 1.6);
 
-    // Field of view stretches with speed — a cheap, very effective sense of pace.
-    const speedFactor = THREE.MathUtils.clamp(aircraft.speed / 320, 0, 1.4);
-    const targetFov = this.mode === "Cockpit" ? 74 : 68 + speedFactor * 14;
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, 1 - Math.exp(-3 * dt));
+    const state = aircraft.state as Aircraft["state"] | undefined;
+    const speed = state?.airspeed ?? 0;
+    const loadFactor = state?.gForce ?? 1;
+    const reheat = state?.afterburnerLevel ?? 0;
+
+    // ── Speed and g feedback ────────────────────────────────────────────────
+    // Both are deliberately small. A camera that pumps its field of view every
+    // time the throttle moves reads as arcade; a few degrees of stretch that
+    // arrives with reheat and leaves with it reads as speed.
+    const speedStretch = THREE.MathUtils.smoothstep(speed, 180, 620) * 6 + reheat * 2.5;
+    const baseFov = this.mode === "Cockpit" ? 74 : this.mode === "Cinematic" ? 70 : 60;
+    const targetFov = this.mode === "Cockpit" ? baseFov : baseFov + speedStretch;
+    // Slow on purpose. Field of view is the one channel a viewer reads as the
+    // *shot* changing rather than the aircraft moving, so it has to arrive
+    // well behind the throttle — a FOV that tracks reheat closely pumps the
+    // frame on every burner transient.
+    this.camera.fov = this.fovSpring.step(targetFov, 2.1, dt);
     this.camera.updateProjectionMatrix();
 
-    if (this.mode === "Cockpit") {
+    // Under load the camera settles back into the shot, the way a chase aircraft
+    // does when the aeroplane it is filming pulls away from it.
+    const inertiaTarget = stableRide
+      ? 0
+      : THREE.MathUtils.clamp((Math.abs(loadFactor) - 1) * 0.055 + reheat * 0.1, -0.2, 0.55);
+    this.inertiaSpring.step(inertiaTarget, 4.5, dt);
+
+    if (zenCinematic) {
+      // Zen is a presentation: the camera is never welded static behind the
+      // tail — it drifts around the aircraft on a slow, stabilised arc, breathing
+      // in and out, so the ride reads as a piece of film rather than a chase cam.
+      this.updateZenCinematic(aircraft, dt, Math.max(0, aircraft.position.y - groundElevation));
+    } else if (this.mode === "Cockpit") {
       this.updateCockpit(aircraft, dt);
     } else if (this.mode === "Orbit") {
       this.updateOrbit(aircraft, dt);
     } else {
-      this.updateChase(aircraft, dt, this.mode === "Cinematic");
+      this.updateChase(
+        aircraft,
+        dt,
+        this.mode === "Cinematic",
+        stableRide,
+        Math.max(0, aircraft.position.y - groundElevation)
+      );
     }
 
-    if (this.shake > 0.001) {
-      const magnitude = this.shake * this.shake * 2.2;
-      this.camera.position.x += (Math.random() - 0.5) * magnitude;
-      this.camera.position.y += (Math.random() - 0.5) * magnitude;
-      this.camera.position.z += (Math.random() - 0.5) * magnitude;
+    // ── Buffet ────────────────────────────────────────────────────────────────
+    // Time-coherent, not per-frame random. Fresh `Math.random()` every frame is
+    // white noise sampled at the frame rate: it looks like digital jitter
+    // rather than airframe buffet, and it is twice as busy at 120 fps as at 60
+    // for the same turbulence. Summed sine pairs at incommensurate frequencies
+    // read as a physical shudder, are identical at any frame rate, and stay
+    // deterministic for tests.
+    //
+    // Every frequency is held under ~5 Hz, which is both what airframe buffet
+    // actually feels like and what a 30 fps client can still sample without
+    // aliasing. Above the Nyquist limit the shake would once again be a
+    // different effect at every frame rate, which is the bug being fixed.
+    this.shakeTime += dt;
+    if (!stableRide && this.shake > 0.001) {
+      const magnitude = this.shake * this.shake * 2.1;
+      const t = this.shakeTime;
+      this.shakeOffset.set(
+        (Math.sin(t * 17.3) * 0.6 + Math.sin(t * 29.1) * 0.4) * magnitude,
+        (Math.sin(t * 19.7 + 1.7) * 0.6 + Math.sin(t * 33.4 + 0.4) * 0.4) * magnitude,
+        (Math.sin(t * 15.1 + 3.1) * 0.5 + Math.sin(t * 26.3 + 2.2) * 0.3) * magnitude
+      );
+      this.camera.position.add(this.shakeOffset);
     }
 
+    // After the buffet, so a jolt can never punch the camera through terrain.
     this.keepAboveGround(groundElevation);
-
-    void position;
-    void forward;
-    void up;
   }
 
   /**
@@ -138,60 +426,403 @@ export class CameraController {
     if (this.camera.position.y < floor) this.camera.position.y = floor;
   }
 
-  private updateChase(aircraft: Aircraft, dt: number, cinematic: boolean): void {
-    const scale = aircraft.spec.scale;
-    const distance = (cinematic ? 190 : 130) * scale;
-    const height = (cinematic ? 42 : 34) * scale;
-    const side = cinematic ? 62 * scale : 0;
+  /**
+   * Advance the camera's lagged attitude reference.
+   *
+   * Two things happen here. The reference slerps toward the airframe at a fixed
+   * rate — that is the lag, and it is what makes a fast roll readable. Then the
+   * remaining error is measured and, if it exceeds `MAX_FRAME_LAG`, the
+   * reference is pulled forward until it does not. The clamp is what stops a
+   * sustained 200°/s roll from walking the camera round to the aircraft's side.
+   */
+  private trackFrame(aircraft: Aircraft, dt: number, rate: number): void {
+    if (!this.frameInitialised) {
+      this.frameQuaternion.copy(aircraft.orientation);
+      this.frameInitialised = true;
+      this.frameLag = 0;
+    } else {
+      this.frameQuaternion.slerp(aircraft.orientation, approachFactor(rate, dt));
+      const lag = this.frameQuaternion.angleTo(aircraft.orientation);
+      if (lag > MAX_FRAME_LAG) {
+        this.frameQuaternion.slerp(aircraft.orientation, 1 - MAX_FRAME_LAG / lag);
+      }
+      this.frameLag = Math.min(lag, MAX_FRAME_LAG);
+    }
 
-    this.desiredPosition
-      .copy(aircraft.position)
-      .addScaledVector(aircraft.forwardVector, -distance)
-      .addScaledVector(aircraft.rightVector, side);
-    // Lift along world up, not the airframe's, so the camera doesn't roll with
-    // the aircraft and make the horizon spin.
-    this.desiredPosition.y += height;
+    this.frameForward.set(0, 0, 1).applyQuaternion(this.frameQuaternion);
+    this.frameRight.set(1, 0, 0).applyQuaternion(this.frameQuaternion);
+    this.frameUp.set(0, 1, 0).applyQuaternion(this.frameQuaternion);
+  }
 
-    // Softer follow in cinematic; snappier in chase so it stays readable.
-    const follow = 1 - Math.exp(-(cinematic ? 2.2 : 4.5) * dt);
-    this.camera.position.lerp(this.desiredPosition, follow);
-    this.camera.up.set(0, 1, 0);
+  private updateChase(
+    aircraft: Aircraft,
+    dt: number,
+    cinematic: boolean,
+    stableRide: boolean,
+    altitudeAGL: number
+  ): void {
+    const size = aircraft.visualSpan;
+
+    // ── Speed-adaptive tracking ─────────────────────────────────────────────
+    // During aggressive maneuvers (high G-load or fast angular velocity) the
+    // camera tightens up to convoy with the jet, the way a chase aircraft
+    // would. During straight-and-level it relaxes to a cinematic softness.
+    const state = aircraft.state as Aircraft["state"] | undefined;
+    const gLoad = Math.abs(state?.gForce ?? 1);
+    const angularSpeed = state?.angularVelocity?.length() ?? 0;
+    // 0..1 aggressiveness, peaks during snap rolls and high-G turns.
+    const aggressiveness = THREE.MathUtils.clamp(
+      (gLoad - 1.5) * 0.25 + angularSpeed * 0.3,
+      0,
+      1
+    );
+
+    // ── Two separate channels, deliberately pulled apart ────────────────────
+    // These used to share one multiplier, which is why hard manoeuvring looked
+    // violent: tightening the *attitude* tracking during a snap roll makes the
+    // camera follow the roll more rigidly, so the whole world spins with the
+    // aircraft. Position and attitude want opposite responses.
+    //
+    //  - POSITION tightens, so the jet cannot outrun the shot and shrink into
+    //    the distance. This is what keeps it framed.
+    //  - ATTITUDE loosens, so a fast rotation is absorbed as camera lag
+    //    instead of being transmitted to the viewer. The frame lag clamp in
+    //    `trackFrame` still guarantees it catches up within a bounded angle,
+    //    so this is a softer chase, never a lost one.
+    const positionBoost = 1 + aggressiveness * 0.75;
+    const attitudeEase = 1 - aggressiveness * 0.45;
+    const baseTrackRate = cinematic ? FRAME_TRACK_RATE * 0.7 : FRAME_TRACK_RATE;
+    this.trackFrame(aircraft, dt, baseTrackRate * attitudeEase);
+
+    // Distance gets its own spring so it can breathe with the shot — a little
+    // further out under load, so a hard pull reveals more of where the aircraft
+    // is going rather than filling the frame with aeroplane.
+    const baseDistance = (cinematic ? 2.45 : CHASE_DISTANCE_SPANS) * size * this.zoom;
+    const distance = this.distanceSpring.step(1 + this.inertiaSpring.position * 0.28, 4, dt)
+      * baseDistance;
+    const height = (cinematic ? 0.58 : CHASE_HEIGHT_SPANS) * size;
+    // Cinematic sits slightly off the centreline for a three-quarter view, but
+    // only slightly. At the old 0.95 spans the aircraft sat hard against the
+    // left of frame while Chase centred it, so pressing C read as the aircraft
+    // tilting rather than the shot changing. The modes should differ in
+    // distance, height and motion — not in where the jet is on screen.
+    const side = cinematic ? 0.34 * size : 0;
+    const freeLookActive = Math.abs(this.lookYaw) > 1e-5 || Math.abs(this.lookPitch) > 1e-5;
+
+    // Build the chase offset from the *lagged* frame, then swing it around the
+    // aircraft by the free-look angles. Rotating the offset rather than the
+    // camera keeps the aeroplane in frame while the view orbits it.
+    this.offset
+      .copy(this.frameForward)
+      .multiplyScalar(-distance)
+      .addScaledVector(this.frameRight, side);
+    // Lift along world up, not the airframe's, so the camera doesn't rise and
+    // fall through the aircraft as it rolls.
+    this.offset.y += height;
+    this.applyLook(this.offset);
+
+    // ── The camera rides the aircraft; only the framing eases ───────────────
+    // This is the whole reason the shot is steady, and it is worth being
+    // explicit about because the obvious implementation is the wrong one.
+    //
+    // Springing the camera's *world position* toward a target that is itself
+    // moving at 300 m/s can never be smooth: a damped follower always trails a
+    // moving target, the trail grows with speed, and every change in speed —
+    // every second of a takeoff roll — changes the trail length. That shows up
+    // on screen as the aircraft sliding forwards and backwards in the frame,
+    // which is exactly the jerk that survived the velocity feed-forward: feed-
+    // forward cancels the lag at *constant* velocity and does nothing about
+    // acceleration.
+    //
+    // So the camera is rigidly attached to the aircraft's position, and what
+    // gets smoothed is the *offset* — the direction and distance the shot sits
+    // at. Translation then contributes exactly zero error however hard the
+    // aircraft accelerates, because the camera is not chasing the aircraft at
+    // all; it is carried by it. What remains to smooth is only the framing
+    // swinging around as the airframe rotates, which is what should ease.
+    //
+    // It also makes the containment clamp unnecessary: an offset that is
+    // smoothed between two bounded offsets is bounded by construction, so the
+    // aircraft can never leave the frame and nothing has to yank it back.
+    const baseOmega = stableRide
+      ? (cinematic ? POSITION_SPRING_CINEMATIC * 0.8 : POSITION_SPRING * 0.75)
+      : (cinematic ? POSITION_SPRING_CINEMATIC : POSITION_SPRING);
+    const omega = baseOmega * positionBoost;
+
+    if (!this.offsetInitialised) {
+      this.smoothedOffset.copy(this.offset);
+      this.offsetVelocity.set(0, 0, 0);
+      this.offsetInitialised = true;
+    } else {
+      springVector(this.smoothedOffset, this.offset, this.offsetVelocity, omega, dt);
+    }
+    this.camera.position.copy(aircraft.position).add(this.smoothedOffset);
+
+    // ── Horizon ─────────────────────────────────────────────────────────────
+    // A fraction of the aircraft's roll, damped on its own timebase. Zero and
+    // the roll is invisible; one and the world spins. This is the number that
+    // decides whether an aggressive reversal reads as a manoeuvre or as chaos.
+    // Eased back as the roll rate climbs. Holding a fixed share of a 200°/s
+    // roll is what turns a reversal into a spinning horizon; giving some of
+    // the horizon back to world-up keeps the manoeuvre legible without
+    // flattening the roll out of the shot entirely at normal rates.
+    const rollBlend = freeLookActive
+      ? 0
+      : HORIZON_ROLL_BLEND * (1 - aggressiveness * 0.4);
+    this.tmp.copy(WORLD_UP).lerp(this.frameUp, rollBlend);
+    if (this.tmp.lengthSq() < 1e-6) this.tmp.copy(WORLD_UP);
+    this.cameraUp.lerp(this.tmp.normalize(), approachFactor(6, dt)).normalize();
+
+    // ── Pole guard ──────────────────────────────────────────────────────────
+    // Free-look can now carry the view directly over the aircraft and directly
+    // underneath it. At those two points the line of sight is parallel to
+    // world up, `lookAt` has no way to decide which way is up, and the image
+    // spins or collapses. Rolling the up vector into the plane of the view as
+    // the pole is approached keeps the frame defined the whole way round —
+    // this is the difference between an orbit that stops short and one that
+    // genuinely covers the sphere.
+    this.viewDirection.subVectors(this.smoothedLook, this.camera.position);
+    if (this.viewDirection.lengthSq() > 1e-8) {
+      this.viewDirection.normalize();
+      const alignment = Math.abs(this.viewDirection.dot(this.cameraUp));
+      if (alignment > 0.975) {
+        // Keep the up vector valid near the pole without snapping it to the
+        // airframe forward: in a hard manoeuvre `frameForward` spins fast, and
+        // lerping toward that fast-moving target is exactly the jerk that read
+        // as the camera "resetting" when the view passed overhead or underneath.
+        // Slide the *current* up out of the line of sight instead — a
+        // continuous correction that only removes the along-view component —
+        // and fall back to the airframe reference only when the current up has
+        // itself collapsed onto the view line.
+        this.poleUp.copy(this.cameraUp).projectOnPlane(this.viewDirection);
+        if (this.poleUp.lengthSq() < 1e-4) {
+          this.poleUp.copy(this.frameForward).projectOnPlane(this.viewDirection);
+        }
+        if (this.poleUp.lengthSq() < 1e-6) {
+          this.poleUp.copy(this.frameRight).projectOnPlane(this.viewDirection);
+        }
+        if (this.poleUp.lengthSq() > 1e-6) {
+          // Blend in only as far as the alignment demands, so there is no
+          // visible snap at the moment the guard engages.
+          const blend = THREE.MathUtils.smoothstep(alignment, 0.975, 0.999);
+          this.cameraUp.lerp(this.poleUp.normalize(), blend).normalize();
+        }
+      }
+    }
+    this.camera.up.copy(this.cameraUp);
 
     // Look slightly ahead of the aircraft so it sits low in frame with the
-    // world it's flying into visible above it.
+    // world it's flying into visible above it — but aim at the aeroplane itself
+    // once the view has been swung away, otherwise orbiting round the nose
+    // points the camera off into empty sky.
+    const lead = freeLookActive ? 0 : 0.92 * size;
     this.lookTarget
       .copy(aircraft.position)
-      .addScaledVector(aircraft.forwardVector, 60 * scale);
-    this.lookTarget.y += 8 * scale;
+      .addScaledVector(this.frameForward, lead);
+    // At altitude, reveal a little more of the ground and curved horizon below
+    // the jet. The old fixed upward bias could leave a climb framed against
+    // featureless sky, making a real increase in altitude look visually capped.
+    if (!freeLookActive) {
+      const altitudeReveal = THREE.MathUtils.smoothstep(altitudeAGL, 2_500, 45_000);
+      this.lookTarget.y += THREE.MathUtils.lerp(0.12, -0.24, altitudeReveal) * size;
+    }
 
-    const lookFollow = 1 - Math.exp(-(cinematic ? 3 : 6) * dt);
-    this.smoothedLook.lerp(this.lookTarget, lookFollow);
+    if (freeLookActive) {
+      // Touchpad/mouse look is a camera orbit, never an aircraft translation.
+      // Aim directly at the aircraft during the gesture and afterwards so the
+      // jet stays locked to the same screen position instead of drifting while
+      // a delayed look spring catches up.
+      this.smoothedLook.copy(this.lookTarget);
+    } else {
+      const lookRate = stableRide ? (cinematic ? 4.5 : 10) : (cinematic ? 6 : 14);
+      this.smoothedLook.lerp(this.lookTarget, approachFactor(lookRate * positionBoost, dt));
+    }
+    if (!cinematic && !freeLookActive) {
+      this.tmp.subVectors(this.smoothedLook, this.lookTarget);
+      const maxLookLag = 0.35 * size;
+      if (this.tmp.lengthSq() > maxLookLag * maxLookLag) {
+        this.smoothedLook.copy(this.lookTarget).add(this.tmp.setLength(maxLookLag));
+      }
+    }
     this.camera.lookAt(this.smoothedLook);
   }
 
+  /**
+   * Critically damped spring toward a target position.
+   *
+   * The closed form is unconditionally stable, so a frame that took 200 ms
+   * arrives exactly where a run of 3 ms frames would have, with no ringing.
+   */
+  private springTo(
+    current: THREE.Vector3,
+    target: THREE.Vector3,
+    frequency: number,
+    dt: number
+  ): void {
+    if (!(dt > 0)) return;
+    const omega = Math.max(0.0001, frequency);
+    const decay = Math.exp(-omega * dt);
+    for (const axis of ["x", "y", "z"] as const) {
+      const error = current[axis] - target[axis];
+      const scaled = (this.positionVelocity[axis] + omega * error) * dt;
+      current[axis] = target[axis] + (error + scaled) * decay;
+      this.positionVelocity[axis] = (this.positionVelocity[axis] - omega * scaled) * decay;
+    }
+  }
+
   private updateCockpit(aircraft: Aircraft, dt: number): void {
-    const scale = aircraft.spec.scale;
+    const size = aircraft.visualSpan;
     // Sit in the pilot's seat: slightly up and forward of the aircraft origin.
-    this.offset.set(0, 4.2 * scale, 9 * scale).applyQuaternion(aircraft.orientation);
+    this.offset.set(0, 0.065 * size, 0.14 * size).applyQuaternion(aircraft.orientation);
     this.camera.position.copy(aircraft.position).add(this.offset);
 
     // Rigidly attached: the horizon rolls with the aircraft, as it should.
+    // Free-look is applied *after* the airframe's attitude, so it reads as the
+    // pilot turning their head inside the cockpit rather than the aircraft
+    // moving — which is what makes checking your six work.
     this.targetQuaternion.copy(aircraft.orientation).multiply(NOSE_TO_CAMERA);
-    this.camera.quaternion.slerp(this.targetQuaternion, 1 - Math.exp(-18 * dt));
+    if (this.lookYaw !== 0 || this.lookPitch !== 0) {
+      this.lookEuler.set(this.lookPitch, this.lookYaw, 0);
+      this.targetQuaternion.multiply(this.lookRotation.setFromEuler(this.lookEuler));
+    }
+    this.camera.quaternion.slerp(this.targetQuaternion, approachFactor(18, dt));
+    this.positionVelocity.set(0, 0, 0);
+  }
+
+  /**
+   * Swing a mode's framing offset around the aircraft by the free-look angles.
+   *
+   * Worked in spherical coordinates rather than as a rotation, because the two
+   * are not equivalent here. Rotating the offset by the pitch angle composes
+   * that angle with whatever elevation the mode's framing already had — the
+   * chase shot sits about 14° above the aircraft, so a 77° limit reached only
+   * 63° of true elevation and the orbit was a band around the waist that could
+   * never get above or below the aeroplane.
+   *
+   * Setting the elevation instead makes `lookPitch` mean exactly what the
+   * player expects — the angle they are viewing from — and lets the clamp be a
+   * genuine "just short of straight down". Yaw is about world up, so the view
+   * does not tumble when the aircraft rolls.
+   */
+  private applyLook(offset: THREE.Vector3): void {
+    if (this.lookYaw === 0 && this.lookPitch === 0) return;
+
+    const radius = offset.length();
+    if (radius < 1e-5) return;
+
+    // Decompose the mode's own framing into azimuth and elevation…
+    const horizontal = Math.hypot(offset.x, offset.z);
+    const baseAzimuth = Math.atan2(offset.x, offset.z);
+    const baseElevation = Math.atan2(offset.y, horizontal);
+
+    // …add the player's look, clamping the elevation short of both poles so
+    // the view never crosses over and inverts…
+    const azimuth = baseAzimuth + this.lookYaw;
+    const requested = baseElevation + this.lookPitch;
+    const elevation = THREE.MathUtils.clamp(
+      requested,
+      -MAX_LOOK_ELEVATION,
+      MAX_LOOK_ELEVATION
+    );
+    // Anti-windup. Without this the accumulator keeps climbing past the limit
+    // while the view stands still, and the player then has to drag all the
+    // way back through the surplus before anything moves — which feels like
+    // the control has stuck.
+    this.lookPitch += elevation - requested;
+
+    // …and rebuild. Radius is preserved exactly, so looking around never
+    // changes how large the aircraft is in frame.
+    const cosElevation = Math.cos(elevation);
+    offset.set(
+      Math.sin(azimuth) * cosElevation * radius,
+      Math.sin(elevation) * radius,
+      Math.cos(azimuth) * cosElevation * radius
+    );
+  }
+
+  /**
+   * The Zen cinematic camera.
+   *
+   * A stabilised arc behind and around the aircraft that sways side to side and
+   * breathes in and out on slow, out-of-phase sines, so it is always moving but
+   * never jittery — and always framing the jet, so a roll or a low pass is shot
+   * rather than merely followed. Free-look still nudges the azimuth and height,
+   * and the wheel still sets the distance, so the player is never locked out.
+   */
+  private updateZenCinematic(aircraft: Aircraft, dt: number, altitudeAGL: number): void {
+    this.zenTime += dt;
+    const size = aircraft.visualSpan;
+    this.trackFrame(aircraft, dt, FRAME_TRACK_RATE * 0.6);
+    const t = this.zenTime;
+
+    // ── Keep the takeoff straight ───────────────────────────────────────────
+    // The cinematic sway and breathing are what make Zen read as film, but on
+    // the runway they swing the camera off to one side and the departure looks
+    // like it is banking away down the centreline. Fade every oscillation in
+    // with altitude so the ground roll and the initial climb sit directly
+    // astern, aligned with the nose, and the film-camera drift only arrives
+    // once the aircraft is comfortably airborne.
+    const airborne = THREE.MathUtils.smoothstep(altitudeAGL, 20, 240);
+
+    // Behind the aircraft's (lagged) heading, swaying slowly around it.
+    const heading = Math.atan2(this.frameForward.x, this.frameForward.z);
+    const azimuth = heading + Math.PI + Math.sin(t * 0.11) * 1.1 * airborne;
+    // Sit close to the airframe — a following film camera, not a distant
+    // observer. The old 2.5-span standoff read as "very far off"; this keeps the
+    // jet large in frame while the slow arc still gives the shot its motion.
+    const distance = 1.7 * size * this.zoom * (1 + 0.18 * Math.sin(t * 0.05) * airborne);
+    const height = (0.4 + 0.22 * Math.sin(t * 0.07 + 1) * airborne) * size;
+
+    this.offset.set(Math.sin(azimuth) * distance, height, Math.cos(azimuth) * distance);
+    // Free-look rides on top through the same spherical decomposition Chase and
+    // Orbit use, so Zen gives a full 360° orbit and full over/under tilt too —
+    // not just a height nudge — while the cinematic sway keeps breathing under it.
+    const freeLookActive = Math.abs(this.lookYaw) > 1e-5 || Math.abs(this.lookPitch) > 1e-5;
+    this.applyLook(this.offset);
+    this.desiredPosition.copy(aircraft.position).add(this.offset);
+    this.springTo(this.camera.position, this.desiredPosition, 2.6, dt);
+
+    // A stabilised, world-level horizon — cinematic, not welded to the airframe.
+    this.cameraUp.lerp(WORLD_UP, approachFactor(4, dt)).normalize();
+    this.camera.up.copy(this.cameraUp);
+
+    // Lead slightly and reveal more ground with altitude, as the chase does.
+    // Once the view has been swung away, aim straight at the aeroplane so it
+    // stays framed while orbiting round the nose, rather than the lead pointing
+    // the camera off into empty sky.
+    const lead = freeLookActive ? 0 : 0.6 * size;
+    const altitudeReveal = THREE.MathUtils.smoothstep(altitudeAGL, 2_500, 45_000);
+    this.lookTarget.copy(aircraft.position).addScaledVector(this.frameForward, lead);
+    if (!freeLookActive) {
+      this.lookTarget.y += THREE.MathUtils.lerp(0.15, -0.2, altitudeReveal) * size;
+    }
+    this.smoothedLook.lerp(this.lookTarget, approachFactor(freeLookActive ? 8 : 3, dt));
+    this.camera.lookAt(this.smoothedLook);
   }
 
   private updateOrbit(aircraft: Aircraft, dt: number): void {
-    const scale = aircraft.spec.scale;
+    const size = aircraft.visualSpan;
     this.orbitAngle += dt * 0.28;
-    this.tmp.set(
-      Math.sin(this.orbitAngle) * 170 * scale,
-      52 * scale,
-      Math.cos(this.orbitAngle) * 170 * scale
+    const radius = 1.55 * size * this.zoom;
+    // Base framing: the automatic sweep, slightly above the aircraft. Free-look
+    // then rides on top through the same spherical decomposition Chase uses, so
+    // dragging spins a full 360° around and tilts all the way over and under —
+    // consistent with every other mode — instead of only nudging the height.
+    const baseElevation = Math.atan2(0.8, 1.55);
+    const cosBase = Math.cos(baseElevation);
+    this.offset.set(
+      Math.sin(this.orbitAngle) * radius * cosBase,
+      Math.sin(baseElevation) * radius,
+      Math.cos(this.orbitAngle) * radius * cosBase
     );
-    this.desiredPosition.copy(aircraft.position).add(this.tmp);
-    this.camera.position.lerp(this.desiredPosition, 1 - Math.exp(-5 * dt));
+    this.applyLook(this.offset);
+    this.desiredPosition.copy(aircraft.position).add(this.offset);
+    this.springTo(this.camera.position, this.desiredPosition, 5, dt);
+    this.cameraUp.set(0, 1, 0);
     this.camera.up.set(0, 1, 0);
-    this.smoothedLook.lerp(aircraft.position, 1 - Math.exp(-7 * dt));
+    // Orbit view must rotate the camera around a screen-locked aircraft. A
+    // smoothed target made the aircraft slide and then snap back to centre.
+    this.smoothedLook.copy(aircraft.position);
     this.camera.lookAt(this.smoothedLook);
   }
 }

@@ -7,6 +7,9 @@ export class Renderer {
   private pixelRatioCap = 2;
   /** 0.6..1 multiplier the adaptive governor applies on top of the cap. */
   private renderScale = 1;
+  /** Shadow silhouettes update at 60 Hz while the main renderer targets 120. */
+  private shadowElapsed = 1;
+  private shadowsEnabled = true;
 
   constructor(canvas: HTMLCanvasElement, settings: GameSettings) {
     this.renderer = new THREE.WebGLRenderer({
@@ -26,6 +29,9 @@ export class Renderer {
     // Fully transparent clear: Cesium's terrain, imagery and sky are what fill
     // the frame. A non-zero alpha here would fog the globe with a flat blue.
     this.renderer.setClearColor(0x000000, 0);
+    // Reuse the previous shadow texture on alternate 120 Hz frames. Aircraft
+    // motion remains smooth while avoiding a second full shadow pass every rAF.
+    this.renderer.shadowMap.autoUpdate = false;
     this.applySettings(settings);
     this.resize();
   }
@@ -33,8 +39,24 @@ export class Renderer {
   applySettings(settings: GameSettings): void {
     this.pixelRatioCap = settings.pixelRatioCap;
     this.applyPixelRatio();
+    this.shadowsEnabled = settings.shadows;
     this.renderer.shadowMap.enabled = settings.shadows;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.needsUpdate = settings.shadows;
+    this.shadowElapsed = 1;
+  }
+
+  /** Request at most one detailed aircraft shadow render per 1/60 second. */
+  scheduleShadowUpdate(dt: number, active: boolean): void {
+    if (!this.shadowsEnabled || !active) {
+      this.renderer.shadowMap.needsUpdate = false;
+      return;
+    }
+    this.shadowElapsed += Math.min(0.1, Math.max(0, dt));
+    if (this.shadowElapsed >= 1 / 60) {
+      this.shadowElapsed %= 1 / 60;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   /**

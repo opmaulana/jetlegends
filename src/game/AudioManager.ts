@@ -209,13 +209,12 @@ export class AudioManager {
     gain.connect(context.destination);
 
     if (name === "explosion") {
-      const buffer = context.createBuffer(1, context.sampleRate * 0.55, context.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < data.length; i += 1) {
-        data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
-      }
+      // Cached for the same reason as the sonic boom: filling a decaying-noise
+      // buffer per hit is a synchronous main-thread spike, and a crash is
+      // already the worst moment to drop a frame.
       const source = context.createBufferSource();
-      source.buffer = buffer;
+      source.buffer = this.explosionWaveform(context);
+      source.playbackRate.value = 0.9 + Math.random() * 0.2;
       source.connect(gain);
       source.start();
       gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.55);
@@ -240,6 +239,86 @@ export class AudioManager {
     osc.stop(context.currentTime + 0.24);
   }
 
+  /** Low-frequency double impulse for an automatic or pilot-triggered shockwave. */
+  /**
+   * The double-crack waveform, synthesised once and reused.
+   *
+   * Building it per boom meant filling a 1.25-second mono buffer sample by
+   * sample — around 60 000 iterations of `random` plus three `exp` and a `sin`
+   * — synchronously on the main thread, at the exact instant the aircraft
+   * crosses Mach 1. That was a measured 6 ms spike in a 16 ms frame, which is
+   * the stutter you feel accelerating through the barrier on takeoff. The
+   * waveform does not depend on intensity, so it never needed rebuilding:
+   * strength is a gain, and the per-boom variation is a small playback-rate
+   * detune.
+   */
+  private sonicBoomBuffer: AudioBuffer | null = null;
+  private explosionBuffer: AudioBuffer | null = null;
+
+  private explosionWaveform(context: AudioContext): AudioBuffer {
+    if (this.explosionBuffer && this.explosionBuffer.sampleRate === context.sampleRate) {
+      return this.explosionBuffer;
+    }
+    const buffer = context.createBuffer(
+      1,
+      Math.ceil(context.sampleRate * 0.55),
+      context.sampleRate
+    );
+    const data = buffer.getChannelData(0);
+    for (let index = 0; index < data.length; index += 1) {
+      data[index] = (Math.random() * 2 - 1) * (1 - index / data.length);
+    }
+    this.explosionBuffer = buffer;
+    return buffer;
+  }
+
+  private sonicBoomWaveform(context: AudioContext): AudioBuffer {
+    if (this.sonicBoomBuffer && this.sonicBoomBuffer.sampleRate === context.sampleRate) {
+      return this.sonicBoomBuffer;
+    }
+    const duration = 1.25;
+    const buffer = context.createBuffer(
+      1,
+      Math.ceil(context.sampleRate * duration),
+      context.sampleRate
+    );
+    const data = buffer.getChannelData(0);
+    for (let index = 0; index < data.length; index += 1) {
+      const time = index / context.sampleRate;
+      const first = Math.exp(-time * 34);
+      const secondTime = Math.max(0, time - 0.16);
+      const second = time >= 0.16 ? Math.exp(-secondTime * 42) : 0;
+      const rumble = Math.exp(-time * 3.2) * Math.sin(time * Math.PI * 48);
+      data[index] = (Math.random() * 2 - 1) * (first + second * 0.82) + rumble * 0.72;
+    }
+    this.sonicBoomBuffer = buffer;
+    return buffer;
+  }
+
+  playSonicBoom(intensity = 1): void {
+    if (this.settings.muted) return;
+    const context = this.ensureContext();
+    const strength = Math.max(0.25, Math.min(1.2, intensity));
+    const duration = 1.25;
+
+    const source = context.createBufferSource();
+    source.buffer = this.sonicBoomWaveform(context);
+    // A little detune per boom so repeated crossings do not sound identical —
+    // free variation, where regenerating the waveform cost a dropped frame.
+    source.playbackRate.value = 0.94 + Math.random() * 0.12;
+    const filter = context.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(260, context.currentTime);
+    filter.frequency.exponentialRampToValueAtTime(72, context.currentTime + duration);
+    const gain = context.createGain();
+    gain.gain.setValueAtTime(this.settings.volume * 0.34 * strength, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + duration);
+    source.connect(filter);
+    filter.connect(gain);
+    gain.connect(context.destination);
+    source.start();
+  }
+
   dispose(): void {
     this.engineOsc?.stop();
     this.engineOsc = null;
@@ -252,6 +331,30 @@ export class AudioManager {
     
     this.clearAlerts();
     void this.context?.close();
+  }
+
+  /**
+   * Build the audio context and the cached one-shot waveforms up front.
+   *
+   * Both are one-time costs of several milliseconds, and left to happen on
+   * demand they land on whichever frame first needs a sound. For the sonic
+   * boom that is the frame the aircraft crosses Mach 1 — a dropped frame at
+   * the exact moment the player is watching for the effect. Called at launch,
+   * where the flight is not running yet and a few milliseconds cost nothing.
+   *
+   * Safe to call repeatedly, and safe to call before the browser will allow an
+   * audio context: it simply does nothing and the lazy path still works.
+   */
+  prewarm(): void {
+    if (this.settings.muted) return;
+    try {
+      const context = this.ensureContext();
+      this.sonicBoomWaveform(context);
+      this.explosionWaveform(context);
+    } catch {
+      // No gesture yet, or no audio device. Not a fault: the first real sound
+      // will build what it needs, exactly as before.
+    }
   }
 
   private ensureContext(): AudioContext {

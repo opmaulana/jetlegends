@@ -9,6 +9,7 @@ interface CatalogRunway {
 interface CatalogAirport {
   icao?: string;
   iata?: string;
+  scheduled?: boolean;
   runways?: CatalogRunway[];
 }
 
@@ -37,11 +38,16 @@ describe("classifyRunwaySurface", () => {
     }
   });
 
-  it("classifies the overwhelming majority of catalog runways as paved", () => {
-    const runways = loadCatalog().flatMap((airport) => airport.runways ?? []);
+  it("classifies the overwhelming majority of scheduled-airport runways as paved", () => {
+    // The complete catalog also contains thousands of grass farm strips and
+    // water aerodromes. Scheduled airports remain the useful regression set
+    // for ensuring that pavement codes have not fallen back to grass.
+    const runways = loadCatalog()
+      .filter((airport) => airport.scheduled)
+      .flatMap((airport) => airport.runways ?? []);
     const paved = runways.filter((runway) => classifyRunwaySurface(runway.surface).paved);
-    // Before the fix this ratio was 2.5%. Real-world airports are mostly paved;
-    // anything below ~70% means the code mapping has regressed again.
+    // Before the fix this ratio was 2.5%; anything below ~70% means the code
+    // mapping has regressed again.
     expect(runways.length).toBeGreaterThan(1000);
     expect(paved.length / runways.length).toBeGreaterThan(0.7);
   });

@@ -88,11 +88,11 @@ export class FloatingOrigin {
 
   constructor(
     initialGeo: GeodeticCoord = { latitude: 40.6413, longitude: -73.7781, altitude: 1000 },
-    // Twenty kilometres still gives millimetre-scale float precision in the
-    // renderer, while avoiding an origin change every few seconds in a fast
-    // jet. Hidden camera and effect state are rebased too, making the remaining
-    // infrequent transitions visually continuous.
-    rebaseThreshold = 20_000
+    // A quarter of a planetary-region tile still retains centimetre-scale
+    // Float32 precision, while avoiding repeated origin changes during a climb
+    // or every few seconds in a fast jet. The rare remaining frame change is
+    // atomic across physics, visuals and the camera.
+    rebaseThreshold = 250_000
   ) {
     this.refGeodetic = { ...initialGeo };
     this.originECEF = geodeticToECEF(this.refGeodetic);

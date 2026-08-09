@@ -24,7 +24,7 @@ const neutral: FlightInput = {
   directLaw: false
 };
 
-const config: FlightConfig = { assist: true, autoLevel: true, infiniteFuel: true, crashesEnabled: false };
+const config: FlightConfig = { law: "assisted", envelopeProtection: true, infiniteFuel: true, crashesEnabled: false };
 
 /** Put the aircraft in trimmed, level cruise at altitude. */
 function cruising(): FlightState {
@@ -109,7 +109,7 @@ describe("FlightDynamics", () => {
   it("uses persistent direct law when flight assist is switched off", () => {
     const state = cruising();
     const dynamics = new FlightDynamics();
-    const manualConfig: FlightConfig = { ...config, assist: false, autoLevel: false };
+    const manualConfig: FlightConfig = { ...config, law: "direct", envelopeProtection: false };
     const pull: FlightInput = { ...neutral, pitch: 1 };
     let peakAlpha = 0;
 
@@ -125,7 +125,7 @@ describe("FlightDynamics", () => {
   it("holds altitude through a sustained banked turn", () => {
     // Auto-level off so the bank persists — this is the case that used to lose
     // over a kilometre of altitude in fifteen seconds.
-    const turnConfig: FlightConfig = { assist: true, autoLevel: false, infiniteFuel: true, crashesEnabled: false };
+    const turnConfig: FlightConfig = { law: "assisted", envelopeProtection: false, infiniteFuel: true, crashesEnabled: false };
     const state = cruising();
     const dynamics = new FlightDynamics();
 
@@ -152,7 +152,7 @@ describe("FlightDynamics", () => {
   });
 
   it("keeps sideslip near zero through a turn", () => {
-    const turnConfig: FlightConfig = { assist: true, autoLevel: false, infiniteFuel: true, crashesEnabled: false };
+    const turnConfig: FlightConfig = { law: "assisted", envelopeProtection: false, infiniteFuel: true, crashesEnabled: false };
     const state = cruising();
     const dynamics = new FlightDynamics();
 
@@ -173,11 +173,16 @@ describe("FlightDynamics", () => {
   });
 
   it("rolls at a fighter-like rate, not a twitchy one", () => {
+    // Auto-level off releases the bank protection, so this measures the
+    // airframe's roll authority rather than how fast the limiter lets it reach
+    // 67° and stop. With the protection on, a held stick is a bank *command*
+    // and the rate necessarily washes out — that is covered in flightRegression.
+    const rollConfig: FlightConfig = { ...config, envelopeProtection: false };
     const state = cruising();
     const dynamics = new FlightDynamics();
     let peakRate = 0;
     for (let i = 0; i < 60 * 3; i += 1) {
-      dynamics.update(state, spec, { ...neutral, roll: 1 }, config, NO_WIND, 0, DT);
+      dynamics.update(state, spec, { ...neutral, roll: 1 }, rollConfig, NO_WIND, 0, DT);
       peakRate = Math.max(peakRate, Math.abs(state.angularVelocity.z));
     }
     const degreesPerSecond = (peakRate * 180) / Math.PI;
@@ -243,12 +248,19 @@ describe("FlightDynamics", () => {
   });
 
   it("rolls when commanded and stops when centred", () => {
+    // Protection released, so the stick commands a sustained roll rate rather
+    // than a bank angle that the aircraft reaches and then holds.
+    const rollConfig: FlightConfig = { ...config, envelopeProtection: false };
     const state = cruising();
     const dynamics = new FlightDynamics();
-    run(state, { roll: 1 }, 1.5, dynamics);
+    for (let i = 0; i < Math.round(1.5 / DT); i += 1) {
+      dynamics.update(state, spec, { ...neutral, roll: 1 }, rollConfig, NO_WIND, 0, DT);
+    }
     expect(Math.abs(state.angularVelocity.z)).toBeGreaterThan(0.4);
 
-    run(state, {}, 3, dynamics);
+    for (let i = 0; i < Math.round(3 / DT); i += 1) {
+      dynamics.update(state, spec, neutral, rollConfig, NO_WIND, 0, DT);
+    }
     expect(Math.abs(state.angularVelocity.z)).toBeLessThan(0.5);
   });
 });

@@ -3,8 +3,8 @@ import { findRunway } from "../world/airport/AirportRegistry";
 import type { AircraftSpec } from "./AircraftData";
 import { getAtmosphericState } from "../world/AtmosphereModel";
 import { RcsController } from "./RcsController";
-import { GEAR_CONTACT_DROP, gearRestHeight } from "./GearGeometry";
-import { buildAirframe, type AirframeModel } from "./AeroModel";
+import { gearLayoutFor, gearRestHeight } from "./GearGeometry";
+import { airframeFor, type AirframeModel } from "./AeroModel";
 import {
   accumulateAerodynamics,
   FixedStepClock,
@@ -12,7 +12,7 @@ import {
   type StepForces
 } from "./FlightIntegrator";
 import { availableThrust, type ControlDeflection } from "./Aerodynamics";
-import { FlyByWire } from "./FlyByWire";
+import { FlyByWire, type ControlLawMode, type ControlTelemetry } from "./FlyByWire";
 import {
   createSuspensionResult,
   createWheelStates,
@@ -58,13 +58,22 @@ export interface FlightInput {
 }
 
 export interface FlightConfig {
-  /** Fly-by-wire holds the aircraft inside a safe envelope. */
-  assist: boolean;
-  /** Auto-level the wings when the stick is centred. */
-  autoLevel: boolean;
+  /**
+   * Which control law owns the stick.
+   *
+   * All three run the same 6DOF model; see `FlyByWire` for what changes.
+   */
+  law: ControlLawMode;
+  /**
+   * Keep the aircraft inside the bank envelope: refuse to roll past the hard
+   * limit, and ease a steeper bank back to the hold band hands-off.
+   */
+  envelopeProtection: boolean;
   infiniteFuel: boolean;
   /** When false, a bad arrival bounces instead of destroying the aircraft. */
   crashesEnabled: boolean;
+  /** Route director owns vertical speed; disables the manual neutral-stick damper. */
+  routeAutopilot?: boolean;
 }
 
 export interface FlightState {
@@ -95,6 +104,8 @@ export interface FlightState {
   verticalSpeed: number;
   /** True while the envelope limiter is being overridden. */
   directLaw: boolean;
+  /** Which control law actually flew the last frame, including a Shift override. */
+  controlLaw: ControlLawMode;
   /** 0..1 afterburner spool state. Drives thrust, fuel burn and the flame. */
   afterburnerLevel: number;
 
@@ -143,6 +154,7 @@ export function createFlightState(spec: AircraftSpec, position: THREE.Vector3, h
     stalled: false,
     verticalSpeed: 0,
     directLaw: false,
+    controlLaw: "assisted",
     afterburnerLevel: 0,
     mach: 0,
     dynamicPressure: 0,
@@ -185,12 +197,27 @@ export class FlightDynamics {
   private readonly inverseOrientation = new THREE.Quaternion();
   /** Reused by the gear contact solve, which runs every grounded frame. */
   private readonly gearScratch = new THREE.Vector3();
-  /** True while an A/D rudder turn is awaiting a wings-level release. */
-  private rudderReleaseRecovery = false;
+  /** Holds the parked attitude while the virtual parking chocks are engaged. */
+  private readonly parkedOrientation = new THREE.Quaternion();
+  /** Exact pilot-selected attitude held while rolling with neutral controls. */
+  private readonly groundAttitude = new THREE.Quaternion();
+  /** Origin and direction of the current pilot-selected ground track. */
+  private readonly groundTrackOrigin = new THREE.Vector3();
+  private readonly groundTrackDirection = new THREE.Vector3();
+  private groundTrackLocked = false;
   private readonly rcs = new RcsController();
+  /** Runway/taxi heading held by normal law while the pilot centres the pedals. */
+  private groundHeadingReference: number | null = null;
+  /**
+   * 0..1 automatic rotation blended in as the runway runs out.
+   *
+   * Zero everywhere except the last few hundred metres of pavement above
+   * rotation speed, so a pilot who wants to hold the nose down for a fast
+   * low-level departure can, right up until holding it down stops being a
+   * decision and becomes an accident.
+   */
+  private runwayRotation = 0;
 
-  /** Airframes are derived once per spec and reused; the maths is not cheap. */
-  private readonly airframes = new Map<string, AirframeModel>();
   private readonly clock = new FixedStepClock();
   private readonly fbw = new FlyByWire();
   private readonly wheels = createWheelStates();
@@ -217,22 +244,15 @@ export class FlightDynamics {
   reset(): void {
     this.clock.reset();
     this.fbw.reset();
-    this.rudderReleaseRecovery = false;
+    this.groundHeadingReference = null;
+    this.runwayRotation = 0;
+    this.groundTrackLocked = false;
     for (const wheel of this.wheels) {
       wheel.compression = 0;
       wheel.contact = false;
     }
     this.suspension.anyContact = false;
     this.suspension.impactSpeed = 0;
-  }
-
-  private airframeFor(spec: AircraftSpec): AirframeModel {
-    let airframe = this.airframes.get(spec.id);
-    if (!airframe) {
-      airframe = buildAirframe(spec);
-      this.airframes.set(spec.id, airframe);
-    }
-    return airframe;
   }
 
   /**
@@ -267,28 +287,74 @@ export class FlightDynamics {
       state.velocity.set(0, 0, 0);
     }
 
-    const airframe = this.airframeFor(spec);
+    const airframe = airframeFor(spec);
     this.updateThrottle(state, spec, input, config, dt);
+    this.updateRunwayRotation(state, airframe, dt);
     state.landingReportTimer = Math.max(0, state.landingReportTimer - dt);
+
+    // A spawned aircraft is parked, not abandoned with its brakes released.
+    // At idle a strong crosswind still produces real aerodynamic side-force
+    // and weathercock moment; without chocks the jet slowly starts rolling and
+    // yawing, then the growing slip can drive it into a runaway ground loop even
+    // though the player has touched nothing. Hold only a nearly stationary,
+    // gear-down aircraft at idle. The first throttle-up frame releases it, and
+    // a landing rollout is never captured while it is still moving.
+    const groundSpeedSq = state.velocity.x * state.velocity.x + state.velocity.z * state.velocity.z;
+    const parkingChocks = state.landed
+      && state.gearDown
+      && state.throttle <= 0.02
+      && input.throttle <= 0
+      && groundSpeedSq < 1.5 * 1.5;
+    const parkedX = state.position.x;
+    const parkedZ = state.position.z;
+    if (parkingChocks) this.parkedOrientation.copy(state.orientation);
+
+    // On the takeoff roll, neutral attitude controls mean "hold this exact
+    // runway track". Aerodynamic crosswind, suspension tolerances and tiny
+    // numerical torque imbalances must not steer or rotate the aircraft on the
+    // player's behalf. Any explicit pitch/roll/yaw/trim command immediately
+    // releases the lock so rotation and ground steering remain pilot-driven.
+    const attitudeCommanded = Math.abs(input.pitch) > 0.025
+      || Math.abs(input.roll) > 0.025
+      || Math.abs(input.yaw) > 0.025
+      || Math.abs(input.pitchTrim) > 0.025
+      || this.runwayRotation > 0.02;
+    if (!state.landed || attitudeCommanded) {
+      this.groundTrackLocked = false;
+    } else if (!this.groundTrackLocked) {
+      this.groundTrackLocked = true;
+      this.groundAttitude.copy(state.orientation);
+      this.groundTrackOrigin.copy(state.position);
+      this.groundTrackDirection.copy(BODY_FORWARD).applyQuaternion(state.orientation);
+      this.groundTrackDirection.y = 0;
+      if (this.groundTrackDirection.lengthSq() < 1e-8) this.groundTrackDirection.set(0, 0, 1);
+      else this.groundTrackDirection.normalize();
+    }
+
+    this.forward.copy(BODY_FORWARD).applyQuaternion(state.orientation);
+    const groundHeading = Math.atan2(this.forward.x, this.forward.z);
+    if (!state.landed) {
+      this.groundHeadingReference = null;
+    } else if (this.groundHeadingReference === null || Math.abs(input.yaw) > 0.05) {
+      // Capture the runway heading at spawn. If the pilot deliberately steers,
+      // move the reference with them so releasing the pedals holds the newly
+      // selected taxi direction rather than returning to the original runway.
+      this.groundHeadingReference = groundHeading;
+    }
 
     // Resolve a deeply embedded spawn once, before the springs see it. The
     // undercarriage remains fully force-driven in normal operation; this guard
     // only handles imported/legacy spawn points below maximum oleo travel, which
     // would otherwise release several times the aircraft's weight like a catapult.
     if (state.landed && state.gearDown && state.velocity.lengthSq() < 25) {
-      const restHeight = gearRestHeight(state.orientation, spec.scale, this.gearScratch);
-      const travel = 0.42 * spec.scale;
+      const layout = gearLayoutFor(airframe);
+      const restHeight = gearRestHeight(layout, state.orientation, this.gearScratch);
+      const travel = layout.legLength * 0.35;
       const minimum = groundHeight + restHeight - travel * 0.8;
       if (state.position.y < minimum) {
         state.position.y = groundHeight + restHeight - travel / 3;
         state.velocity.y = Math.max(0, state.velocity.y);
       }
-    }
-
-    if (Math.abs(input.yaw) > 0.05 && Math.abs(input.roll) < 0.05) {
-      this.rudderReleaseRecovery = true;
-    } else if (Math.abs(input.roll) > 0.05) {
-      this.rudderReleaseRecovery = false;
     }
 
     this.controls.gearDown = state.gearDown;
@@ -297,7 +363,7 @@ export class FlightDynamics {
     // Take-off/approach flap, not full landing flap. Full flap at neutral alpha
     // generated enough lift to launch the aircraft hands-off before rotation and
     // made wheel brakes disappear because the tyres were no longer on the road.
-    this.controls.flaps = state.gearDown && state.airspeed < airframe.stallSpeed * 1.9 ? 0.38 : 0;
+    this.controls.flaps = state.gearDown && state.airspeed < airframe.stallSpeed * 1.9 ? 0.32 : 0;
 
     const steps = this.clock.consume(dt);
     const h = this.clock.step;
@@ -305,9 +371,59 @@ export class FlightDynamics {
       this.substep(state, spec, airframe, input, config, wind, groundHeight, h, geodeticAltitudeMSL);
     }
 
+    if (this.groundTrackLocked && state.landed) {
+      // Project the rollout onto the captured runway line. Vertical suspension
+      // remains physical, but there is exactly zero uncommanded lateral drift,
+      // yaw, pitch or roll while the player's attitude controls are centred.
+      const alongTrack = (state.position.x - this.groundTrackOrigin.x) * this.groundTrackDirection.x
+        + (state.position.z - this.groundTrackOrigin.z) * this.groundTrackDirection.z;
+      state.position.x = this.groundTrackOrigin.x + this.groundTrackDirection.x * alongTrack;
+      state.position.z = this.groundTrackOrigin.z + this.groundTrackDirection.z * alongTrack;
+      const forwardSpeed = state.velocity.x * this.groundTrackDirection.x
+        + state.velocity.z * this.groundTrackDirection.z;
+      state.velocity.x = this.groundTrackDirection.x * forwardSpeed;
+      state.velocity.z = this.groundTrackDirection.z * forwardSpeed;
+      state.angularVelocity.set(0, 0, 0);
+      state.orientation.copy(this.groundAttitude);
+    }
+
+    if (parkingChocks) {
+      // Keep vertical suspension travel so the oleos can settle under weight;
+      // chock only motion along the pavement and attitude drift.
+      state.position.x = parkedX;
+      state.position.z = parkedZ;
+      state.velocity.x = 0;
+      state.velocity.z = 0;
+      state.angularVelocity.set(0, 0, 0);
+      state.orientation.copy(this.parkedOrientation);
+    }
+
+    // ── Ground hold ──────────────────────────────────────────────────────────
+    // The takeoff belongs to the pilot: until the stick is pulled (or the
+    // runway-end assist arms), the wheels stay on the pavement no matter how
+    // much lift the wing is making, so the aircraft accelerates down the runway
+    // instead of floating off on its own at rotation speed. This only clamps the
+    // aircraft from rising *above* full gear extension — all the suspension
+    // travel below that is untouched, so a rolling jet still rides the oleos.
+    const rotationIntent = input.pitch > 0.05 || this.runwayRotation > 0.02;
+    if (state.landed && state.gearDown && !state.crashed && !rotationIntent) {
+      const layout = gearLayoutFor(airframe);
+      const restY = groundHeight + gearRestHeight(layout, state.orientation, this.gearScratch);
+      if (state.position.y > restY) {
+        state.position.y = restY;
+        if (state.velocity.y > 0) state.velocity.y = 0;
+      }
+    }
+
     state.verticalSpeed = state.velocity.y;
-    state.directLaw = input.directLaw || !config.assist;
-    this.updateGroundState(state, spec, config, groundHeight);
+    state.directLaw = input.directLaw || config.law === "direct";
+    state.controlLaw = state.directLaw ? "direct" : config.law;
+    this.updateGroundState(state, spec, airframe, config, groundHeight);
+  }
+
+  /** Live control-law state, for the HUD and the development telemetry panel. */
+  get telemetry(): Readonly<ControlTelemetry> {
+    return this.fbw.telemetry;
   }
 
   /** One fixed physics step. */
@@ -346,14 +462,6 @@ export class FlightDynamics {
     // Bank angle, positive right-wing-down: the right wing dipping puts a
     // negative y on the body's right axis.
     const bank = Math.atan2(-this.right.y, this.up.y);
-    if (
-      this.rudderReleaseRecovery &&
-      Math.abs(input.yaw) < 0.05 &&
-      Math.abs(bank) < THREE.MathUtils.degToRad(2.5) &&
-      Math.abs(state.angularVelocity.z) < 0.08
-    ) {
-      this.rudderReleaseRecovery = false;
-    }
 
     this.stepForces.force.set(0, 0, 0);
     this.stepForces.torque.set(0, 0, 0);
@@ -363,15 +471,16 @@ export class FlightDynamics {
       // `autoLevel` is a config option rather than an input, so it is merged in
       // here instead of widening FlightInput for one flag.
       {
-        pitch: input.pitch,
+        pitch: state.landed
+          ? Math.max(input.pitch, this.runwayRotation * 0.9)
+          : input.pitch,
         pitchTrim: input.pitchTrim,
         roll: input.roll,
         yaw: input.yaw,
-        // Turning Flight Assist off is the persistent manual/direct law. Shift
-        // remains a momentary override when the assisted law is enabled.
-        directLaw: input.directLaw || !config.assist,
-        autoLevel: config.autoLevel && config.assist,
-        recoverBank: config.assist && this.rudderReleaseRecovery
+        // Shift is a momentary Direct-law override on top of whichever law the
+        // player selected, so it works from Assisted and Realistic alike.
+        law: input.directLaw ? "direct" : config.law,
+        envelopeProtection: config.envelopeProtection
       },
       {
         alpha: state.alpha,
@@ -382,8 +491,16 @@ export class FlightDynamics {
         loadFactor: state.gForce,
         beta: state.beta,
         bank,
+        pitchAttitude: Math.asin(THREE.MathUtils.clamp(this.forward.y, -1, 1)),
         airspeed,
-        onGround: state.landed
+        onGround: state.landed,
+        gearDown: state.gearDown,
+        groundHeadingError: this.groundHeadingReference === null
+          ? 0
+          : Math.atan2(
+            Math.sin(this.groundHeadingReference - Math.atan2(this.forward.x, this.forward.z)),
+            Math.cos(this.groundHeadingReference - Math.atan2(this.forward.x, this.forward.z))
+          )
       },
       airframe,
       this.controls,
@@ -408,11 +525,22 @@ export class FlightDynamics {
     state.stalled = flow.stalled;
     state.dynamicPressure = flow.dynamicPressure;
 
-    // Ground effect: within a wingspan of the surface the wing is measurably
-    // more efficient, which is what makes a heavy aeroplane float in the flare.
+    // Ground effect: close to the surface the wing is measurably more
+    // efficient, which is what makes a heavy aeroplane float in the flare.
+    //
+    // This scales the lift the wing is *already* making rather than adding a
+    // fraction of the aircraft's weight. The additive form handed a stationary
+    // aeroplane free lift out of nothing, which only stayed hidden while the
+    // undercarriage was six times too tall and the fuselage therefore sat most
+    // of a wingspan off the ground. With the gear at its real height the
+    // aircraft is permanently deep in ground effect, and a parked jet was being
+    // given a sixth of its weight in lift — enough to unload the wheels and rob
+    // the brakes of the load they need to bite.
     const height = state.position.y - groundHeight;
-    if (height >= 0 && height < airframe.span) {
-      this.stepForces.force.addScaledVector(this.up, weight * 0.18 * (1 - height / airframe.span));
+    const groundEffectBand = airframe.span * 0.5;
+    if (height >= 0 && height < groundEffectBand) {
+      const proximity = 1 - height / groundEffectBand;
+      this.stepForces.force.addScaledVector(this.up, flow.lift * 0.16 * proximity * proximity);
     }
 
     // ── Thrust ──────────────────────────────────────────────────────────────
@@ -420,9 +548,19 @@ export class FlightDynamics {
       airframe,
       state.throttle,
       state.afterburnerLevel,
-      atmos.density / 1.225
+      atmos.density / 1.225,
+      state.mach
     );
     this.stepForces.force.addScaledVector(this.forward, thrust);
+    if (airframe.thrustVectorDegrees > 0) {
+      // The F119 nozzles vector ±20° in pitch and are integrated into the
+      // flight-control system. Model the aft force couple as a pitch moment;
+      // unlike an artificial rate command, authority still follows actual
+      // throttle, density and spool state and remains useful at low airspeed.
+      const vectorAngle = THREE.MathUtils.degToRad(airframe.thrustVectorDegrees)
+        * this.controls.elevator;
+      this.stepForces.torque.x -= thrust * airframe.chord * Math.sin(vectorAngle) * 0.78;
+    }
 
     // ── Gravity ─────────────────────────────────────────────────────────────
     this.stepForces.force.y -= weight;
@@ -431,6 +569,12 @@ export class FlightDynamics {
     // Only solved when a wheel could plausibly reach: the strut springs are
     // stiff, and running them at altitude is wasted work.
     if (state.gearDown && height < airframe.span) {
+      // Nose-wheel authority fades with speed rather than vanishing at a
+      // threshold: full deflection while taxiing, a few degrees by rotation
+      // speed where the rudder has taken over. The old hard cut at 40 m/s
+      // stepped the steering angle to zero part-way down the takeoff roll and
+      // snatched the nose straight.
+      const steerFade = THREE.MathUtils.clamp(1 - (airspeed - 12) / 48, 0.08, 1);
       solveSuspension(
         {
           position: state.position,
@@ -439,9 +583,12 @@ export class FlightDynamics {
           angularVelocity: state.angularVelocity,
           groundHeight,
           mass: airframe.mass,
-          scale: spec.scale,
+          layout: gearLayoutFor(airframe),
           brake: input.brake ? 1 : 0,
-          steer: this.controls.rudder * 0.5 * (airspeed < 40 ? 1 : 0),
+          // Holding the wheel brakes and pushing a pedal drags that main and
+          // pivots the aircraft, which is how a tight turn on the apron is made.
+          brakeDifferential: input.brake ? this.controls.rudder : 0,
+          steer: this.controls.rudder * 0.5 * steerFade,
           gearDown: state.gearDown
         },
         this.wheels,
@@ -457,7 +604,8 @@ export class FlightDynamics {
     }
 
     // ── Reaction control, for flight where the air is too thin for surfaces ──
-    state.rcsActive = this.rcs.applyRCS(state.angularVelocity, input, state.dynamicPressure, h) > 0.05;
+    state.rcsActive = !state.landed
+      && this.rcs.applyRCS(state.angularVelocity, input, state.dynamicPressure, h) > 0.05;
 
     // Load factor is aerodynamic lift over weight. Gravity is deliberately
     // excluded: in steady level flight the *net* force is zero, so including it
@@ -470,7 +618,18 @@ export class FlightDynamics {
     // Orbital speeds are legitimate above the atmosphere; inside it, cap at a
     // generous multiple of the spec's quoted speed so a runaway cannot escape.
     const baseLimit = spec.speed * (1.25 + state.afterburnerLevel * 0.4);
-    const speedLimit = altitudeMSL > 40_000 ? Math.max(baseLimit, 9_000) : baseLimit;
+    // Supercruise dry, Mach 2.25 in reheat — the published F-22 envelope. This
+    // is a backstop against a runaway, not the thing that sets top speed: with
+    // the transonic drag curve corrected the airframe reaches its own
+    // equilibrium below this at every altitude, so the limiter should sit
+    // above the real aircraft's number rather than quietly becoming it.
+    const f22Limit = atmos.speedOfSound * THREE.MathUtils.lerp(
+      1.6,
+      2.25,
+      state.afterburnerLevel
+    );
+    const atmosphericLimit = spec.id === "f-22-raptor" ? f22Limit : baseLimit;
+    const speedLimit = altitudeMSL > 40_000 ? Math.max(atmosphericLimit, 9_000) : atmosphericLimit;
     if (!Number.isFinite(state.velocity.lengthSq())) state.velocity.set(0, 0, 0);
     else if (state.velocity.length() > speedLimit) state.velocity.setLength(speedLimit);
 
@@ -492,16 +651,18 @@ export class FlightDynamics {
   private updateGroundState(
     state: FlightState,
     spec: AircraftSpec,
+    airframe: AirframeModel,
     config: FlightConfig,
     groundHeight: number
   ): void {
     const contact = this.suspension.anyContact;
+    const layout = gearLayoutFor(airframe);
 
     if (state.crashed) {
       // Wreckage settles and stays put.
       state.velocity.multiplyScalar(0.94);
       state.angularVelocity.multiplyScalar(0.9);
-      const floor = groundHeight + GEAR_CONTACT_DROP * spec.scale * 0.5;
+      const floor = groundHeight + layout.contactDrop * 0.5;
       if (state.position.y < floor) state.position.y = floor;
       return;
     }
@@ -510,11 +671,11 @@ export class FlightDynamics {
     // below where the wheels would be, or the aircraft is not upright.
     const fuselageClearance = state.position.y - groundHeight;
     const upright = this.up.y > 0.35;
-    const struck = fuselageClearance < GEAR_CONTACT_DROP * spec.scale * 0.35;
+    const struck = fuselageClearance < layout.contactDrop * 0.35;
 
     if (struck && (!upright || !state.gearDown || state.impactSpeed > 12)) {
       if (!config.crashesEnabled) {
-        state.position.y = groundHeight + GEAR_CONTACT_DROP * spec.scale;
+        state.position.y = groundHeight + layout.contactDrop;
         state.velocity.y = Math.abs(state.velocity.y) * 0.3 + 4;
         state.angularVelocity.multiplyScalar(0.3);
         state.impactSpeed = 0;
@@ -535,16 +696,63 @@ export class FlightDynamics {
     } else if (!contact && state.landed) {
       // A spring strut naturally unloads for individual integration steps. Do
       // not call that flight: require the entire gear to be clear of the surface
-      // and the aircraft to be moving upward with meaningful flying speed. This
-      // removes the ground/air flicker that produced repeated phantom landings
-      // while parked in gusty weather.
-      const restHeight = gearRestHeight(state.orientation, spec.scale, this.gearScratch);
-      const clearOfGear = state.position.y - groundHeight > restHeight + 0.08 * spec.scale;
-      const flyingAway = state.velocity.y > 0.5
-        && state.airspeed > spec.takeoffSpeed * 0.72;
+      // and the aircraft to be genuinely flying. This removes the ground/air
+      // flicker that produced repeated phantom landings while parked in gusty
+      // weather.
+      //
+      // The old speed gate used the arcade `spec.takeoffSpeed` (212 kt for the
+      // Raptor), which the over-rotation left it never reaching — so a jet a
+      // kilometre in the air was still flagged "landed". Rotation speed comes
+      // from the physically derived stall speed instead, and a solid climb above
+      // full gear extension is on its own enough to call it airborne.
+      const restHeight = gearRestHeight(layout, state.orientation, this.gearScratch);
+      const clearOfGear = state.position.y - groundHeight > restHeight + layout.contactDrop * 0.1;
+      // Both a genuine climb *and* flying speed: a fast landing rollout (no climb)
+      // must never register as flight, or every touchdown flickers back airborne.
+      const flyingAway = state.velocity.y > 0.5 && state.airspeed > airframe.stallSpeed * 0.9;
       if (clearOfGear && flyingAway) state.landed = false;
     }
     if (!contact) state.impactSpeed = 0;
+  }
+
+  /**
+   * The runway-end takeoff assist.
+   *
+   * Zero everywhere except the last stretch of pavement above a speed the wing
+   * can rotate at, so a pilot who wants to hold the nose down for a fast
+   * low-level departure can — right up until holding it down stops being a
+   * decision and becomes running off the end. Then this ramps in and rotates the
+   * aircraft on its own (it feeds `pitch = max(input.pitch, runwayRotation·0.9)`
+   * into the fly-by-wire, which the ground attitude cap turns into a clean
+   * rotation rather than a launch).
+   */
+  private updateRunwayRotation(state: FlightState, airframe: AirframeModel, dt: number): void {
+    let target = 0;
+    // Only ever a *takeoff* assist: it arms at high power on the roll, so a
+    // landing rollout (idle/braking) past the same point is never flown back off.
+    const rotateCapable = state.airspeed > airframe.stallSpeed * 1.02 && state.throttle > 0.5;
+    if (state.landed && state.gearDown && !state.crashed && rotateCapable) {
+      const fix = findRunway(state.position.x, state.position.z);
+      if (fix?.onRunway) {
+        // Which end of the runway are we rolling toward?
+        const axisX = Math.sin(fix.heading);
+        const axisZ = Math.cos(fix.heading);
+        const alongVelocity = state.velocity.x * axisX + state.velocity.z * axisZ;
+        const remaining = alongVelocity >= 0
+          ? fix.runwayLength - fix.alongRunway
+          : fix.alongRunway;
+        // Arm over the last 650 m → 250 m of pavement.
+        target = 1 - THREE.MathUtils.clamp(
+          THREE.MathUtils.smoothstep(remaining, 250, 650),
+          0,
+          1
+        );
+      }
+    }
+    // Commit fairly briskly once armed; release quickly the instant it is airborne.
+    const rate = target > this.runwayRotation ? 1.4 : 3;
+    this.runwayRotation += (target - this.runwayRotation) * (1 - Math.exp(-rate * dt));
+    if (this.runwayRotation < 0.02) this.runwayRotation = 0;
   }
 
   private updateThrottle(
@@ -554,9 +762,12 @@ export class FlightDynamics {
     config: FlightConfig,
     dt: number
   ): void {
-    state.throttle = THREE.MathUtils.clamp(state.throttle + input.throttle * 0.8 * dt, 0, 1);
+    state.throttle = THREE.MathUtils.clamp(state.throttle + input.throttle * 0.5 * dt, 0, 1);
 
     // The burner needs the engine near military power and fuel in the tanks.
+    // Military power alone is *not* reheat: an F-22 supercruises past Mach 1.4
+    // dry at altitude, and cannot pass Mach 1 dry down low. Both are correct,
+    // and both are what makes the burner worth having.
     const wantsBurner = input.afterburner && state.throttle > 0.55 && state.fuel > 0;
     const spoolRate = wantsBurner ? AFTERBURNER_SPOOL_UP : AFTERBURNER_SPOOL_DOWN;
     state.afterburnerLevel = THREE.MathUtils.clamp(

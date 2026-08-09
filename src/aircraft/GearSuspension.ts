@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { GEAR_CONTACT_POINTS } from "./GearGeometry";
+import type { GearLayout } from "./GearGeometry";
 
 /**
  * Oleo-strut undercarriage: three independent sprung wheels.
@@ -36,8 +36,23 @@ export interface SuspensionResult {
   impactSpeed: number;
 }
 
+/** Nose, left main, right main — the tricycle every layout describes. */
+const WHEEL_COUNT = 3;
+
+/**
+ * Rebound damping as a fraction of compression damping.
+ *
+ * An oleo meters fluid far more freely on the way in than on the way out, so
+ * the strut swallows the arrival and then extends slowly instead of flinging
+ * the aircraft back up.
+ */
+const REBOUND_DAMPING_RATIO = 0.45;
+
+/** Ceiling on one wheel's normal force, as a multiple of its static load. */
+const PEAK_LOAD_FACTOR = 12;
+
 export function createWheelStates(): WheelState[] {
-  return GEAR_CONTACT_POINTS.map(() => ({ compression: 0, contact: false }));
+  return Array.from({ length: WHEEL_COUNT }, () => ({ compression: 0, contact: false }));
 }
 
 const scratchOffset = new THREE.Vector3();
@@ -49,6 +64,7 @@ const scratchNormal = new THREE.Vector3(0, 1, 0);
 const scratchInverse = new THREE.Quaternion();
 const scratchBodyForce = new THREE.Vector3();
 const scratchLateral = new THREE.Vector3();
+const scratchWheelRight = new THREE.Vector3();
 
 export interface SuspensionInput {
   position: THREE.Vector3;
@@ -58,9 +74,18 @@ export interface SuspensionInput {
   angularVelocity: THREE.Vector3;
   groundHeight: number;
   mass: number;
-  scale: number;
-  /** 0..1 wheel braking. */
+  /** Where the wheels are and how far they hang, in metres. */
+  layout: GearLayout;
+  /** 0..1 wheel braking, applied to every wheel. */
   brake: number;
+  /**
+   * -1..1 extra braking biased to one side, for differential braking.
+   *
+   * Negative drags the left main, which swings the nose left. This is how a
+   * real aeroplane makes a tight turn on the ground once the nose wheel has run
+   * out of angle, and it is the only way to pivot at taxi speed.
+   */
+  brakeDifferential: number;
   /** Nosewheel steering angle, radians. */
   steer: number;
   gearDown: boolean;
@@ -92,19 +117,22 @@ export function solveSuspension(
     return out;
   }
 
-  const maxTravel = 0.42 * input.scale;
-  const perWheelLoad = (input.mass * 9.81) / GEAR_CONTACT_POINTS.length;
+  const points = input.layout.points;
+  // Oleo travel scales with the leg it lives in, so a big aeroplane gets a long
+  // soft stroke and a small one a short firm stroke.
+  const maxTravel = Math.max(0.08, input.layout.legLength * 0.35);
+  const perWheelLoad = (input.mass * 9.81) / points.length;
   // Static compression at one third of travel gives k = load / (travel/3).
   const stiffness = perWheelLoad / (maxTravel / 3);
   // Slightly under critical: firm, with just enough give to absorb a firm
   // arrival without rebounding the aircraft back into the air.
-  const damping = 0.85 * 2 * Math.sqrt(stiffness * (input.mass / GEAR_CONTACT_POINTS.length));
+  const damping = 0.85 * 2 * Math.sqrt(stiffness * (input.mass / points.length));
 
   scratchInverse.copy(input.orientation).invert();
 
-  for (let index = 0; index < GEAR_CONTACT_POINTS.length; index += 1) {
+  for (let index = 0; index < points.length; index += 1) {
     const wheel = wheels[index];
-    scratchOffset.copy(GEAR_CONTACT_POINTS[index]).multiplyScalar(input.scale);
+    scratchOffset.copy(points[index]);
 
     // Contact point in world space, and the velocity of that specific point —
     // which includes the rotational term, so a pitching aircraft's tail wheel
@@ -130,11 +158,18 @@ export function solveSuspension(
     const closing = -scratchVelocity.y;
     if (closing > out.impactSpeed) out.impactSpeed = closing;
 
-    // Spring carries the weight; damper resists the closing rate. The damper is
-    // one-sided — a strut pushes, it never pulls the aircraft back down.
+    // Spring carries the weight; the damper resists strut motion in *both*
+    // directions, and the total is capped.
+    //
+    // Damping only the compression stroke makes the strut a spring that returns
+    // everything it stores, and the uncapped damper term adds an upward impulse
+    // on top: a 17 m/s arrival rebounded at 34 m/s, gaining energy and throwing
+    // the aircraft a hundred metres back into the air. A real oleo meters fluid
+    // on the way out too, which is exactly why aeroplanes do not bounce, and its
+    // blow-off valve is what the clamp stands in for.
     const spring = stiffness * wheel.compression;
-    const damper = damping * Math.max(0, closing);
-    const normalForce = Math.max(0, spring + damper);
+    const damper = damping * (closing > 0 ? closing : closing * REBOUND_DAMPING_RATIO);
+    const normalForce = THREE.MathUtils.clamp(spring + damper, 0, perWheelLoad * PEAK_LOAD_FACTOR);
 
     scratchForce.copy(scratchNormal).multiplyScalar(normalForce);
 
@@ -144,30 +179,59 @@ export function solveSuspension(
     // tracking the centreline instead of sliding — and resists rolling only
     // gently, unless the brakes are on.
     scratchLateral.set(scratchVelocity.x, 0, scratchVelocity.z);
-    const groundSpeed = scratchLateral.length();
-    if (groundSpeed > 0.01) {
-      // The nose wheel steers; the mains always roll straight ahead.
-      const steer = index === 0 ? input.steer : 0;
-      const forwardX = Math.sin(steer);
-      const forwardZ = Math.cos(steer);
-      // Rotate the wheel's rolling direction into world space.
-      scratchBodyForce.set(forwardX, 0, forwardZ).applyQuaternion(input.orientation);
-      scratchBodyForce.y = 0;
-      if (scratchBodyForce.lengthSq() > 1e-6) scratchBodyForce.normalize();
 
-      const rolling = scratchLateral.dot(scratchBodyForce);
-      // Lateral slip is whatever is left once the rolling component is removed.
-      const slipX = scratchLateral.x - scratchBodyForce.x * rolling;
-      const slipZ = scratchLateral.z - scratchBodyForce.z * rolling;
+    // The nose wheel steers; the mains always roll straight ahead.
+    const steer = index === 0 ? input.steer : 0;
+    // Rotate the wheel's rolling direction into world space.
+    scratchBodyForce.set(Math.sin(steer), 0, Math.cos(steer)).applyQuaternion(input.orientation);
+    scratchBodyForce.y = 0;
+    if (scratchBodyForce.lengthSq() > 1e-6) scratchBodyForce.normalize();
 
-      // Coulomb limits, both capped by the load actually on this wheel.
-      const lateralGrip = Math.min(normalForce * 0.85, Math.abs(slipX + slipZ) * 900 + normalForce * 0.2);
-      const rollingDrag = normalForce * (0.022 + 0.72 * input.brake);
+    const rolling = scratchLateral.dot(scratchBodyForce);
+    // Tyre force is governed by *slip angle*, not by wind velocity and not by
+    // two independent world-X/world-Z drags. Build the wheel's right axis in
+    // the pavement plane, project the contact-patch velocity onto it, and use a
+    // load-scaled cornering stiffness. This is why a heavy fighter tracks the
+    // centreline in a crosswind: a small sideways slip develops a large tyre
+    // reaction, capped by the weight actually carried on that wheel.
+    scratchWheelRight.set(scratchBodyForce.z, 0, -scratchBodyForce.x);
+    const lateralSpeed = scratchLateral.dot(scratchWheelRight);
+    const slipAngle = Math.atan2(lateralSpeed, Math.max(2, Math.abs(rolling)));
 
-      scratchForce.x -= Math.sign(slipX) * Math.min(lateralGrip, Math.abs(slipX) * 1200);
-      scratchForce.z -= Math.sign(slipZ) * Math.min(lateralGrip, Math.abs(slipZ) * 1200);
-      scratchForce.x -= scratchBodyForce.x * Math.sign(rolling) * Math.min(rollingDrag, Math.abs(rolling) * 400);
-      scratchForce.z -= scratchBodyForce.z * Math.sign(rolling) * Math.min(rollingDrag, Math.abs(rolling) * 400);
+    // Differential braking drags one main and swings the nose toward it. The
+    // nose wheel is deliberately excluded — braking it would just stop the
+    // aircraft rather than turn it.
+    const bias = index === 1 ? Math.max(0, -input.brakeDifferential)
+      : index === 2 ? Math.max(0, input.brakeDifferential)
+        : 0;
+    const wheelBrake = Math.min(1, input.brake + bias);
+
+    // Coulomb limits, both capped by the load actually on this wheel. Cornering
+    // stiffness scales with normal load, so a heavier aircraft gains tyre force
+    // along with the extra aerodynamic area and inertia it carries.
+    const lateralGrip = normalForce * 1.05;
+    const corneringForce = THREE.MathUtils.clamp(
+      -slipAngle * normalForce * 14,
+      -lateralGrip,
+      lateralGrip
+    );
+    const rollingDrag = normalForce * (0.022 + 0.72 * wheelBrake);
+
+    scratchForce.addScaledVector(scratchWheelRight, corneringForce);
+    scratchForce.x -= scratchBodyForce.x * Math.sign(rolling) * Math.min(rollingDrag, Math.abs(rolling) * 400);
+    scratchForce.z -= scratchBodyForce.z * Math.sign(rolling) * Math.min(rollingDrag, Math.abs(rolling) * 400);
+
+    // ── Nose-wheel scrub ────────────────────────────────────────────────────
+    // A steered tyre drags the nose round even with almost no slip velocity to
+    // react against. Modelling grip alone meant steering did nothing until the
+    // aircraft was already rolling fast enough to generate slip — the whole
+    // friction block used to sit behind a `groundSpeed > 0.01` gate, so a parked
+    // aeroplane had literally zero steering authority and could not be turned
+    // on the tarmac at all. The force acts sideways at the nose contact, and
+    // r × F below turns it into the yaw moment that actually steers.
+    if (index === 0 && steer !== 0) {
+      const scrub = Math.sin(steer) * Math.min(normalForce * 0.55, lateralGrip);
+      scratchForce.addScaledVector(scratchWheelRight, scrub);
     }
 
     out.force.add(scratchForce);

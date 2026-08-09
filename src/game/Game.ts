@@ -3,17 +3,28 @@ import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
 import { StuntDetector } from "../aircraft/StuntDetector";
-import { GEAR_CONTACT_DROP } from "../aircraft/GearGeometry";
+import { gearLayoutFor, gearRestHeight } from "../aircraft/GearGeometry";
+import { airframeFor } from "../aircraft/AeroModel";
 import { getAircraftById } from "../data/aircraft";
 import { HUD_UPDATE_INTERVAL } from "../utils/constants";
 import { World } from "../world/World";
-import { geodeticToECEF, type ECEFCoord } from "../world/GeoCoordinates";
-import { computeAltitudeState, type AltitudeState } from "../world/AltitudeAPI";
+import { ecefToGeodetic, geodeticToECEF, type ECEFCoord } from "../world/GeoCoordinates";
+import {
+  altitudeAboveContact,
+  computeAltitudeState,
+  type AltitudeState
+} from "../world/AltitudeAPI";
 import { CloudLayer } from "../world/weather/CloudLayer";
 import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
+import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
+import { DEFAULT_HUMIDITY, humidityAtAltitude } from "../world/weather/WeatherTypes";
 import { ContrailSystem } from "../effects/ContrailSystem";
 import { FireSystem } from "../effects/FireSystem";
+import { AircraftGroundShadow } from "../effects/AircraftGroundShadow";
+import { SonicBoomEffect } from "../effects/SonicBoomEffect";
+import type { ExhaustDrive, ExhaustSystem, ExhaustTuning } from "../effects/ExhaustSystem";
+import { getAtmosphericState } from "../world/AtmosphereModel";
 import { AirportBuilder, airportFacilityLayout } from "../world/airport/AirportBuilder";
 import {
   clearAirports,
@@ -26,12 +37,15 @@ import {
 import { planRunwayDeparture } from "../world/airport/RunwayDeparturePlanner";
 import {
   catalogAirportToNav,
+  countryDisplayName,
   loadAirportCatalog,
+  nearestCatalogPlace,
   type AirportCatalogEntry,
   type CatalogRunway
 } from "../data/AirportCatalog";
 import { haversineDistance } from "../world/GeoCoordinates";
 import { Atmosphere } from "./Atmosphere";
+import { cesiumFogDensityForAltitude } from "./CustomFog";
 import { AudioManager } from "./AudioManager";
 import { CameraController } from "./CameraController";
 import {
@@ -46,8 +60,21 @@ import { AdaptiveQuality } from "./AdaptiveQuality";
 import { Renderer } from "./Renderer";
 import { RenderPipeline } from "./RenderPipeline";
 import { SceneManager } from "./SceneManager";
-import { useGameStore, type GameSettings } from "./store";
+import { HangarPresentation } from "./HangarPresentation";
+import {
+  effectiveControlLaw,
+  useGameStore,
+  type GameSettings,
+  type ZenTarget
+} from "./store";
 import { NavigationSystem } from "../ui/NavigationSystem";
+import { ZenAutopilot } from "./ZenAutopilot";
+import { TrainingDirector, type TrainingUpdate } from "./TrainingDirector";
+import { OpenSkyTrafficProvider } from "../traffic/TrafficProvider";
+import { TrafficSystem, type RunwayCorridor } from "../traffic/TrafficSystem";
+import { TrafficLayer } from "../traffic/TrafficLayer";
+import type { TrafficEntityView } from "../traffic/TrafficSystem";
+import type { MiniMapTraffic } from "./store";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
 import {
   createCesiumFlightViewer,
@@ -60,21 +87,46 @@ import {
   type AirportElevationFix
 } from "../cesium/CesiumRunwayElevations";
 import type { RenderLocalCameraState } from "../cesium/CesiumCameraMath";
+import { readCesiumFlightConfig } from "../cesium/CesiumFlightConfig";
+import {
+  buildRegionalTerrainSnapshot,
+  buildRegionalTerrainSnapshotFromElevations,
+  greatCircleRoute,
+  regionalTerrainSamplePoints,
+  type MapPoint,
+  type RegionalTerrainSnapshot
+} from "../ui/RegionalTerrainMap";
 
 /**
  * Zen Flight & Planetary Engine.
  */
 /** How far ahead of the aircraft terrain is prefetched, in seconds. */
-const PREFETCH_SECONDS = 30;
+const PREFETCH_SECONDS = 75;
 /**
  * Samples along the predicted flight path. The corridor is a polyline, not a
- * single point: at Mach 1.5 the 30 s horizon is ~15 km away, and streaming only
+ * single point: at Mach 1.5 the 75 s horizon is ~38 km away, and streaming only
  * its endpoint leaves the ground between here and there unrefined.
  */
-const CORRIDOR_SAMPLES = 6;
+const CORRIDOR_SAMPLES = 10;
+/** Sparse Earth-fixed samples along a known Zen route. */
+const ZEN_ROUTE_SAMPLES = 24;
+/** Only keep the next route section hot; retaining the whole world route wastes cache. */
+const ZEN_CORRIDOR_AHEAD = 8;
+/** Surface sampling is deliberately sparse and asynchronous so it cannot stall a frame. */
+const SURFACE_PREWARM_INTERVAL = 3.5;
+/** Startup must always reach playable controls even when a provider stalls. */
+const CESIUM_BOOT_TIMEOUT_MS = 5_000;
+const TERRAIN_BOOT_TIMEOUT_MS = 2_500;
+const AIRPORT_SURVEY_TIMEOUT_MS = 1_800;
+const AIRPORT_DRAWABLE_TIMEOUT_MS = 3_000;
 
 const wait = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+
+/** Schedule cache warming only when the main thread has breathing room. */
+const waitForStreamingIdle = (): Promise<void> => new Promise((resolve) => {
+  window.requestIdleCallback(() => resolve(), { timeout: 650 });
+});
 
 async function withTimeout(task: Promise<void>, milliseconds: number): Promise<void> {
   await Promise.race([task, wait(milliseconds)]);
@@ -125,6 +177,41 @@ function nearestCatalogAirport(
 
 /** How long the wreck burns before the player is put back on a threshold. */
 const CRASH_RESPAWN_SECONDS = 3;
+
+/**
+ * Bounds on a believable terrain elevation, metres relative to the ellipsoid.
+ *
+ * The lowest dry land on Earth is the Dead Sea shore at about −430 m and the
+ * highest is Everest at 8849 m, and the geoid never sits more than ~110 m from
+ * the ellipsoid. Anything outside this band is not terrain — it is a bad sample.
+ *
+ * `globe.getHeight()` answers from whichever tile happens to be resident, and
+ * while a field's tiles are still streaming it will happily return tens of
+ * kilometres. That value was fed straight into the flight model as the ground:
+ * measured in flight it put the surface 47 km below an aircraft at 559 m, which
+ * silently disables the undercarriage and ground effect, and would fire the
+ * crash check the moment a sample came back on the other side.
+ */
+const MIN_TERRAIN_ELEVATION = -600;
+const MAX_TERRAIN_ELEVATION = 9200;
+
+function isPlausibleElevation(value: number | undefined): value is number {
+  return (
+    value !== undefined &&
+    Number.isFinite(value) &&
+    value >= MIN_TERRAIN_ELEVATION &&
+    value <= MAX_TERRAIN_ELEVATION
+  );
+}
+
+/** Climbing away above this height above ground, the gear comes up on its own. */
+const GEAR_RETRACT_AGL = 75;
+/** Descending below this height above ground, it comes back down for the flare. */
+const GEAR_EXTEND_AGL = 450;
+/** How long the automatic gear stands down after the pilot works the lever. */
+const GEAR_MANUAL_OVERRIDE_SECONDS = 12;
+/** Blips the minimap will show at once. Beyond this it stops being readable. */
+const MINIMAP_TRAFFIC_LIMIT = 8;
 /** Within this of the active field, respawn there rather than re-installing one. */
 const CRASH_LOCAL_AIRPORT_METERS = 60_000;
 /** How far to look for a diversion field when the wreck is far from anywhere. */
@@ -133,34 +220,58 @@ const CRASH_DIVERSION_SEARCH_METERS = 400_000;
 /** Runway footprint: fully flat inside this, natural terrain beyond the blend. */
 const AIRFIELD_FLAT_RADIUS_M = 2000;
 const AIRFIELD_BLEND_RADIUS_M = 3600;
+const SONIC_REARM_MACH = 0.94;
+const SHOCKWAVE_COOLDOWN_SECONDS = 1.4;
 export class Game {
   private readonly sceneManager = new SceneManager();
   private readonly renderer: Renderer;
   private readonly atmosphere: Atmosphere;
   private readonly pipeline: RenderPipeline;
   private readonly cameraController: CameraController;
-  private readonly input = new InputManager();
+  private readonly input: InputManager;
   private readonly audio: AudioManager;
   private readonly performance = new PerformanceManager();
   private readonly adaptive = new AdaptiveQuality(1);
   private readonly origin = new FloatingOrigin();
   private readonly navSystem = new NavigationSystem();
+  private readonly zenAutopilot = new ZenAutopilot();
+  private readonly trainingDirector = new TrainingDirector();
+  /** Last published training snapshot key, to avoid per-frame store churn. */
+  private trainingPublishedKey = "";
   private readonly world: World;
   private readonly weather = new WeatherDirector("fair");
+  private readonly realWeather = new RealWeatherProvider();
   private readonly clouds: CloudLayer;
   private readonly rain = new RainSystem();
   private readonly contrails = new ContrailSystem();
+  /** Live real-world air traffic: provider-fed entities and their fleet mesh. */
+  private readonly traffic = new TrafficSystem(new OpenSkyTrafficProvider());
+  private readonly trafficLayer = new TrafficLayer();
+  private readonly trafficViews: TrafficEntityView[] = [];
   private readonly fire = new FireSystem();
+  private readonly groundShadow = new AircraftGroundShadow();
+  private readonly sonicBoom = new SonicBoomEffect();
   private readonly stunts = new StuntDetector();
+  private supersonicLatched = false;
+  private shockwaveCooldown = 0;
   private airport: AirportBuilder;
   /** Invalidates async airfield settling when the player chooses another airport. */
   private airfieldGeneration = 0;
   /** Freezes aircraft integration while a destination is assembled off-screen. */
   private airportTransitioning = false;
   private readonly player: Aircraft;
+
+  private readonly hangar: HangarPresentation;
+
+  /** Nozzles, plume, shock cells, heat haze and soot — owned by the aircraft. */
+  private get exhaust(): ExhaustSystem {
+    return this.player.exhaust;
+  }
   private readonly loop: GameLoop;
   /** Seconds since the aircraft was wrecked, for the auto-respawn prompt. */
   private crashTimer = 0;
+  /** Counts down after a manual gear selection, suppressing the automation. */
+  private gearOverrideTimer = 0;
   private crashHandled = false;
   /** Guards the respawn against re-entry while an airport install is in flight. */
   private respawning = false;
@@ -168,25 +279,71 @@ export class Game {
   private rebaseCount = 0;
   /** Development visual-capture mode: stream/render without integrating flight. */
   private debugFrozen = false;
+  private debugAfterburnerPreview = false;
 
   private settings: GameSettings;
   private unsubscribe: (() => void) | null = null;
   private hudTimer = 0;
   private spawnPoint = new THREE.Vector3();
+  private zenTarget: ZenTarget | null = null;
+  private zenRouteStart = { latitude: 40.6413, longitude: -73.7781 };
+  private zenApproachPrepared = false;
+  private zenApproachPreparing = false;
+  private zenLastPhase = "idle";
+  /** Heading of the runway the aircraft was last seated on, degrees. */
+  private departureHeadingDeg: number | undefined;
+  private zenProgress = 0;
+  private zenMessage = "";
+  /** Great-circle route retained in Earth-fixed space, unaffected by rebasing. */
+  private zenRoutePoints: MapPoint[] = [];
+  private zenRouteECEF: ECEFCoord[] = [];
+  /** Cancels an older asynchronous route warm-up when a new route is selected. */
+  private surfacePrewarmGeneration = 0;
+  private surfacePrewarmTimer = 0;
+  private surfacePrewarmPending = false;
+  private catalogAirports: readonly AirportCatalogEntry[] = [];
+  private locationLabel = "New York, United States";
+  private locationAnchor = { latitude: Number.NaN, longitude: Number.NaN };
+  private weatherAnchor = { latitude: Number.NaN, longitude: Number.NaN };
+  private weatherRefreshTimer = 0;
+  /** Deterministic visual-capture weather; never enabled by production UI. */
+  private debugWeatherLocked = false;
+  private regionalMapTimer = 0;
+  private regionalMapPending = false;
+  private regionalMapAnchor = { latitude: Number.NaN, longitude: Number.NaN };
+  private regionalMap: RegionalTerrainSnapshot = {
+    contours: [],
+    radiusMeters: 32_000,
+    minElevation: 0,
+    maxElevation: 0
+  };
 
   /** Cesium globe: terrain, imagery and OSM buildings. Null until it loads. */
   private cesium: CesiumFlightRuntime | null = null;
   private cesiumBridge: CesiumCameraBridge | null = null;
+  /** Stable host retained for world-only renderer swaps from the menu. */
+  private readonly cesiumHost?: HTMLElement;
+  /** Invalidates a slower viewer when the source is changed again. */
+  private worldSourceGeneration = 0;
+  /** Launch preparation waits for an in-progress source change. */
+  private worldSourceReady: Promise<void> = Promise.resolve();
   /** Catalogue record currently represented by the active procedural airport. */
   private activeCatalogAirport: AirportCatalogEntry | null = null;
   /** Set on dispose so a late viewer promise tears itself down. */
   private disposed = false;
+  /** Reject a viewer that arrives after startup has already selected fallback. */
+  private acceptCesiumRuntime = true;
+  /** Render the final runway view under the opaque React launch transition. */
+  private launchPreparing = false;
+  private launchPreparation: Promise<void> | null = null;
   /** Last minute-of-day pushed to Cesium's clock, to avoid per-frame Date churn. */
   private cesiumClockMinute = -1;
   /** Whether Cesium owns rendering; false only in the offline/procedural mode. */
   private readonly usesCesium: boolean;
   /** Resolves once the world, airport and aircraft are all in their final state. */
   readonly ready: Promise<void>;
+  /** Resolves after the final hangar, Raptor and Connor are present. */
+  readonly menuReady: Promise<void>;
   /**
    * Metres to add to a rendered height to express it above mean sea level.
    *
@@ -206,6 +363,17 @@ export class Game {
   // Scratch objects reused every frame.
   private readonly wind = new THREE.Vector3();
   private readonly sunDirection = new THREE.Vector3();
+  /** Reused engine-state block; the exhaust runs every frame. */
+  private readonly exhaustDrive: ExhaustDrive = {
+    throttle: 0,
+    afterburner: 0,
+    mach: 0,
+    densityRatio: 1,
+    velocity: new THREE.Vector3(),
+    wind: new THREE.Vector3(),
+    daylight: 1,
+    shutdown: false
+  };
   private readonly scratchFocus = new THREE.Vector3();
   private readonly horizonColor = new THREE.Color();
   private readonly rebaseRotation = new THREE.Quaternion();
@@ -223,9 +391,11 @@ export class Game {
   constructor(canvas: HTMLCanvasElement, cesiumHost?: HTMLElement) {
     const state = useGameStore.getState();
     this.settings = state.settings;
+    this.cesiumHost = cesiumHost;
     this.usesCesium = cesiumHost !== undefined;
     this.clouds = new CloudLayer(this.settings.quality);
 
+    this.input = new InputManager(canvas);
     this.renderer = new Renderer(canvas, this.settings);
     this.atmosphere = new Atmosphere(this.renderer.renderer, this.sceneManager.scene);
     this.pipeline = new RenderPipeline(this.renderer.renderer, this.settings.quality);
@@ -241,9 +411,7 @@ export class Game {
       const frameRotation = renderFrameRotation(oldOrigin, newOrigin, this.rebaseRotation);
 
       rebaseRenderPosition(this.player.state.position, oldOrigin, newOrigin, this.rebasePoint);
-      this.player.state.position.copy(this.rebasePoint);
-      this.player.state.velocity.applyQuaternion(frameRotation);
-      this.player.state.orientation.premultiply(frameRotation).normalize();
+      this.player.rebaseFrame(this.rebasePoint, frameRotation);
 
       rebaseRenderPosition(this.sceneManager.camera.position, oldOrigin, newOrigin, this.rebasePoint);
       this.sceneManager.camera.position.copy(this.rebasePoint);
@@ -255,6 +423,8 @@ export class Game {
       this.airport.group.quaternion.premultiply(frameRotation).normalize();
       rebaseAirports(oldOrigin, newOrigin);
       this.contrails.rebase(oldOrigin, newOrigin);
+      this.exhaust.rebase(oldOrigin, newOrigin);
+      this.sonicBoom.rebase(oldOrigin, newOrigin);
       this.rebaseCount += 1;
     });
 
@@ -273,30 +443,56 @@ export class Game {
     this.sceneManager.scene.add(this.clouds.mesh);
     this.sceneManager.scene.add(this.rain.mesh);
     this.sceneManager.scene.add(this.contrails.group);
+    this.sceneManager.scene.add(this.trafficLayer.group);
+    this.sceneManager.scene.add(this.sonicBoom.group);
     this.sceneManager.scene.add(this.fire.points);
 
     this.spawnPoint = this.findSpawn();
-    this.player = new Aircraft(getAircraftById(state.selectedAircraftId), this.spawnPoint);
+    this.player = new Aircraft(
+      getAircraftById("f-22-raptor"),
+      this.spawnPoint,
+      Math.PI,
+      this.settings.quality
+    );
     // Launch according to user's setting preference (runway takeoff vs airborne cruise).
     this.launchFlight();
     this.sceneManager.scene.add(this.player.group);
+    // Soot belongs to the world, not to the aeroplane: once emitted it has to
+    // be left behind rather than dragged round the sky by the airframe.
+    this.sceneManager.scene.add(this.exhaust.smokeGroup);
+    this.sceneManager.scene.add(this.groundShadow.mesh);
+    this.hangar = new HangarPresentation(
+      this.player,
+      this.renderer.renderer
+    );
+    this.hangar.setActive(state.phase === "menu");
+    this.menuReady = this.hangar.ready;
 
     this.atmosphere.timeOfDay = this.settings.timeOfDay;
     this.atmosphere.cycleEnabled = this.settings.dayCycle;
     this.applyWeatherChoice();
 
+    void loadAirportCatalog().then((catalog) => {
+      this.catalogAirports = catalog.airports;
+    }).catch(() => undefined);
+
     this.pipeline.attach(this.sceneManager.scene, this.sceneManager.camera);
     this.loop = new GameLoop(this.update);
 
     this.unsubscribe = useGameStore.subscribe((next, previous) => {
-      if (next.selectedAircraftId !== previous.selectedAircraftId) {
-        this.player.setSpec(getAircraftById(next.selectedAircraftId));
-      }
       if (next.settings !== previous.settings) {
         this.applySettings(next.settings, previous.settings);
       }
       if (next.phase === "flying" && previous.phase === "menu") {
-        this.launchFlight();
+        this.hangar.setActive(false);
+        if (!this.launchPreparing) this.launchFlight();
+        this.launchPreparing = false;
+        this.launchPreparation = null;
+      } else if (next.phase === "menu" && previous.phase === "flying") {
+        this.input.releasePointer();
+        this.launchPreparing = false;
+        this.launchPreparation = null;
+        this.hangar.setActive(true);
       }
       if (next.airportCommand?.nonce !== previous.airportCommand?.nonce && next.airportCommand) {
         if (next.airportCommand.kind === "destination") {
@@ -305,12 +501,51 @@ export class Game {
           void this.teleportToAirport(next.airportCommand.airport);
         }
       }
+      if (next.zenCommand?.nonce !== previous.zenCommand?.nonce && next.zenCommand) {
+        // Zen and training both command the stick; only one may be active.
+        if (next.training.active) useGameStore.getState().stopTraining();
+        this.beginZenFlight(next.zenCommand.target);
+      }
+      if (previous.zenFlight.active && !next.zenFlight.active) {
+        this.zenAutopilot.stop();
+        this.zenTarget = null;
+        this.surfacePrewarmGeneration += 1;
+        this.zenRoutePoints = [];
+        this.zenRouteECEF = [];
+        // Leaving Zen used to drop the player wherever the autopilot had flown
+        // to — mid-route, inverted, or parked at a distant airport — so manual
+        // flight began tangled up in the Zen state. Re-launch fresh on the
+        // runway instead: a clean, fully reset takeoff, no mingling between the
+        // two modes. launchRunway() respawns the aircraft, clears held input and
+        // snaps the camera.
+        this.launchRunway();
+      }
+      if (
+        next.trainingCommand?.nonce !== previous.trainingCommand?.nonce
+        && next.trainingCommand
+      ) {
+        if (next.zenFlight.active) useGameStore.getState().stopZenFlight();
+        this.trainingDirector.begin(next.trainingCommand.lesson);
+        this.trainingPublishedKey = "";
+      }
+      if (previous.training.active && !next.training.active) {
+        this.trainingDirector.stop();
+      }
     });
 
     window.addEventListener("resize", this.onResize);
+    window.addEventListener("jla-exhaust-tuning", this.onExhaustTuning as EventListener);
     this.onResize();
 
-    this.ready = this.boot(cesiumHost);
+    const bootReady = this.boot(cesiumHost);
+    this.worldSourceReady = bootReady;
+    this.ready = Promise.all([
+      bootReady,
+      this.menuReady,
+      this.player.visualReady
+    ]).then(() => {
+      if (useGameStore.getState().phase === "menu") this.hangar.restageAircraft();
+    });
   }
 
   /**
@@ -331,12 +566,31 @@ export class Game {
   private async boot(cesiumHost?: HTMLElement): Promise<void> {
     // The globe first: it defines the render datum every later step measures
     // against, and `adoptHomeAirport` can only survey thresholds once it exists.
-    if (cesiumHost) await this.initCesium(cesiumHost).catch(() => undefined);
+    if (cesiumHost) {
+      const cesiumSettled = await withResult(
+        this.initCesium(cesiumHost).then(() => true),
+        CESIUM_BOOT_TIMEOUT_MS,
+        false
+      );
+      if (!cesiumSettled) {
+        this.acceptCesiumRuntime = false;
+        useGameStore.getState().setWorldSourceStatus({
+          requested: this.settings.worldSource,
+          active: "cesium-standard",
+          state: "fallback",
+          detail: "Online world timed out · procedural flight world is ready"
+        });
+      }
+    }
 
     // Sequenced, not raced: settling re-registers a circular footprint, so the
     // real airport has to be installed after it or it gets overwritten.
     await this.settleOnRealTerrain().catch(() => undefined);
     await this.adoptHomeAirport().catch(() => undefined);
+
+    // Airport terminals and runway-side models are part of launch readiness;
+    // never reveal the flight while they can still pop into the scene.
+    await this.airport.ready.catch(() => undefined);
 
     // Hold until the destination terrain pyramid is actually drawable, so the
     // first frame the player sees is the world they will fly, not a blur.
@@ -345,6 +599,10 @@ export class Game {
     // Seat the aeroplane on the runway that finally exists.
     this.launchFlight();
     this.cameraController.snapTo(this.player);
+    const liveState = useGameStore.getState();
+    if (liveState.zenFlight.active && liveState.zenCommand) {
+      this.beginZenFlight(liveState.zenCommand.target);
+    }
   }
 
   /**
@@ -355,15 +613,42 @@ export class Game {
    * slow or failed ion response degrades to the procedural globe rather than a
    * black screen.
    */
-  private async initCesium(host: HTMLElement): Promise<void> {
+  private async initCesium(
+    host: HTMLElement,
+    generation = this.worldSourceGeneration,
+    worldSource: GameSettings["worldSource"] = this.settings.worldSource
+  ): Promise<void> {
     try {
-      const runtime = await createCesiumFlightViewer(host);
-      if (this.disposed) {
+      const runtime = await createCesiumFlightViewer(host, {
+        ...readCesiumFlightConfig(),
+        worldSource
+      });
+      if (
+        this.disposed
+        || !this.acceptCesiumRuntime
+        || generation !== this.worldSourceGeneration
+      ) {
         runtime.destroy();
         return;
       }
+      useGameStore.getState().setWorldSourceStatus({
+        requested: runtime.requestedWorldSource,
+        active: runtime.worldSource,
+        state: runtime.fallbackReason ? "fallback" : "ready",
+        detail: runtime.fallbackReason
+          ? `${runtime.fallbackReason} Standard Cesium world is active.`
+          : runtime.worldSource === "google-photorealistic"
+            ? "Google Photorealistic 3D Tiles · ion asset 2275207"
+            : "Cesium World Terrain + aerial imagery"
+      });
       this.cesium = runtime;
       this.cesiumBridge = new CesiumCameraBridge(runtime.viewer);
+      // The exhaust's heat refraction distorts the *world* render, which lives
+      // in Cesium's context, so its post-process stage has to be re-attached
+      // every time the world renderer is rebuilt.
+      this.exhaust.attachHeat(runtime.viewer);
+      this.regionalMapTimer = 0;
+      this.regionalMapAnchor = { latitude: Number.NaN, longitude: Number.NaN };
       void loadAirportCatalog().then((catalog) => {
         if (this.disposed || runtime.viewer.isDestroyed()) return;
         runtime.airports.setCatalog(catalog.airports);
@@ -389,8 +674,15 @@ export class Game {
       // This layer now composites over Cesium instead of owning the frame.
       this.pipeline.setCompositing(true, this.sceneManager.scene, this.sceneManager.camera);
     } catch (error) {
+      if (this.disposed || generation !== this.worldSourceGeneration) return;
       // Keep the procedural world visible and playable rather than failing hard.
       console.error("Cesium globe failed to start; keeping the procedural world.", error);
+      useGameStore.getState().setWorldSourceStatus({
+        requested: worldSource,
+        active: "cesium-standard",
+        state: "fallback",
+        detail: "Online world unavailable · procedural flight world is active"
+      });
     }
   }
 
@@ -398,14 +690,50 @@ export class Game {
     this.loop.start();
   }
 
+  /**
+   * Render the final flight world behind the opaque launch screen until the
+   * fixed runway camera, detailed aircraft and selected Cesium tiles are stable.
+   */
+  prepareLaunchView(): Promise<void> {
+    this.launchPreparation ??= this.prepareLaunchViewInternal();
+    return this.launchPreparation;
+  }
+
+  private async prepareLaunchViewInternal(): Promise<void> {
+    // A menu world-source selection affects the flight globe only. Keep the
+    // opaque launch screen up until that selected runtime has finished its
+    // network setup, then begin sampling final runway frames.
+    await this.worldSourceReady;
+    if (this.disposed) return;
+    this.launchPreparing = true;
+    this.hangar.setActive(false);
+    this.launchFlight();
+    this.cameraController.snapTo(this.player);
+
+    const deadline = performance.now() + 30_000;
+    let stableSamples = 0;
+    while (!this.disposed && performance.now() < deadline) {
+      await wait(100);
+      const cesiumReady = this.cesium?.isInitialViewReady() ?? true;
+      const terrain = this.world.terrainStats;
+      const proceduralReady = this.cesium !== null
+        || terrain === null
+        || (terrain.deepestVisibleZoom >= 12 && terrain.building <= 1);
+      stableSamples = cesiumReady && proceduralReady ? stableSamples + 1 : 0;
+      if (stableSamples >= 4) return;
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.player.exhaust.dispose();
     this.cesium?.destroy();
     this.cesium = null;
     this.cesiumBridge = null;
     this.loop.stop();
     this.unsubscribe?.();
     window.removeEventListener("resize", this.onResize);
+    window.removeEventListener("jla-exhaust-tuning", this.onExhaustTuning as EventListener);
     this.input.dispose();
     this.audio.dispose();
     this.pipeline.dispose();
@@ -413,7 +741,12 @@ export class Game {
     this.clouds.dispose();
     this.rain.dispose();
     this.contrails.dispose();
+    this.traffic.dispose();
+    this.trafficLayer.dispose();
+    this.sonicBoom.dispose();
     this.fire.dispose();
+    this.groundShadow.dispose();
+    this.hangar.dispose();
     this.airport.dispose();
     this.world.dispose();
     this.renderer.dispose();
@@ -423,24 +756,91 @@ export class Game {
     this.settings = next;
     this.renderer.applySettings(next);
     this.audio.updateSettings(next);
+    this.input.setMouseFlight(next.mouseFlight);
+    if (!next.devTelemetry && previous.devTelemetry) useGameStore.getState().setTelemetry(null);
     this.atmosphere.cycleEnabled = next.dayCycle;
     if (!next.dayCycle && next.timeOfDay !== previous.timeOfDay) {
       this.atmosphere.timeOfDay = next.timeOfDay;
     }
-    if (next.weather !== previous.weather) this.applyWeatherChoice();
     if (next.quality !== previous.quality) {
       this.pipeline.applyPreset(next.quality);
       this.world.applyPreset(next.quality);
       this.clouds.setQuality(next.quality);
+      this.exhaust.setQuality(next.quality);
       this.pipeline.attach(this.sceneManager.scene, this.sceneManager.camera);
       // A preset change re-opens the headroom the governor is allowed to use.
       this.adaptive.setCeiling(1);
     }
+    if (next.worldSource !== previous.worldSource && this.cesiumHost) {
+      const generation = ++this.worldSourceGeneration;
+      const previousWorldReady = this.worldSourceReady;
+      this.worldSourceReady = previousWorldReady
+        .catch(() => undefined)
+        .then(() => this.switchWorldSource(next.worldSource, generation));
+    }
+  }
+
+  /**
+   * Replace only the flight-world renderer. The Three.js renderer, hangar
+   * scene, Raptor and Connor remain alive, so choosing Google/Cesium in the
+   * menu cannot flash or regenerate the presentation scene.
+   */
+  private async switchWorldSource(
+    worldSource: GameSettings["worldSource"],
+    generation: number
+  ): Promise<void> {
+    const host = this.cesiumHost;
+    if (!host || this.disposed || generation !== this.worldSourceGeneration) return;
+
+    this.acceptCesiumRuntime = true;
+    useGameStore.getState().setWorldSourceStatus({
+      requested: worldSource,
+      state: "loading",
+      detail: worldSource === "google-photorealistic"
+        ? "Connecting to Google Photorealistic 3D Tiles · asset 2275207"
+        : "Preparing Cesium World Terrain"
+    });
+
+    this.exhaust.detachHeat();
+    this.cesium?.destroy();
+    this.cesium = null;
+    this.cesiumBridge = null;
+    this.cesiumClockMinute = -1;
+    host.replaceChildren();
+
+    // Restore the procedural surface during the off-screen handover. In the
+    // menu this is never rendered; during launch it stays behind the fully
+    // opaque preparation screen until the new viewer is stable.
+    this.world.setRenderBlend(1);
+    this.airport.group.visible = true;
+    this.atmosphere.setExternalSky(false);
+    this.pipeline.setCompositing(false, this.sceneManager.scene, this.sceneManager.camera);
+
+    await this.initCesium(host, generation, worldSource);
   }
 
   private applyWeatherChoice(): void {
-    if (this.settings.weather === "auto") return;
-    this.weather.setPreset(this.settings.weather);
+    this.weatherRefreshTimer = 0;
+  }
+
+  /** Refresh the open weather model after five minutes or 25 km of travel. */
+  private updateRealWeather(dt: number): void {
+    if (this.debugWeatherLocked) return;
+    this.weatherRefreshTimer -= dt;
+    const geo = this.origin.renderLocalToGeodetic(this.player.position);
+    const moved = Number.isNaN(this.weatherAnchor.latitude)
+      || haversineDistance(
+        { ...this.weatherAnchor, altitude: 0 },
+        { latitude: geo.latitude, longitude: geo.longitude, altitude: 0 }
+      ) >= 25_000;
+    if (!moved && this.weatherRefreshTimer > 0) return;
+
+    this.weatherAnchor = { latitude: geo.latitude, longitude: geo.longitude };
+    this.weatherRefreshTimer = 5 * 60;
+    void this.realWeather.load(geo.latitude, geo.longitude).then((observation) => {
+      if (!observation || this.disposed || this.debugWeatherLocked) return;
+      this.weather.setObservation(observation);
+    });
   }
 
   /**
@@ -511,7 +911,10 @@ export class Game {
     const ref = this.origin.currentRefGeodetic;
     const provisional = this.world.rawGroundElevationAt(ref.latitude, ref.longitude);
 
-    await this.world.warmTerrain(ref.latitude, ref.longitude);
+    await withTimeout(
+      this.world.warmTerrain(ref.latitude, ref.longitude),
+      TERRAIN_BOOT_TIMEOUT_MS
+    );
     if (generation !== this.airfieldGeneration) return;
 
     const settled = this.registerHomeAirfield();
@@ -527,8 +930,16 @@ export class Game {
 
     // Put a parked aircraft back on the corrected runway. One that is already
     // flying is left alone — it is airborne, and moving it would be a teleport.
+    //
+    // The gate is *ground* speed, not airspeed: airspeed includes the wind, so
+    // on a gusty day a jet standing still on the runway reports several m/s of
+    // airspeed and this re-seat was skipped — leaving the aircraft hanging where
+    // the old runway surface used to be after the elevation jumped underneath
+    // it, which then dropped it onto the new runway and wrecked it. Ground speed
+    // is ~0 for a parked aircraft whatever the wind is doing.
     const state = this.player.state;
-    if (state.landed && !state.crashed && state.airspeed < 1) {
+    const groundSpeed = Math.hypot(state.velocity.x, state.velocity.z);
+    if (state.landed && !state.crashed && groundSpeed < 1) {
       this.launchFlight();
     }
   }
@@ -566,7 +977,11 @@ export class Game {
     const home = nearestCatalogAirport(airports, ref, 12_000);
     if (!home) return;
 
-    const elevations = await this.surveyAirportElevations(home);
+    const elevations = await withResult(
+      this.surveyAirportElevations(home),
+      AIRPORT_SURVEY_TIMEOUT_MS,
+      null as AirportElevationFix | null
+    );
     if (generation !== this.airfieldGeneration) return;
 
     // Claim the generation so any still-pending `settleOnRealTerrain` bails out
@@ -583,9 +998,9 @@ export class Game {
   private async surveyAirportElevations(
     airport: AirportCatalogEntry
   ): Promise<AirportElevationFix | null> {
-    const terrainProvider = this.cesium?.viewer.terrainProvider;
-    if (!terrainProvider) return null;
-    return resolveAirportElevations(terrainProvider, airport);
+    const surface = this.cesium?.surface;
+    if (!surface) return null;
+    return resolveAirportElevations(surface, airport);
   }
 
   /** Position and heading for a runway start, lined up on the centreline. */
@@ -686,7 +1101,7 @@ export class Game {
   }
 
   private async waitForAirportWorldReady(generation: number): Promise<void> {
-    const deadline = performance.now() + 12_000;
+    const deadline = performance.now() + AIRPORT_DRAWABLE_TIMEOUT_MS;
     while (performance.now() < deadline && generation === this.airfieldGeneration) {
       const stats = this.world.terrainStats;
       if (stats) {
@@ -713,22 +1128,40 @@ export class Game {
    */
   private installAirport(
     airport: AirportCatalogEntry,
-    elevations: AirportElevationFix | null = null
+    elevations: AirportElevationFix | null = null,
+    launchOnRunway = true
   ): void {
     this.activeCatalogAirport = airport;
     const navAirport = catalogAirportToNav(airport);
     this.navSystem.setDestination(navAirport);
 
     const fieldElevation = elevations?.fieldHeight ?? airport.elevationM;
-    // Without a terrain sample the two datums are the same number by
-    // definition, so the altimeter needs no correction.
-    this.geoidSeparation = elevations ? airport.elevationM - elevations.fieldHeight : 0;
+    // Derive the altimeter correction from the elevation the field is *actually*
+    // placed at, not from the survey that may or may not have supplied it.
+    //
+    // Reading it off `elevations` instead meant the two could come from
+    // different install passes: a pass without a survey would lay the runway out
+    // at catalogue MSL while the correction still held the 34 m geoid offset
+    // from an earlier surveyed pass, and the altimeter then read 131 ft for an
+    // aeroplane parked on a field that is 13 ft above the sea. Taking the
+    // difference against `fieldElevation` makes the altimeter agree with the
+    // surface the wheels are on however the field was built.
+    this.geoidSeparation = airport.elevationM - fieldElevation;
     /** Threshold heights in the render datum, preferring sampled terrain. */
     const thresholds = (runway: CatalogRunway): { le: number; he: number } => {
       const fix = elevations?.runways.get(runway.id);
-      return fix
-        ? { le: fix.leHeight, he: fix.heHeight }
-        : { le: runway.leElevationM, he: runway.heElevationM };
+      if (fix) return { le: fix.leHeight, he: fix.heHeight };
+      // No survey for *this* runway, so the only heights available are the
+      // catalogue's, which are MSL — while the render frame is referenced to
+      // the ellipsoid. Dropping them in raw laid the pavement a whole geoid
+      // separation above the terrain Cesium draws: at KJFK the strip sat 33 m
+      // in the air, the altimeter read 131 ft on a field 13 ft above the sea,
+      // and the wheels touched nothing. A survey can cover the field but miss
+      // individual runways, so this is reachable even when `elevations` exists.
+      return {
+        le: runway.leElevationM - this.geoidSeparation,
+        he: runway.heElevationM - this.geoidSeparation
+      };
     };
 
     // Re-anchor at field elevation. The existing airport participates in this
@@ -860,8 +1293,9 @@ export class Game {
 
     this.world.resetTerrain();
     this.contrails.reset();
+    this.resetSonicBoom();
     this.fire.reset();
-    this.launchRunway();
+    if (launchOnRunway) this.launchRunway();
     this.origin.setObserverRenderLocal(this.player.position);
     this.cameraController.snapTo(this.player);
 
@@ -882,11 +1316,105 @@ export class Game {
    * Launch flight according to settings preference (runway start vs airborne).
    */
   private launchFlight(): void {
+    // Pay the audio context and one-shot waveform build here rather than on
+    // the frame the aircraft first goes supersonic.
+    this.audio.prewarm();
     if (this.settings.startOnRunway) {
       this.launchRunway();
     } else {
       this.launchAirborne();
     }
+  }
+
+  /** Begin a hands-off route while leaving camera look and zoom untouched. */
+  private beginZenFlight(target: ZenTarget): void {
+    this.zenTarget = target;
+    this.zenApproachPrepared = false;
+    this.zenApproachPreparing = false;
+    this.zenLastPhase = "idle";
+
+    if (target.airport) {
+      this.navSystem.setDestination(catalogAirportToNav(target.airport));
+    } else {
+      this.navSystem.setDestination({
+        id: `zen-${target.latitude.toFixed(4)}-${target.longitude.toFixed(4)}`,
+        icao: "ZEN",
+        name: target.name,
+        geodetic: { latitude: target.latitude, longitude: target.longitude, altitude: 0 },
+        headingRad: 0,
+        runwayLengthMeters: 0,
+        runwayWidthMeters: 0,
+        runwayName: "OVERFLY",
+        glideslopeAngleDeg: 3,
+        flatRadiusMeters: 0,
+        blendRadiusMeters: 0
+      });
+    }
+
+    // Zen routes always demonstrate the complete sequence, regardless of the
+    // player's manual-start preference.
+    this.launchRunway();
+    this.cameraController.clearShake();
+    this.cameraController.snapTo(this.player);
+    const start = this.origin.renderLocalToGeodetic(this.player.position);
+    this.zenRouteStart = { latitude: start.latitude, longitude: start.longitude };
+    const distance = haversineDistance(
+      { ...start, altitude: 0 },
+      { latitude: target.latitude, longitude: target.longitude, altitude: 0 }
+    );
+    this.zenAutopilot.begin(distance, target.latitude, target.longitude);
+    this.zenRoutePoints = greatCircleRoute(
+      this.zenRouteStart,
+      { latitude: target.latitude, longitude: target.longitude },
+      ZEN_ROUTE_SAMPLES
+    ).flat();
+    this.zenRouteECEF = this.zenRoutePoints.map((point) => geodeticToECEF({
+      latitude: point.latitude,
+      longitude: point.longitude,
+      altitude: 10_000
+    }));
+    const generation = ++this.surfacePrewarmGeneration;
+    void this.prewarmZenRoute(this.zenRoutePoints, generation);
+    void this.world.warmTerrain(target.latitude, target.longitude).catch(() => undefined);
+  }
+
+  /**
+   * Warm the selected renderer's terrain samples along a deterministic route.
+   * The three-point batches yield between requests; this primes caches without
+   * creating an off-screen viewer or a second globe that would consume GPU time.
+   */
+  private async prewarmZenRoute(points: readonly MapPoint[], generation: number): Promise<void> {
+    const surface = this.cesium?.surface;
+    if (!surface || points.length < 2) return;
+
+    for (let start = 1; start < points.length; start += 2) {
+      if (this.disposed || generation !== this.surfacePrewarmGeneration) return;
+      const batch = points.slice(start, start + 2).map((point) =>
+        Cartographic.fromDegrees(point.longitude, point.latitude)
+      );
+      this.surfacePrewarmPending = true;
+      await surface.sampleMostDetailed(batch).catch(() => batch);
+      this.surfacePrewarmPending = false;
+      await waitForStreamingIdle();
+    }
+  }
+
+  /** Install the real destination runway before the final approach reaches it. */
+  private prepareZenDestination(): void {
+    const airport = this.zenTarget?.airport;
+    if (!airport || this.zenApproachPrepared || this.zenApproachPreparing) return;
+    this.zenApproachPreparing = true;
+    void (async () => {
+      await this.world.warmTerrain(airport.latitude, airport.longitude).catch(() => undefined);
+      const elevations = await this.surveyAirportElevations(airport).catch(() => null);
+      if (!this.zenTarget || this.zenTarget.airport?.id !== airport.id) return;
+      // Re-anchor and build the landing environment while preserving the
+      // aircraft's airborne state and velocity in the rotated local frame.
+      this.installAirport(airport, elevations, false);
+      this.zenApproachPrepared = true;
+    })().finally(() => {
+      this.zenApproachPreparing = false;
+    });
   }
 
   /**
@@ -895,16 +1423,21 @@ export class Game {
    */
   private launchRunway(): void {
     const start = this.runwayStart();
+    // The heading the aircraft is actually lined up on. Zen's ground roll
+    // tracks *this* — it used to be handed the destination airport's runway
+    // heading, which is a different airport on another continent, so the
+    // "centreline hold" was steering toward an arbitrary bearing.
+    this.departureHeadingDeg = normalizeDegrees((start.heading * 180) / Math.PI);
     this.crashTimer = 0;
     this.crashHandled = false;
     this.fire.reset();
     this.contrails.reset();
+    this.resetSonicBoom();
 
-    const scale = this.player.spec.scale;
     // Same undercarriage drop the model draws and the physics rests on, so the
-    // aeroplane spawns with its tyres on the surface rather than 1.7 scale
-    // units under it.
-    const runwayY = start.position.y + GEAR_CONTACT_DROP * scale;
+    // aeroplane spawns with its tyres on the surface rather than hovering above
+    // it or buried beneath it.
+    const runwayY = start.position.y + gearLayoutFor(airframeFor(this.player.spec)).contactDrop;
 
     this.player.respawn(
       new THREE.Vector3(start.position.x, runwayY, start.position.z),
@@ -921,6 +1454,10 @@ export class Game {
     state.velocity.set(0, 0, 0);
     state.airspeed = 0;
 
+    // Clear any residual throttle demand from a previous flight so the takeoff
+    // roll does not begin with left-over input commanding power on its own.
+    this.input.reset();
+
     this.cameraController.snapTo(this.player);
   }
 
@@ -932,6 +1469,7 @@ export class Game {
     this.crashHandled = false;
     this.fire.reset();
     this.contrails.reset();
+    this.resetSonicBoom();
 
     // Spawn geographically. The floating origin is anchored at a real lat/lon,
     // so render-local (0,0,0) IS that point on the ellipsoid.
@@ -951,6 +1489,31 @@ export class Game {
     state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(cruise);
 
     this.cameraController.snapTo(this.player);
+  }
+
+  /**
+   * Raise and lower the undercarriage on the aircraft's behalf.
+   *
+   * Leaving the gear down is the single most common way to ruin a climb — it is
+   * worth a fifth of the airframe's parasite drag — and remembering to lower it
+   * again is not the interesting part of an approach. Both are gated on vertical
+   * speed as well as height so that levelling off at pattern altitude, or a
+   * low pass, does not cycle the gear back and forth.
+   *
+   * The `G` key always wins: a manual selection suppresses this for a while, so
+   * a deliberate gear-up pass or a gear-down descent is never overridden.
+   */
+  private updateAutomaticGear(dt: number): void {
+    this.gearOverrideTimer = Math.max(0, this.gearOverrideTimer - dt);
+    const state = this.player.state;
+    if (state.crashed || state.landed || this.gearOverrideTimer > 0) return;
+
+    const agl = this.altitudeState.altitudeAGL;
+    if (state.gearDown && agl > GEAR_RETRACT_AGL && state.verticalSpeed > 1) {
+      this.player.gearDown = false;
+    } else if (!state.gearDown && agl < GEAR_EXTEND_AGL && state.verticalSpeed < -1) {
+      this.player.gearDown = true;
+    }
   }
 
   /**
@@ -1022,12 +1585,24 @@ export class Game {
     }
   }
 
+  /**
+   * Live exhaust tuning from the development panel.
+   *
+   * An event rather than a direct call: the overlay is a React component with
+   * no handle on the running Game, and giving it one would wire a debug tool
+   * into the engine's lifetime for the sake of nine sliders.
+   */
+  private readonly onExhaustTuning = (event: CustomEvent<Partial<ExhaustTuning>>): void => {
+    this.exhaust.setTuning(event.detail);
+  };
+
   private readonly onResize = (): void => {
     this.renderer.resize();
     this.adaptive.reset();
     const size = new THREE.Vector2();
     this.renderer.renderer.getSize(size);
     this.sceneManager.resize(size.x, size.y);
+    this.hangar.resize(size.x, size.y);
     this.pipeline.resize(size.x, size.y);
   };
 
@@ -1062,20 +1637,23 @@ export class Game {
   /** Prefer the height from the Cesium tile actually being drawn. */
   private groundElevationMSLAt(latitude: number, longitude: number): number {
     let elevation = this.world.groundElevationAt(latitude, longitude);
-    const globe = this.cesium?.viewer.scene.globe;
-    if (globe) {
+    const surface = this.cesium?.surface;
+    if (surface) {
       Cartographic.fromDegrees(
         longitude,
         latitude,
         0,
         this.cesiumGroundQuery
       );
-      const cesiumElevation = globe.getHeight(this.cesiumGroundQuery);
-      if (cesiumElevation !== undefined && Number.isFinite(cesiumElevation)) {
-        elevation = cesiumElevation;
-      }
+      const cesiumElevation = surface.getHeight(this.cesiumGroundQuery);
+      if (isPlausibleElevation(cesiumElevation)) elevation = cesiumElevation;
     }
-    return elevation;
+    // The procedural provider can be wrong too — a partially built region, or a
+    // NaN that has propagated — so the result is bounded either way rather than
+    // trusted.
+    return isPlausibleElevation(elevation)
+      ? elevation
+      : THREE.MathUtils.clamp(elevation || 0, MIN_TERRAIN_ELEVATION, MAX_TERRAIN_ELEVATION);
   }
 
   /**
@@ -1099,6 +1677,7 @@ export class Game {
 
     this.world.resetTerrain();
     this.contrails.reset();
+    this.resetSonicBoom();
     this.fire.reset();
     this.cameraController.snapTo(this.player);
 
@@ -1133,6 +1712,51 @@ export class Game {
     this.atmosphere.timeOfDay = 0.34;
   }
 
+  /** Development-only visual QA override applied from the capture query. */
+  setDebugWeather(preset: string): void {
+    this.debugWeatherLocked = true;
+    this.weather.setPreset(preset);
+  }
+
+  /** Deterministic low/mid/high decks used only by visual-regression captures. */
+  setDebugCloudProfile(profile: string): void {
+    const layers: Record<string, { low: number; mid: number; high: number; label: string }> = {
+      low: { low: 0.96, mid: 0.02, high: 0.01, label: "Low cumulus" },
+      mid: { low: 0.03, mid: 0.94, high: 0.03, label: "Mid altostratus" },
+      high: { low: 0.01, mid: 0.04, high: 0.96, label: "High cirrus" },
+      mixed: { low: 0.78, mid: 0.58, high: 0.46, label: "Mixed cloud layers" }
+    };
+    const selected = layers[profile];
+    if (!selected) return;
+    this.debugWeatherLocked = true;
+    this.weather.setObservation({
+      label: `Cloud QA · ${selected.label}`,
+      cloudiness: Math.max(selected.low, selected.mid, selected.high),
+      lowCloudiness: selected.low,
+      midCloudiness: selected.mid,
+      highCloudiness: selected.high,
+      cloudBaseAGL: profile === "low" ? 900 : 1_500,
+      rainIntensity: 0,
+      fogDensity: 0,
+      turbidity: 4.2,
+      windSpeed: 12,
+      windDirection: 1.35,
+      windGust: 15,
+      lightning: 0,
+      turbulence: 0.08
+    });
+    // Complete the diagnostic transition immediately; normal live observations
+    // retain their 12-second meteorological crossfade.
+    this.weather.update(60);
+  }
+
+  /** Hold full reheat for deterministic exhaust visual-regression shots. */
+  prepareDebugAfterburner(): void {
+    this.debugFrozen = true;
+    this.debugAfterburnerPreview = true;
+    this.player.previewAfterburner(1);
+  }
+
   setDebugCamera(mode: string): void {
     for (let i = 0; i < 4 && this.cameraController.mode.toLowerCase() !== mode.toLowerCase(); i += 1) {
       this.cameraController.cycle();
@@ -1159,6 +1783,8 @@ export class Game {
 
   private readonly scratchSurface = new THREE.Vector3();
   private readonly scratchQuery = new THREE.Vector3();
+  /** Separate from `scratchQuery`, which is live inside the ground query itself. */
+  private readonly scratchGroundPoint = new THREE.Vector3();
   private readonly cesiumGroundQuery = new Cartographic();
   private readonly scratchPrefetch = new THREE.Vector3();
   private readonly scratchCorridorVel = new THREE.Vector3();
@@ -1166,6 +1792,11 @@ export class Game {
   /** Reused so corridor prediction allocates nothing per frame. */
   private readonly corridorECEF: ECEFCoord[] = Array.from(
     { length: CORRIDOR_SAMPLES },
+    () => ({ x: 0, y: 0, z: 0 })
+  );
+  /** Near-flight prediction followed by the next samples of a known Zen route. */
+  private readonly streamingCorridorECEF: ECEFCoord[] = Array.from(
+    { length: CORRIDOR_SAMPLES + ZEN_CORRIDOR_AHEAD },
     () => ({ x: 0, y: 0, z: 0 })
   );
 
@@ -1184,17 +1815,33 @@ export class Game {
     const store = useGameStore.getState();
     const controls = this.input.sample(dt);
 
-    if (controls.pauseToggle && store.phase === "flying") store.togglePause();
+    if (controls.pauseToggle && store.phase === "flying") {
+      // Hand the cursor back so the pause menu is clickable. Esc already breaks
+      // the pointer lock itself, but pausing from the gamepad or a touch button
+      // would otherwise leave the pointer captured behind the menu.
+      this.input.releasePointer();
+      store.togglePause();
+    }
 
     const active = store.phase === "flying" && !store.paused;
 
-    // The world keeps breathing even behind the menu — the main menu renders
-    // the live scene as its backdrop, so weather and light must keep moving.
+    if (store.phase === "menu" && !this.launchPreparing) {
+      // One deliberate interior shot owns the menu. The globe, weather,
+      // terrain, clouds and flight post-processing are neither advanced nor
+      // drawn behind this opaque scene.
+      this.hangar.update(elapsed);
+      this.performance.update(dt);
+      this.renderer.scheduleShadowUpdate(dt, true);
+      this.renderer.renderer.render(this.hangar.scene, this.hangar.camera);
+      return;
+    }
+
     this.updateAtmosphere(dt, elapsed);
 
     if (active && !this.debugFrozen && !this.airportTransitioning) {
       this.updateFlight(dt, controls, store);
     } else {
+      if (this.debugAfterburnerPreview) this.player.previewAfterburner(1);
       const geo = this.origin.renderLocalToGeodetic(this.player.position);
       this.altitudeState = computeAltitudeState(
         geo.altitude + this.geoidSeparation,
@@ -1273,6 +1920,16 @@ export class Game {
       altitudeMeters: this.altitudeState.altitudeAGL,
       speedMetersPerSecond: this.player.state.velocity.length()
     });
+    // Share the example-inspired height/noise fog with Cesium's world pass.
+    // Cesium uses a different density scale, hence the bounded conversion.
+    cesium.viewer.scene.fog.density = THREE.MathUtils.clamp(
+      cesiumFogDensityForAltitude(
+        this.atmosphere.getFogDensity(),
+        this.altitudeState.altitudeAGL
+      ),
+      0.0000001,
+      0.003
+    );
     this.world.setRenderBlend(0);
     if (this.activeCatalogAirport) this.airport.group.visible = false;
     const observer = this.origin.currentObserverGeodetic;
@@ -1285,64 +1942,433 @@ export class Game {
     controls: ReturnType<InputManager["sample"]>,
     store: ReturnType<typeof useGameStore.getState>
   ): void {
-    if (controls.gearToggle) this.player.gearDown = !this.player.gearDown;
+    const zenActive = store.zenFlight.active && this.zenTarget !== null;
+    if (!zenActive && controls.gearToggle) {
+      this.player.gearDown = !this.player.gearDown;
+      this.gearOverrideTimer = GEAR_MANUAL_OVERRIDE_SECONDS;
+    }
     if (controls.cameraToggle) this.cameraController.cycle();
-    if (controls.resetRequest) this.launchFlight();
+    if (controls.lawCycle) {
+      // L is the master assist switch: fly-by-wire on, or full manual. The
+      // three-way law picker stays in Settings for anyone who wants Realistic
+      // in between, but the in-flight key is the binary choice, because that
+      // is the one worth making without taking your hands off the controls.
+      store.updateSettings({ flyByWire: !this.settings.flyByWire });
+    }
+    // Free-look and zoom are deltas drained from the pointer-lock stream.
+    this.cameraController.look(controls.lookX, controls.lookY);
+    this.cameraController.zoomBy(controls.zoom);
+    if (!zenActive && controls.resetRequest) this.launchFlight();
 
-    const input: FlightInput = {
-      pitch: controls.pitch,
-      roll: controls.roll,
-      yaw: controls.yaw,
-      throttle: controls.throttle,
-      pitchTrim: controls.pitchTrim,
-      brake: controls.brake,
-      afterburner: controls.afterburner,
-      directLaw: controls.directLaw
-    };
+    let input: FlightInput;
+    if (zenActive && this.zenTarget) {
+      const geo = this.origin.renderLocalToGeodetic(this.player.position);
+      let heading = (this.player.heading * 180) / Math.PI % 360;
+      if (heading < 0) heading += 360;
+      const nav = this.navSystem.compute(geo, heading);
+      if (this.zenTarget.mode === "airport" && nav.distanceMetres < 90_000) {
+        this.prepareZenDestination();
+      }
+      const command = this.zenAutopilot.update({
+        mode: this.zenTarget.mode,
+        dt,
+        speed: this.player.state.airspeed,
+        takeoffSpeed: this.player.spec.takeoffSpeed,
+        throttle: this.player.state.throttle,
+        landed: this.player.state.landed,
+        altitudeAGL: this.altitudeState.altitudeAGL,
+        verticalSpeed: this.player.state.verticalSpeed,
+        headingDeg: heading,
+        bearingDeg: nav.bearingDeg,
+        // Departure runway while the aircraft is still leaving, arrival runway
+        // once it is inbound. One field, two different airports, and handing
+        // over the wrong one is a centreline hold pointed at another continent.
+        runwayHeadingDeg: this.zenAutopilot.currentPhase === "takeoff"
+          || this.zenAutopilot.currentPhase === "climb"
+          ? this.departureHeadingDeg
+          : this.zenTarget.airport?.runways[0]?.heading,
+        distanceMeters: nav.distanceMetres,
+        rollDeg: (this.player.roll * 180) / Math.PI,
+        mach: this.player.state.mach
+      });
+      input = command.input;
+      this.player.gearDown = command.gearDown;
+      this.zenProgress = command.progress;
+      this.zenMessage = command.message;
+      if (command.phase !== this.zenLastPhase) {
+        this.zenLastPhase = command.phase;
+        store.updateZenFlight({
+          phase: command.phase,
+          progress: command.progress,
+          message: command.message
+        });
+      }
+    } else {
+      input = {
+        pitch: controls.pitch,
+        roll: controls.roll,
+        yaw: controls.yaw,
+        throttle: controls.throttle,
+        pitchTrim: controls.pitchTrim,
+        brake: controls.brake,
+        afterburner: controls.afterburner,
+        directLaw: controls.directLaw
+      };
+    }
+
+    // Flight school: the director observes every practice frame, and during a
+    // demonstration it owns the stick through the same FlightInput contract
+    // the player and the Zen autopilot use. No transform is ever written.
+    let trainingDemo = false;
+    if (!zenActive && this.trainingDirector.active) {
+      const geo = this.origin.renderLocalToGeodetic(this.player.position);
+      let heading = (this.player.heading * 180) / Math.PI % 360;
+      if (heading < 0) heading += 360;
+      const nav = this.navSystem.compute(geo, heading);
+      const trainingUpdate = this.trainingDirector.update({
+        dt,
+        speed: this.player.state.airspeed,
+        altitudeAGL: this.altitudeState.altitudeAGL,
+        verticalSpeed: this.player.state.verticalSpeed,
+        pitchDeg: (this.player.pitch * 180) / Math.PI,
+        rollDeg: (this.player.roll * 180) / Math.PI,
+        headingDeg: heading,
+        gForce: this.player.state.gForce,
+        alphaDeg: (this.player.state.alpha * 180) / Math.PI,
+        stalled: this.player.state.stalled,
+        landed: this.player.state.landed,
+        throttle: this.player.state.throttle,
+        gearDown: this.player.gearDown,
+        directLaw: effectiveControlLaw(this.settings) === "direct" || input.directLaw,
+        takeoffSpeed: this.player.spec.takeoffSpeed,
+        runwayHeadingDeg: this.activeCatalogAirport?.runways[0]?.heading,
+        localizerDev: nav.localizerDev,
+        glideslopeDev: nav.glideslopeDev
+      });
+      if (trainingUpdate) {
+        if (trainingUpdate.input) {
+          input = trainingUpdate.input;
+          trainingDemo = true;
+        }
+        this.publishTraining(trainingUpdate, store);
+      }
+    }
+
     const config: FlightConfig = {
-      assist: this.settings.assist,
-      autoLevel: this.settings.autoLevel,
+      law: effectiveControlLaw(this.settings),
+      envelopeProtection: this.settings.envelopeProtection,
       infiniteFuel: this.settings.infiniteFuel,
-      crashesEnabled: this.settings.crashesEnabled
+      crashesEnabled: this.settings.crashesEnabled,
+      routeAutopilot: zenActive || trainingDemo
     };
 
     const weather = this.weather.current;
+    // Zen is a presentation-quality ride. Real weather remains visible, but
+    // gusts do not force the autopilot into continuous corrective oscillation.
+    const flightWindSpeed = zenActive ? 0 : weather.windSpeed;
     this.wind.set(
-      Math.cos(weather.windDirection) * weather.windSpeed,
+      Math.cos(weather.windDirection) * flightWindSpeed,
       0,
-      Math.sin(weather.windDirection) * weather.windSpeed
+      Math.sin(weather.windDirection) * flightWindSpeed
     );
 
     // Ground height is a *planetary* query now: render-local → geodetic →
     // provider elevation → back to render-local Y. The old flat getTerrainHeight
     // took raw XZ, which only had meaning in the abandoned flat world.
-    const ground = this.groundElevationBelowAircraft();
+    let ground = this.groundElevationBelowAircraft();
     const playerGeoBefore = this.origin.renderLocalToGeodetic(this.player.position);
     this.player.update(input, config, this.wind, ground, dt, playerGeoBefore.altitude);
-    this.origin.setObserverRenderLocal(this.player.position);
+    if (this.origin.setObserverRenderLocal(this.player.position)) {
+      // The old value was a Y coordinate in the previous tangent frame. Using
+      // it after a rebase corrupts AGL and camera clearance for one frame,
+      // producing a visible vertical kick even when every object was rebased.
+      ground = this.groundElevationBelowAircraft();
+    }
 
     // Update canonical altitude state for all consumers.
+    //
+    // Terrain comes from the same render-local ground the physics just rested
+    // the aircraft on, converted back to geodetic — *not* from a second,
+    // independent `groundElevationMSLAt` sample. Those two disagreed badly:
+    // `globe.getHeight()` answers from whichever tile happens to be resident,
+    // so while the field's tiles were still streaming it returned −255 m at
+    // KJFK and the HUD reported 227 ft AGL for an aeroplane parked on the
+    // runway. Everything downstream — the gear automation, contrails, cloud
+    // and camera clearance — believed it.
     const playerGeo = this.origin.renderLocalToGeodetic(this.player.position);
-    const terrainMSL = this.groundElevationMSLAt(playerGeo.latitude, playerGeo.longitude);
+    const groundGeo = this.origin.renderLocalToGeodetic(
+      this.scratchGroundPoint.set(this.player.position.x, ground, this.player.position.z)
+    );
     this.altitudeState = computeAltitudeState(
       playerGeo.altitude + this.geoidSeparation,
-      terrainMSL + this.geoidSeparation
+      groundGeo.altitude + this.geoidSeparation
     );
+
+    if (!zenActive) this.updateAutomaticGear(dt);
 
     // Turbulence shakes the camera, not the aircraft — buffet you can see is
     // more legible than buffet that fights your inputs.
     const buffet = weather.turbulence * (this.player.state.stalled ? 2.2 : 0.6);
-    if (buffet > 0.05) this.cameraController.addShake(buffet * dt * 1.6);
+    if (!zenActive && buffet > 0.05) this.cameraController.addShake(buffet * dt * 1.6);
 
     const stunt = this.stunts.update(this.player.state, dt);
     if (stunt) store.awardStunt(stunt.name, stunt.flavour, stunt.points);
 
     this.updateCrash(dt);
     this.fire.update(dt);
-    this.contrails.update(dt, this.player, this.altitudeState.altitudeAGL);
-    // Camera clearance needs render-local ground Y, not MSL.
-    this.cameraController.update(this.player, dt, ground);
+    this.contrails.update(dt, this.player, this.altitudeState.altitudeAGL, this.wind);
+    this.updateTraffic(dt);
+    this.updateExhaust(dt);
+    this.updateSonicBoom(dt, controls.shockwaveTrigger && !zenActive, zenActive);
+    this.sonicBoom.update(dt);
+    // Camera clearance needs render-local ground Y, not MSL. In Zen the camera
+    // also goes cinematic — a slow moving arc rather than a static chase.
+    this.cameraController.update(this.player, dt, ground, zenActive, zenActive);
     this.audio.setEngine(this.player.throttle, this.player.speed);
+    if (this.settings.devTelemetry) this.publishTelemetry(controls, store);
+  }
+
+  /**
+   * Live traffic: poll around the player, keep remote aircraft smooth, and
+   * hold the active runway sterile while the player is using it.
+   */
+  private updateTraffic(dt: number): void {
+    if (!this.settings.liveTraffic) {
+      this.trafficLayer.update([], (geo, target) => target.set(0, 0, 0));
+      return;
+    }
+    const observer = this.origin.currentObserverGeodetic;
+    // The runway-exclusivity rule engages only while the player is genuinely
+    // operating at their airport: on the ground, or below circuit height.
+    let corridor: RunwayCorridor | null = null;
+    const runway = this.activeCatalogAirport?.runways[0];
+    if (
+      runway
+      && (this.player.state.landed || this.altitudeState.altitudeAGL < 450)
+    ) {
+      corridor = {
+        latitudeDeg: runway.leLat,
+        longitudeDeg: runway.leLon,
+        headingDeg: runway.heading,
+        lengthMeters: runway.lengthM,
+        elevationMeters: runway.leElevationM
+      };
+    }
+    this.traffic.update(dt, observer.latitude, observer.longitude, corridor);
+    this.trafficLayer.update(
+      this.traffic.collect(this.trafficViews),
+      (geo, target) => this.origin.geodeticToRenderLocal(
+        { latitude: geo.latitude, longitude: geo.longitude, altitude: geo.altitude },
+        target
+      )
+    );
+  }
+
+  /**
+   * The closest live aircraft, flattened for the minimap.
+   *
+   * Bounded hard: a busy terminal area can hold dozens of aircraft, and a
+   * minimap with forty labelled blips on it is less readable than one with
+   * none. Suppressed traffic — the runway-exclusivity rule — is omitted here
+   * too, so the map agrees with what is actually drawn in the world.
+   */
+  private nearbyTraffic(latitude: number, longitude: number): MiniMapTraffic[] {
+    if (!this.settings.liveTraffic) return [];
+    const cosLat = Math.max(0.05, Math.cos((latitude * Math.PI) / 180));
+    return this.traffic
+      .collect(this.trafficViews)
+      .filter((entity) => !entity.suppressed)
+      .map((entity) => ({
+        entity,
+        distanceSq:
+          ((entity.latitudeDeg - latitude) ** 2)
+          + ((entity.longitudeDeg - longitude) * cosLat) ** 2
+      }))
+      .sort((a, b) => a.distanceSq - b.distanceSq)
+      .slice(0, MINIMAP_TRAFFIC_LIMIT)
+      .map(({ entity }) => ({
+        id: entity.id,
+        callsign: entity.callsign,
+        latitude: entity.latitudeDeg,
+        longitude: entity.longitudeDeg,
+        headingDeg: entity.headingDeg,
+        altitudeMeters: entity.altitudeMeters,
+        onGround: entity.onGround,
+        // Copied, not referenced: the traffic system keeps mutating its own
+        // array, and React state must not alias something the game loop owns.
+        track: entity.track.map((point) => [point[0], point[1]])
+      }));
+  }
+
+  /**
+   * Mirror the training director's state into the store, but only when it
+   * meaningfully changed — the HUD banner re-renders on every published field.
+   */
+  private publishTraining(
+    update: TrainingUpdate,
+    store: ReturnType<typeof useGameStore.getState>
+  ): void {
+    const key = [
+      update.phase,
+      update.stepIndex,
+      update.instruction,
+      update.hint,
+      update.progress.toFixed(2),
+      update.score
+    ].join("|");
+    if (key === this.trainingPublishedKey) return;
+    this.trainingPublishedKey = key;
+    store.updateTraining({
+      phase: update.phase,
+      stepIndex: update.stepIndex,
+      stepCount: update.stepCount,
+      instruction: update.instruction,
+      hint: update.hint,
+      progress: update.progress,
+      passed: update.passed,
+      score: update.score
+    });
+  }
+
+  /**
+   * Push the whole control chain — raw input, filtered stick, fly-by-wire
+   * demand, surface command, aircraft response, camera lag — into the store for
+   * the development panel.
+   *
+   * Only while the panel is open. This is a fresh object every frame and a
+   * React re-render with it; running it unconditionally would cost the frame
+   * budget something real for a readout nobody is looking at.
+   */
+  private publishTelemetry(
+    controls: ReturnType<InputManager["sample"]>,
+    store: ReturnType<typeof useGameStore.getState>
+  ): void {
+    const control = this.player.dynamics.telemetry;
+    const state = this.player.state;
+    store.setTelemetry({
+      raw: controls.raw,
+      filtered: controls.filtered,
+      command: { pitch: controls.pitch, roll: controls.roll, yaw: controls.yaw },
+      law: control.law,
+      rollRateCommand: control.rollRateCommand,
+      rollRate: control.rollRate,
+      bankReference: control.bankReference,
+      bank: control.bank,
+      pitchDemand: control.pitchDemand,
+      cStar: control.cStar,
+      loadFactor: control.loadFactor,
+      pitchRate: control.pitchRate,
+      alpha: control.alpha,
+      beta: control.beta,
+      elevator: control.elevator,
+      aileron: control.aileron,
+      rudder: control.rudder,
+      autoTrim: control.autoTrim,
+      alphaProtection: control.alphaProtection,
+      gProtection: control.gProtection,
+      bankProtection: control.bankProtection,
+      departure: control.departure,
+      cameraLagDegrees: this.cameraController.lagDegrees,
+      throttle: state.throttle,
+      afterburner: state.afterburnerLevel,
+      plumeLength: this.exhaust.plumeLength,
+      smokeParticles: this.exhaust.activeSmokeParticles,
+      heatIntensity: this.exhaust.heatIntensity
+    });
+  }
+
+  /**
+   * Drive the propulsion visuals from the engine the physics is actually
+   * running.
+   *
+   * Every input here is a quantity the flight model already produces — spool
+   * state, throttle, Mach, local air density, world velocity — rather than a
+   * key press. That is what makes the plume grow with the thrust instead of
+   * with the keyboard, and what makes it behave differently at 40,000 ft.
+   */
+  private updateExhaust(dt: number): void {
+    const state = this.player.state;
+    const geo = this.origin.renderLocalToGeodetic(this.player.position);
+    const atmosphere = getAtmosphericState(geo.altitude + this.geoidSeparation);
+    // Sun elevation, so a night burner can carry a halo and a daylight one
+    // relies on structure and refraction instead.
+    const daylight = THREE.MathUtils.clamp(this.sunDirection.y * 1.6 + 0.12, 0, 1);
+
+    this.exhaustDrive.throttle = state.throttle;
+    this.exhaustDrive.afterburner = state.afterburnerLevel;
+    this.exhaustDrive.mach = state.mach;
+    this.exhaustDrive.densityRatio = THREE.MathUtils.clamp(atmosphere.density / 1.225, 0, 1);
+    this.exhaustDrive.velocity.copy(state.velocity);
+    this.exhaustDrive.wind.copy(this.wind);
+    this.exhaustDrive.daylight = daylight;
+    this.exhaustDrive.shutdown = state.crashed;
+
+    this.exhaust.update(
+      dt,
+      performance.now() * 0.001,
+      this.exhaustDrive,
+      this.player.position,
+      this.player.orientation,
+      this.sceneManager.camera
+    );
+  }
+
+  private resetSonicBoom(): void {
+    this.sonicBoom.reset();
+    this.supersonicLatched = false;
+    this.shockwaveCooldown = 0;
+  }
+
+  /** Trigger automatically on Mach 1, or manually with X as an air-pocket pulse. */
+  private updateSonicBoom(dt: number, manualTrigger: boolean, stableRide: boolean): void {
+    const mach = this.player.state.mach;
+    this.shockwaveCooldown = Math.max(0, this.shockwaveCooldown - dt);
+
+    // The condensation cone rides with the airframe whenever the air is moist
+    // enough and the aircraft is in the transonic band — independently of the
+    // boom, which is a one-off event. Humidity comes from the live
+    // observation, carried up through the moisture profile: near the cloud
+    // base the air is close to saturated and a cone forms readily, while high
+    // above the deck there is nothing left to condense.
+    const weather = this.weather.current;
+    const humidity = humidityAtAltitude(
+      weather.humidity ?? DEFAULT_HUMIDITY,
+      this.altitudeState.altitudeAGL,
+      weather.cloudBaseAGL
+    );
+    this.sonicBoom.setVapour(
+      mach,
+      humidity,
+      this.player.position,
+      this.player.orientation,
+      this.player.visualSpan,
+      dt
+    );
+
+    let intensity = 0;
+    if (!this.supersonicLatched && mach >= 1) {
+      this.supersonicLatched = true;
+      intensity = THREE.MathUtils.clamp(0.82 + (mach - 1) * 0.7, 0.82, 1.15);
+    } else if (this.supersonicLatched && mach < SONIC_REARM_MACH) {
+      this.supersonicLatched = false;
+    }
+
+    if (manualTrigger && this.shockwaveCooldown <= 0) {
+      intensity = Math.max(intensity, THREE.MathUtils.clamp(0.38 + mach * 0.48, 0.38, 1));
+    }
+    if (intensity <= 0) return;
+
+    this.shockwaveCooldown = SHOCKWAVE_COOLDOWN_SECONDS;
+    this.sonicBoom.trigger(
+      this.player.position,
+      this.player.orientation,
+      this.player.visualSpan,
+      intensity
+    );
+    this.audio.playSonicBoom(intensity);
+    // Zen remains optically stabilized; manual flight gets one intentional,
+    // short pressure impulse rather than continuous random shake.
+    if (!stableRide) this.cameraController.addShake(0.09 * intensity);
   }
 
   /**
@@ -1351,19 +2377,44 @@ export class Game {
    * resolve before anything samples it.
    */
   private updateAtmosphere(dt: number, elapsed: number): void {
+    this.updateRealWeather(dt);
+    this.updateRegionalTerrainMap(dt);
     this.weather.update(dt);
     this.sceneManager.setViewAltitude(this.altitudeState.altitudeAGL);
     // Aim the shadow box a little ahead of the aircraft so its coverage is
     // spent on the ground the player is flying toward.
     this.atmosphere.setShadowFocus(
-      this.scratchFocus.copy(this.player.position).addScaledVector(this.player.forwardVector, 500)
+      this.scratchFocus
+        .copy(this.player.position)
+        .addScaledVector(this.player.forwardVector, this.usesCesium ? 0 : 500)
     );
     // Use geodetic MSL altitude for atmosphere, not render-local Y.
     this.atmosphere.setViewAltitude(this.altitudeState.altitudeMSL);
+    const observer = this.origin.currentObserverGeodetic;
+    this.atmosphere.setFogLocation(
+      this.altitudeState.terrainElevationMSL,
+      observer.latitude,
+      observer.longitude
+    );
     this.atmosphere.update(dt, this.weather.current);
+    this.cesium?.setSkyModel(this.atmosphere.getSkyModel());
 
     this.atmosphere.getSunDirection(this.sunDirection);
     this.atmosphere.getHorizonColor(this.horizonColor);
+    const shadowActive = this.groundShadow.update(
+      this.player.position,
+      this.groundElevationBelowAircraft(),
+      this.altitudeState.altitudeAGL,
+      this.player.visualSpan,
+      this.atmosphere.dayFactor,
+      this.weather.current.cloudiness,
+      this.settings.shadows && this.cesium !== null,
+      dt
+    );
+    this.renderer.scheduleShadowUpdate(
+      dt,
+      this.usesCesium ? shadowActive : this.settings.shadows
+    );
     const fog = this.sceneManager.scene.fog as THREE.FogExp2;
     const cameraPosition = this.sceneManager.camera.position;
 
@@ -1377,7 +2428,11 @@ export class Game {
       this.horizonColor,
       this.atmosphere.dayFactor,
       this.origin.currentRefGeodetic.altitude,
-      this.altitudeState.terrainElevationMSL
+      this.altitudeState.terrainElevationMSL,
+      this.altitudeState.altitudeMSL,
+      this.atmosphere.getFogBandTopMSL(),
+      observer.latitude,
+      observer.longitude
     );
     this.rain.update(dt, this.weather.current, cameraPosition, this.altitudeState.altitudeAGL);
     this.fire.setWind(this.wind);
@@ -1385,7 +2440,7 @@ export class Game {
     this.atmosphere.updateSky(cameraPosition, this.weather.current.cloudiness, elapsed);
     // Runway lights come up as the sun goes down.
     this.airport.setNightFactor(1 - this.atmosphere.dayFactor);
-    this.updateFlightCorridor();
+    this.updateFlightCorridor(dt);
 
     this.world.update(dt, elapsed, this.player.position, this.sunDirection, this.sceneManager.camera);
   }
@@ -1401,7 +2456,7 @@ export class Game {
    * cold on rollout. Yawing the velocity vector about the aircraft's own up axis
    * each step tracks the turn.
    */
-  private updateFlightCorridor(): void {
+  private updateFlightCorridor(dt: number): void {
     const state = this.player.state;
     const step = PREFETCH_SECONDS / CORRIDOR_SAMPLES;
     const yawRate = state.angularVelocity.y;
@@ -1421,9 +2476,48 @@ export class Game {
       this.corridorECEF[i].x = ecef.x;
       this.corridorECEF[i].y = ecef.y;
       this.corridorECEF[i].z = ecef.z;
+      this.streamingCorridorECEF[i].x = ecef.x;
+      this.streamingCorridorECEF[i].y = ecef.y;
+      this.streamingCorridorECEF[i].z = ecef.z;
     }
 
-    this.world.setFlightCorridor(this.corridorECEF);
+    if (this.zenTarget && this.zenRouteECEF.length > 0) {
+      const routeIndex = Math.min(
+        this.zenRouteECEF.length - 1,
+        Math.floor(this.zenProgress * (this.zenRouteECEF.length - 1))
+      );
+      for (let i = 0; i < ZEN_CORRIDOR_AHEAD; i += 1) {
+        const source = this.zenRouteECEF[Math.min(routeIndex + i, this.zenRouteECEF.length - 1)];
+        const destination = this.streamingCorridorECEF[CORRIDOR_SAMPLES + i];
+        destination.x = source.x;
+        destination.y = source.y;
+        destination.z = source.z;
+      }
+      this.world.setFlightCorridor(this.streamingCorridorECEF);
+    } else {
+      this.world.setFlightCorridor(this.corridorECEF);
+    }
+
+    this.surfacePrewarmTimer -= dt;
+    if (this.surfacePrewarmTimer <= 0 && !this.surfacePrewarmPending && !this.zenTarget) {
+      this.surfacePrewarmTimer = SURFACE_PREWARM_INTERVAL;
+      this.prewarmPredictedSurface();
+    }
+  }
+
+  /** Prime three representative terrain samples ahead of live manual flight. */
+  private prewarmPredictedSurface(): void {
+    const surface = this.cesium?.surface;
+    if (!surface) return;
+    const indices = [3, 6, CORRIDOR_SAMPLES - 1];
+    const samples = indices.map((index) => {
+      const point = ecefToGeodetic(this.corridorECEF[index]);
+      return Cartographic.fromDegrees(point.longitude, point.latitude);
+    });
+    this.surfacePrewarmPending = true;
+    void surface.sampleMostDetailed(samples).catch(() => samples).finally(() => {
+      this.surfacePrewarmPending = false;
+    });
   }
 
   /** A short grade for the most recent touchdown, shown while still rolling. */
@@ -1435,7 +2529,96 @@ export class Game {
     return `Firm landing ${where} · ${state.impactSpeed.toFixed(1)} m/s`;
   }
 
+  private updateLocationLabel(latitude: number, longitude: number): void {
+    const moved = Number.isNaN(this.locationAnchor.latitude)
+      || haversineDistance(
+        { ...this.locationAnchor, altitude: 0 },
+        { latitude, longitude, altitude: 0 }
+      ) > 20_000;
+    if (!moved || this.catalogAirports.length === 0) return;
+
+    this.locationAnchor = { latitude, longitude };
+    const nearest = nearestCatalogPlace(this.catalogAirports, latitude, longitude);
+    if (!nearest.airport) return;
+    const place = nearest.airport.municipality || nearest.airport.name;
+    const country = countryDisplayName(nearest.airport.country || nearest.airport.region || "Unknown region");
+    this.locationLabel = nearest.distanceMeters > 450_000
+      ? `International airspace · nearest ${place}, ${country}`
+      : `${place}, ${country}`;
+  }
+
+  /**
+   * Vectorise a sparse terrain scan from the selected world renderer. It uses
+   * that source's own most-detailed height sampler rather than another Cesium
+   * viewer or map-tile pipeline, so the HUD adds no second globe/GPU render.
+   */
+  private updateRegionalTerrainMap(dt: number): void {
+    this.regionalMapTimer -= dt;
+    const geo = this.origin.currentObserverGeodetic;
+    const moved = Number.isNaN(this.regionalMapAnchor.latitude)
+      || haversineDistance(
+        { ...this.regionalMapAnchor, altitude: 0 },
+        { latitude: geo.latitude, longitude: geo.longitude, altitude: 0 }
+      ) > this.regionalMap.radiusMeters * 0.24;
+    if ((!moved && this.regionalMapTimer > 0) || this.regionalMapPending) return;
+    this.regionalMapTimer = 12;
+    const speed = this.player.state.velocity.length();
+    const radius = THREE.MathUtils.clamp(22_000 + speed * 45, 24_000, 46_000);
+    const gridSize = 7;
+    const surface = this.cesium?.surface;
+    if (!surface) {
+      this.regionalMap = buildRegionalTerrainSnapshot(
+        geo.latitude,
+        geo.longitude,
+        (latitude, longitude) => this.groundElevationMSLAt(latitude, longitude),
+        radius,
+        gridSize
+      );
+      this.regionalMapAnchor = { latitude: geo.latitude, longitude: geo.longitude };
+      return;
+    }
+
+    const points = regionalTerrainSamplePoints(
+      geo.latitude,
+      geo.longitude,
+      radius,
+      gridSize
+    );
+    const cartographics = points.map((point) =>
+      Cartographic.fromDegrees(point.longitude, point.latitude)
+    );
+    this.regionalMapPending = true;
+    void surface.sampleMostDetailed(cartographics).then((samples) => {
+      if (this.disposed) return;
+      const current = this.origin.currentObserverGeodetic;
+      const requestIsStillLocal = haversineDistance(
+        { latitude: geo.latitude, longitude: geo.longitude, altitude: 0 },
+        { latitude: current.latitude, longitude: current.longitude, altitude: 0 }
+      ) <= radius * 0.4;
+      if (!requestIsStillLocal) {
+        this.regionalMapTimer = 0;
+        return;
+      }
+      const elevations = samples.map((sample, index) =>
+        isPlausibleElevation(sample.height)
+          ? sample.height
+          : this.world.groundElevationAt(points[index].latitude, points[index].longitude)
+      );
+      this.regionalMap = buildRegionalTerrainSnapshotFromElevations(
+        elevations,
+        radius,
+        gridSize
+      );
+      this.regionalMapAnchor = { latitude: geo.latitude, longitude: geo.longitude };
+    }).catch(() => {
+      this.regionalMapTimer = 0;
+    }).finally(() => {
+      this.regionalMapPending = false;
+    });
+  }
+
   private publishHud(): void {
+    const store = useGameStore.getState();
     const state = this.player.state;
     const toDegrees = 180 / Math.PI;
     let heading = (this.player.heading * toDegrees) % 360;
@@ -1443,9 +2626,20 @@ export class Game {
 
     const geo = this.origin.renderLocalToGeodetic(state.position);
     const nav = this.navSystem.compute(geo, heading);
+    this.updateLocationLabel(geo.latitude, geo.longitude);
+    const destination = nav.activeDestination?.geodetic ?? geo;
 
     // Use canonical altitude state: geodetic MSL, not render-local Y.
     const alt = this.altitudeState;
+    const contactOffset = state.gearDown
+      ? gearRestHeight(
+        gearLayoutFor(airframeFor(this.player.spec)),
+        state.orientation
+      )
+      : 0;
+    const displayedAltitude = altitudeAboveContact(alt.altitudeAGL, contactOffset);
+    const groundSpeedSq = state.velocity.x * state.velocity.x + state.velocity.z * state.velocity.z;
+    const parked = state.landed && state.throttle <= 0.02 && groundSpeedSq < 1.5 * 1.5;
 
     const formatDMS = (deg: number, isLat: boolean): string => {
       const abs = Math.abs(deg);
@@ -1456,10 +2650,14 @@ export class Game {
       return `${d}°${m}'${s}" ${dir}`;
     };
 
-    useGameStore.getState().updateHud({
-      speed: state.airspeed,
-      altitude: alt.altitudeMSL,
-      radarAltitude: alt.radarAltitude,
+    store.updateHud({
+      // A parked jet reads zero even in a headwind. Once the pilot releases the
+      // virtual chocks with throttle, the normal aerodynamic airspeed returns.
+      speed: parked ? 0 : state.airspeed,
+      // The flight HUD is runway-relative: zero means the tyres are on the
+      // surface. MSL remains canonical internally for the atmosphere and nav.
+      altitude: displayedAltitude,
+      radarAltitude: displayedAltitude,
       throttle: state.throttle,
       fuel: (state.fuel / this.player.spec.fuel) * 100,
       heading,
@@ -1473,6 +2671,7 @@ export class Game {
       alpha: state.alpha * toDegrees,
       stalled: state.stalled,
       directLaw: state.directLaw,
+      controlLaw: state.controlLaw,
       gearDown: state.gearDown,
       landed: state.landed,
       boost: state.boost,
@@ -1500,8 +2699,33 @@ export class Game {
       reentryGlow: state.reentryGlow,
       navDestination: nav.activeDestination?.icao ?? "KJFK",
       navDistanceNM: nav.distanceMetres / 1852,
+      navBearing: nav.bearingDeg,
       localizerDev: nav.localizerDev,
-      glideslopeDev: nav.glideslopeDev
+      glideslopeDev: nav.glideslopeDev,
+      locationLabel: this.locationLabel,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      destinationLatitude: destination.latitude,
+      destinationLongitude: destination.longitude,
+      routeStartLatitude: this.zenRouteStart.latitude,
+      routeStartLongitude: this.zenRouteStart.longitude,
+      mapTerrainContours: this.regionalMap.contours,
+      mapRadiusMeters: this.regionalMap.radiusMeters,
+      mapElevationMin: this.regionalMap.minElevation,
+      mapElevationMax: this.regionalMap.maxElevation,
+      mapSourceLabel: this.cesium?.worldSource === "google-photorealistic"
+        ? "Google 3D terrain"
+        : "Cesium terrain",
+      zenActive: store.zenFlight.active,
+      zenPhase: this.zenAutopilot.currentPhase,
+      zenProgress: this.zenProgress,
+      zenMessage: this.zenMessage,
+      traffic: this.nearbyTraffic(geo.latitude, geo.longitude)
     });
   }
+}
+
+/** Wrap a bearing into 0..360. */
+function normalizeDegrees(degrees: number): number {
+  return ((degrees % 360) + 360) % 360;
 }

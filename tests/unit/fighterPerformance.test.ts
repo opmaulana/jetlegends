@@ -8,8 +8,9 @@ import {
   type FlightState
 } from "../../src/aircraft/FlightDynamics";
 import { getAircraftById } from "../../src/data/aircraft";
+import { getAtmosphericState } from "../../src/world/AtmosphereModel";
 
-const spec = getAircraftById("f-14-tomcat");
+const spec = getAircraftById("f-22-raptor");
 const NO_WIND = new THREE.Vector3();
 const DT = 1 / 60;
 const KNOTS = 1.94384;
@@ -27,8 +28,8 @@ const neutral: FlightInput = {
 };
 
 const config: FlightConfig = {
-  assist: true,
-  autoLevel: true,
+  law: "assisted",
+  envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: false
 };
@@ -79,12 +80,27 @@ function peakClimbRate(): number {
   return peak;
 }
 
+/** Installed-performance acceleration through the high-altitude Mach envelope. */
+function timeToMach(fromMach: number, toMach: number): number {
+  const altitude = 10_668; // 35,000 ft
+  const atmosphere = getAtmosphericState(altitude);
+  const state = airborne(fromMach * atmosphere.speedOfSound, altitude);
+  const dynamics = new FlightDynamics();
+  const input = { ...neutral, throttle: 1, afterburner: true };
+  for (let index = 0; index < 60 * 180; index += 1) {
+    dynamics.update(state, spec, input, config, NO_WIND, 0, DT, altitude);
+    if (state.mach >= toMach) return index * DT;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
 describe("fighter performance", () => {
   it("reports the performance envelope", () => {
     const results = {
       "0→300 kt dry (s)": timeToAccelerate(0, 300, false).toFixed(1),
       "0→300 kt reheat (s)": timeToAccelerate(0, 300, true).toFixed(1),
       "300→600 kt reheat (s)": timeToAccelerate(300, 600, true).toFixed(1),
+      "Mach 0.8→1.8 at 35k ft (s)": timeToMach(0.8, 1.8).toFixed(1),
       "1k→10k ft (s)": timeToAltitude(10000).toFixed(1),
       "1k→30k ft (s)": timeToAltitude(30000).toFixed(1),
       "peak climb (ft/min)": Math.round(peakClimbRate())
@@ -105,6 +121,10 @@ describe("fighter performance", () => {
     const wet = timeToAccelerate(200, 500, true);
     // Reheat must be a decisive advantage, not a rounding difference.
     expect(wet).toBeLessThan(dry * 0.75);
+  });
+
+  it("pushes through the transonic drag rise into the Mach-two-class envelope", () => {
+    expect(timeToMach(0.8, 1.8)).toBeLessThan(70);
   });
 
   it("climbs at a fighter-like rate", () => {

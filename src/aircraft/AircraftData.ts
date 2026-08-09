@@ -34,6 +34,12 @@ export interface AircraftSpec {
   missiles: number;
   takeoffSpeed: number;
   scale: number;
+  /**
+   * Optional glTF model served from `public/`. When present it replaces the
+   * procedural mesh and is rigged from its own animation; see AircraftModel.
+   * Everything without one keeps the procedural build.
+   */
+  model?: string;
   color: string;
   tags: AircraftTag[];
   description: string;

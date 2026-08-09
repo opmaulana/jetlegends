@@ -11,25 +11,25 @@ function run(governor: AdaptiveQuality, frameMs: number, seconds: number): numbe
 describe("AdaptiveQuality", () => {
   it("leaves the scale alone when the frame budget is being met", () => {
     const governor = new AdaptiveQuality(1);
-    expect(run(governor, 10, 10)).toBe(1);
+    expect(run(governor, 8.3, 10)).toBe(1);
   });
 
   it("sheds resolution when frames run long", () => {
     const governor = new AdaptiveQuality(1);
     const scale = run(governor, 33, 10); // a steady 30 fps
     expect(scale).toBeLessThan(0.8);
-    expect(scale).toBeGreaterThanOrEqual(0.6);
+    expect(scale).toBeGreaterThanOrEqual(0.5);
   });
 
   it("never drops below the floor no matter how bad it gets", () => {
     const governor = new AdaptiveQuality(1);
-    expect(run(governor, 200, 120)).toBe(0.6);
+    expect(run(governor, 200, 120)).toBe(0.5);
   });
 
   it("recovers resolution once the load lifts", () => {
     const governor = new AdaptiveQuality(1);
     const stressed = run(governor, 33, 10);
-    const recovered = run(governor, 8, 30);
+    const recovered = run(governor, 6, 30);
     expect(recovered).toBeGreaterThan(stressed);
     expect(recovered).toBeLessThanOrEqual(1);
   });
@@ -41,11 +41,11 @@ describe("AdaptiveQuality", () => {
    */
   it("settles instead of pumping at the boundary", () => {
     const governor = new AdaptiveQuality(1);
-    run(governor, 16.7, 6);
+    run(governor, 8.7, 6);
     const changes: number[] = [];
     let previous = governor.renderScale;
     for (let i = 0; i < 60 * 20; i += 1) {
-      governor.update(16.7 / 1000);
+      governor.update(8.7 / 1000);
       if (governor.renderScale !== previous) changes.push(governor.renderScale);
       previous = governor.renderScale;
     }
@@ -54,9 +54,9 @@ describe("AdaptiveQuality", () => {
 
   it("ignores one-off stalls that resolution cannot fix", () => {
     const governor = new AdaptiveQuality(1);
-    run(governor, 10, 3);
+    run(governor, 8.3, 3);
     governor.update(2.0); // a 2 s shader compile / tab switch
-    run(governor, 10, 3);
+    run(governor, 8.3, 3);
     expect(governor.renderScale).toBe(1);
   });
 

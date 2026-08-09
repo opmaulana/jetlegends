@@ -6,6 +6,10 @@ export function PauseMenu(): JSX.Element {
   const setPanel = useGameStore((state) => state.setPanel);
   const stuntPoints = useGameStore((state) => state.stuntPoints);
   const stuntsLogged = useGameStore((state) => state.stuntsLogged);
+  const zenActive = useGameStore((state) => state.zenFlight.active);
+  const stopZenFlight = useGameStore((state) => state.stopZenFlight);
+  const trainingActive = useGameStore((state) => state.training.active);
+  const stopTraining = useGameStore((state) => state.stopTraining);
 
   return (
     <div className="overlay">
@@ -45,6 +49,24 @@ export function PauseMenu(): JSX.Element {
           <button className="btn" onClick={() => setPanel("airports")}>
             Airports & destination
           </button>
+          {zenActive ? (
+            <button className="btn" onClick={stopZenFlight}>
+              Take manual control
+            </button>
+          ) : (
+            <button className="btn" onClick={() => setPanel("zen")}>
+              Zen Autopilot
+            </button>
+          )}
+          {trainingActive ? (
+            <button className="btn" onClick={stopTraining}>
+              End training lesson
+            </button>
+          ) : (
+            <button className="btn" onClick={() => setPanel("training")}>
+              Flight School
+            </button>
+          )}
           <button className="btn" onClick={() => setPanel("controls")}>
             Controls
           </button>

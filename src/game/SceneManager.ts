@@ -2,7 +2,10 @@ import * as THREE from "three";
 
 const EARTH_RADIUS_METRES = 6_378_137;
 const MIN_FLIGHT_FAR = 30_000;
-const MAX_FLIGHT_FAR = 3_000_000;
+// High climbs used to hit a 3,000 km visual ceiling: HUD altitude continued to
+// rise while the far horizon was clipped. Twelve thousand kilometres keeps the
+// full Earth limb visible from orbital altitude without affecting near detail.
+const MAX_FLIGHT_FAR = 12_000_000;
 
 /** Far plane needed to keep the curved-Earth horizon in view at this AGL. */
 export function farPlaneForAltitude(altitudeAGL: number): number {

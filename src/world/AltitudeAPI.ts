@@ -43,3 +43,19 @@ export function computeAltitudeState(
     radarAltitude: altitudeAGL
   };
 }
+
+/**
+ * Height shown to the pilot above the aircraft's current ground-contact plane.
+ *
+ * The physics position is the centre of gravity, so a jet resting on 1.8 m
+ * landing gear is necessarily 1.8 m AGL even though its wheels are on the
+ * runway. Subtracting the deployed gear's attitude-aware rest height calibrates
+ * the runway readout to zero without corrupting the canonical MSL/AGL values
+ * used by atmosphere, terrain streaming and collision.
+ */
+export function altitudeAboveContact(
+  altitudeAGL: number,
+  contactOffset: number
+): number {
+  return Math.max(0, altitudeAGL - Math.max(0, contactOffset));
+}
