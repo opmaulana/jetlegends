@@ -53,10 +53,18 @@ export interface ZenFlightState {
 export function effectiveControlLaw(
   settings: Pick<GameSettings, "flyByWire" | "controlLaw">
 ): ControlLawMode {
+  // Direct Law is no longer reachable from any player-facing setting. It is a
+  // *momentary* mode held on Shift, and leaving the aircraft parked in it — no
+  // trim, no protections, a divergent airframe — reads as the game being broken
+  // rather than as a choice the player made. A save from before this, or the
+  // development pin, still resolves here; everything else is clamped to the two
+  // laws that make sense to sit in.
+  //
+  // `flyByWire` survives as the development pin rather than as a player switch:
+  // off means "give me the manoeuvre law permanently", which is exactly what it
+  // used to mean, but nothing in the UI sets it any more.
   if (!settings.flyByWire) return "direct";
-  // Selecting Direct in the law picker is the same statement as turning the
-  // master switch off, so it is honoured rather than silently downgraded.
-  return settings.controlLaw;
+  return settings.controlLaw === "direct" ? "realistic" : settings.controlLaw;
 }
 
 /**
@@ -118,6 +126,16 @@ export interface GameSettings {
    */
   controlLaw: ControlLawMode;
   /** Fly the aircraft with the mouse as a virtual stick instead of free-look. */
+  /**
+   * Dead setting, retained only so existing saves keep loading.
+   *
+   * Mouse flight is gone. The same drag both looked around and steered, so a
+   * player panning the camera was flying the aeroplane without meaning to and
+   * could not tell the two apart. The pointer now moves the camera and nothing
+   * else, in every mode. Nothing reads this.
+   *
+   * @deprecated
+   */
   mouseFlight: boolean;
   /** Show the development control/exhaust telemetry panel. */
   devTelemetry: boolean;
@@ -250,6 +268,24 @@ export interface DevTelemetry {
   aileron: number;
   rudder: number;
   autoTrim: number;
+  /** Surface travel the stability augmentation is contributing, per axis. */
+  sasPitch: number;
+  sasRoll: number;
+  sasYaw: number;
+  /** 0 = pure normal law, 1 = pure manoeuvre law. */
+  directBlend: number;
+  /** Share of the pitch axis currently carried by the nozzles. */
+  thrustVectorShare: number;
+  /** Where the surfaces actually are, after actuator rate limiting. */
+  effectors: {
+    stabilatorLeft: number;
+    stabilatorRight: number;
+    flaperonLeft: number;
+    flaperonRight: number;
+    rudderLeft: number;
+    rudderRight: number;
+    nozzlePitch: number;
+  };
   alphaProtection: number;
   gProtection: number;
   /** How much of the commanded roll rate the bank limiter is holding back. */

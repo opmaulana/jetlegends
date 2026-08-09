@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
-import { StuntDetector } from "../aircraft/StuntDetector";
+import { StuntDetector, type ManeuverSource } from "../aircraft/StuntDetector";
 import { gearLayoutFor, gearRestHeight } from "../aircraft/GearGeometry";
 import { airframeFor } from "../aircraft/AeroModel";
 import { getAircraftById } from "../data/aircraft";
@@ -73,6 +73,8 @@ import { TrainingDirector, type TrainingUpdate } from "./TrainingDirector";
 import { OpenSkyTrafficProvider } from "../traffic/TrafficProvider";
 import { TrafficSystem, type RunwayCorridor } from "../traffic/TrafficSystem";
 import { TrafficLayer } from "../traffic/TrafficLayer";
+import { TrafficAircraftLayer } from "../traffic/TrafficAircraftLayer";
+import { TrafficMetadataResolver } from "../traffic/TrafficMetadataResolver";
 import type { TrafficEntityView } from "../traffic/TrafficSystem";
 import type { MiniMapTraffic } from "./store";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
@@ -247,6 +249,18 @@ export class Game {
   /** Live real-world air traffic: provider-fed entities and their fleet mesh. */
   private readonly traffic = new TrafficSystem(new OpenSkyTrafficProvider());
   private readonly trafficLayer = new TrafficLayer();
+  /**
+   * Registry lookups for live traffic.
+   *
+   * No public registry is wired in by default: without one every aircraft
+   * resolves to the private jet, which is a sane, quiet fallback rather than a
+   * broken one. Supplying a real lookup here is all that is needed to get
+   * Boeings and Airbuses appearing correctly.
+   */
+  private readonly trafficMetadata = new TrafficMetadataResolver(async () => null);
+  private readonly trafficAircraft = new TrafficAircraftLayer(this.trafficMetadata);
+  /** Aircraft too far away to be worth a model; drawn by the instanced layer. */
+  private readonly distantTraffic: TrafficEntityView[] = [];
   private readonly trafficViews: TrafficEntityView[] = [];
   private readonly fire = new FireSystem();
   private readonly groundShadow = new AircraftGroundShadow();
@@ -444,6 +458,13 @@ export class Game {
     this.sceneManager.scene.add(this.rain.mesh);
     this.sceneManager.scene.add(this.contrails.group);
     this.sceneManager.scene.add(this.trafficLayer.group);
+    this.sceneManager.scene.add(this.trafficAircraft.group);
+    // Grounded traffic is seated on the rendered terrain rather than on the
+    // altitude the feed reports — which for an aircraft on the ground is
+    // normally no altitude at all. See TrafficAircraftLayer.altitudeFor.
+    this.trafficAircraft.setGroundSampler(
+      (latitude, longitude) => this.world.groundElevationAt(latitude, longitude)
+    );
     this.sceneManager.scene.add(this.sonicBoom.group);
     this.sceneManager.scene.add(this.fire.points);
 
@@ -743,6 +764,7 @@ export class Game {
     this.contrails.dispose();
     this.traffic.dispose();
     this.trafficLayer.dispose();
+    this.trafficAircraft.dispose();
     this.sonicBoom.dispose();
     this.fire.dispose();
     this.groundShadow.dispose();
@@ -756,7 +778,6 @@ export class Game {
     this.settings = next;
     this.renderer.applySettings(next);
     this.audio.updateSettings(next);
-    this.input.setMouseFlight(next.mouseFlight);
     if (!next.devTelemetry && previous.devTelemetry) useGameStore.getState().setTelemetry(null);
     this.atmosphere.cycleEnabled = next.dayCycle;
     if (!next.dayCycle && next.timeOfDay !== previous.timeOfDay) {
@@ -1949,11 +1970,16 @@ export class Game {
     }
     if (controls.cameraToggle) this.cameraController.cycle();
     if (controls.lawCycle) {
-      // L is the master assist switch: fly-by-wire on, or full manual. The
-      // three-way law picker stays in Settings for anyone who wants Realistic
-      // in between, but the in-flight key is the binary choice, because that
-      // is the one worth making without taking your hands off the controls.
-      store.updateSettings({ flyByWire: !this.settings.flyByWire });
+      // L switches between the two laws it makes sense to fly in. It no longer
+      // reaches Direct: that is Shift, it is momentary, and a key that could
+      // leave the aircraft permanently in it would undo the whole point of
+      // making it a mode you hold.
+      store.updateSettings({
+        controlLaw: effectiveControlLaw(this.settings) === "assisted" ? "realistic" : "assisted",
+        // Clear the development pin if it is set, so the key always does what
+        // it says rather than silently doing nothing.
+        flyByWire: true
+      });
     }
     // Free-look and zoom are deltas drained from the pointer-lock stream.
     this.cameraController.look(controls.lookX, controls.lookY);
@@ -2106,10 +2132,33 @@ export class Game {
 
     if (!zenActive) this.updateAutomaticGear(dt);
 
+    // ── Buffet ───────────────────────────────────────────────────────────────
     // Turbulence shakes the camera, not the aircraft — buffet you can see is
     // more legible than buffet that fights your inputs.
-    const buffet = weather.turbulence * (this.player.state.stalled ? 2.2 : 0.6);
+    //
+    // The stall multiplier is faded out under the manoeuvre law, and that is a
+    // deliberate distinction rather than a fudge. An *unexpected* stall is
+    // information the player needs and the shudder is how they get it. A Cobra
+    // is not an unexpected stall: it is a deliberate excursion deep past the
+    // stall, held for a second or more, and applying the surprise cue to it
+    // meant the camera shook hardest during exactly the manoeuvres that most
+    // need to stay readable. Ordinary turbulence still comes through.
+    const maneuverBlend = this.player.dynamics.telemetry.directBlend;
+    const stallBuffet = THREE.MathUtils.lerp(2.2, 0.6, maneuverBlend);
+    const buffet = weather.turbulence
+      * (this.player.state.stalled ? stallBuffet : 0.6);
     if (!zenActive && buffet > 0.05) this.cameraController.addShake(buffet * dt * 1.6);
+    this.cameraController.setManeuverBlend(zenActive ? 0 : maneuverBlend);
+
+    // ── Manoeuvre authority ──────────────────────────────────────────────────
+    // A stunt is only scored inside a session somebody claimed. For the player
+    // that claim is Shift — the same key that engages the manoeuvre law — so
+    // holding a control forever in Normal Law can never produce a stunt, and
+    // every score is something the pilot deliberately went and got. The AI
+    // claims it explicitly while demonstrating, which is why Zen and the flight
+    // school can still fly a Cobra without handing the player a free one.
+    const maneuverSource: ManeuverSource = zenActive ? "zen" : "player";
+    this.stunts.setAuthority(input.directLaw, maneuverSource, this.player.state);
 
     const stunt = this.stunts.update(this.player.state, dt);
     if (stunt) store.awardStunt(stunt.name, stunt.flavour, stunt.points);
@@ -2135,6 +2184,12 @@ export class Game {
   private updateTraffic(dt: number): void {
     if (!this.settings.liveTraffic) {
       this.trafficLayer.update([], (geo, target) => target.set(0, 0, 0));
+      this.trafficAircraft.update(
+        [],
+        (geo, target) => target.set(0, 0, 0),
+        this.sceneManager.camera.position,
+        this.distantTraffic
+      );
       return;
     }
     const observer = this.origin.currentObserverGeodetic;
@@ -2155,13 +2210,24 @@ export class Game {
       };
     }
     this.traffic.update(dt, observer.latitude, observer.longitude, corridor);
-    this.trafficLayer.update(
-      this.traffic.collect(this.trafficViews),
-      (geo, target) => this.origin.geodeticToRenderLocal(
-        { latitude: geo.latitude, longitude: geo.longitude, altitude: geo.altitude },
-        target
-      )
+    const project = (
+      geo: { latitude: number; longitude: number; altitude: number },
+      target: THREE.Vector3
+    ): THREE.Vector3 => this.origin.geodeticToRenderLocal(
+      { latitude: geo.latitude, longitude: geo.longitude, altitude: geo.altitude },
+      target
     );
+    // Near aircraft get a real model; everything beyond the far LOD band, and
+    // anything whose model has not finished loading, falls through to the
+    // instanced impostor layer — one draw call for the whole distant sky.
+    const nearby = this.traffic.collect(this.trafficViews);
+    this.trafficAircraft.update(
+      nearby,
+      project,
+      this.sceneManager.camera.position,
+      this.distantTraffic
+    );
+    this.trafficLayer.update(this.distantTraffic, project);
   }
 
   /**
@@ -2264,6 +2330,12 @@ export class Game {
       aileron: control.aileron,
       rudder: control.rudder,
       autoTrim: control.autoTrim,
+      sasPitch: control.sasPitch,
+      sasRoll: control.sasRoll,
+      sasYaw: control.sasYaw,
+      directBlend: control.directBlend,
+      thrustVectorShare: control.thrustVectorShare,
+      effectors: control.effectors,
       alphaProtection: control.alphaProtection,
       gProtection: control.gProtection,
       bankProtection: control.bankProtection,

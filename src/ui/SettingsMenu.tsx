@@ -4,10 +4,19 @@ import { useGameStore, type QualityPreset } from "../game/store";
 
 const QUALITY: QualityPreset[] = ["low", "medium", "high", "ultra"];
 
+/**
+ * The two laws a player chooses between.
+ *
+ * Direct is deliberately absent. It is a *momentary* mode held on Shift, not a
+ * setting: an aircraft left parked in it has no auto-trim, no protections and a
+ * divergent airframe, which reads as the game being broken rather than as the
+ * player having chosen something. Pinning it on permanently remains available
+ * through the development telemetry panel, where the person switching it on
+ * knows exactly what they are asking for.
+ */
 const CONTROL_LAWS: Array<[ControlLawMode, string]> = [
   ["assisted", "Assisted"],
-  ["realistic", "Realistic"],
-  ["direct", "Direct"]
+  ["realistic", "Realistic"]
 ];
 
 /**
@@ -144,40 +153,21 @@ export function SettingsMenu(): JSX.Element {
 
         <div className="field">
           <div>
-            <div className="field__label">Fly-by-wire</div>
-            <span className="field__hint">
-              On, the flight-control computer interprets the stick and keeps the aircraft inside
-              its envelope. Off, it is full manual — stick straight to the control surfaces, every
-              departure and every recovery yours. Press <kbd>L</kbd> in flight to switch, or hold{" "}
-              <kbd>Shift</kbd> for a momentary manual override.
-            </span>
+            <div className="field__label">Control law</div>
+            <span className="field__hint">{CONTROL_LAW_HINT[settings.controlLaw]}</span>
           </div>
-          <Toggle
-            label="Fly-by-wire"
-            on={settings.flyByWire}
-            onChange={(value) => updateSettings({ flyByWire: value })}
-          />
+          <div className="segmented">
+            {CONTROL_LAWS.map(([law, label]) => (
+              <button
+                key={law}
+                data-active={settings.controlLaw === law}
+                onClick={() => updateSettings({ controlLaw: law })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
-
-        {settings.flyByWire ? (
-          <div className="field">
-            <div>
-              <div className="field__label">Control law</div>
-              <span className="field__hint">{CONTROL_LAW_HINT[settings.controlLaw]}</span>
-            </div>
-            <div className="segmented">
-              {CONTROL_LAWS.map(([law, label]) => (
-                <button
-                  key={law}
-                  data-active={settings.controlLaw === law}
-                  onClick={() => updateSettings({ controlLaw: law })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : null}
 
         <div className="field">
           <div>
@@ -192,23 +182,6 @@ export function SettingsMenu(): JSX.Element {
             label="Bank protection"
             on={settings.envelopeProtection}
             onChange={(value) => updateSettings({ envelopeProtection: value })}
-          />
-        </div>
-
-        <div className="field">
-          <div>
-            <div className="field__label">Fly with the mouse</div>
-            <span className="field__hint">
-              Off by default: the pointer and the trackpad move the <em>camera</em> only, and never
-              the aeroplane. Turn this on and holding the left button makes the mouse a virtual
-              stick — up climbs, left and right bank. Release to hand the pointer back to
-              free-look; right-click recentres.
-            </span>
-          </div>
-          <Toggle
-            label="Mouse flight"
-            on={settings.mouseFlight}
-            onChange={(value) => updateSettings({ mouseFlight: value })}
           />
         </div>
 

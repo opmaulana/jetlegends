@@ -55,7 +55,12 @@ export interface ControlState {
   filtered: { pitch: number; roll: number; yaw: number };
   /** True while the demand came from a gamepad/stick rather than a key. */
   analog: boolean;
-  /** Mouse-flight virtual stick, −1..1, or null when mouse flight is off. */
+  /**
+   * Always null.
+   *
+   * Retained so the HUD's stick indicator keeps compiling; mouse flight was
+   * removed because the same drag both looked around and steered. See `sample`.
+   */
   virtualStick: { x: number; y: number } | null;
 }
 
@@ -203,9 +208,6 @@ const SWALLOWED = new Set([
   "KeyX"
 ]);
 
-/** Radians of virtual-stick travel per pixel of mouse movement. */
-const MOUSE_STICK_SENSITIVITY = 0.0042;
-
 /**
  * Control scheme
  * ──────────────
@@ -242,6 +244,8 @@ export class InputManager {
    * cannot be handed to a flight-control law directly.
    */
   private readonly shaper = new ControlShaper();
+  /** 0..1 crossfade toward the manoeuvre law's faster stick profile. */
+  private directShape = 0;
   /** Smoothed throttle lever, so the engine is not commanded in steps either. */
   private throttleLever = 0;
 
@@ -252,9 +256,6 @@ export class InputManager {
   private locked = false;
 
   /** Mouse-flight virtual stick, held between frames while the mode is on. */
-  private mouseFlight = false;
-  private stickX = 0;
-  private stickY = 0;
   /**
    * True only while the primary button is held in mouse-flight mode.
    *
@@ -263,7 +264,6 @@ export class InputManager {
    * the nose with it — which is exactly what "the plane changes direction on a
    * touchpad lookaround" was.
    */
-  private steering = false;
   /** True only while a pointer button is held for a camera look-drag. */
   private looking = false;
   /** Reheat latch — Space toggles it rather than having to be held. */
@@ -316,24 +316,6 @@ export class InputManager {
     }
   }
 
-  /**
-   * Turn the mouse into a virtual stick rather than a free-look gimbal.
-   *
-   * Deliberately a mode rather than a modifier: a pointer that both flies the
-   * aircraft and pans the camera does neither predictably.
-   */
-  setMouseFlight(enabled: boolean): void {
-    if (this.mouseFlight === enabled) return;
-    this.mouseFlight = enabled;
-    this.steering = false;
-    this.recentreStick();
-  }
-
-  /** Snap the mouse-flight stick back to neutral. */
-  recentreStick(): void {
-    this.stickX = 0;
-    this.stickY = 0;
-  }
 
   /** Drop every held key and the stick state — pause, respawn, focus loss. */
   reset(): void {
@@ -370,15 +352,18 @@ export class InputManager {
       + (this.touchButtons.has("throttleUp") ? 1 : 0)
       + (this.touchButtons.has("throttleDown") ? -1 : 0);
 
-    if (this.mouseFlight) {
-      // The mouse *is* the stick: its offset from centre is the demand, so
-      // there is no relationship between pixels moved and rate commanded — only
-      // between where the hand is and how hard the aircraft is being asked to
-      // manoeuvre. That is the model a stick has, and the reason raw pointer
-      // deltas fed into angular acceleration always feel uncontrollable.
-      rawRoll += this.stickX;
-      rawPitch += -this.stickY;
-    }
+    // ── The mouse does not fly the aircraft ──────────────────────────────────
+    // There used to be a mouse-flight mode here in which dragging the pointer
+    // deflected a virtual stick. It is gone, deliberately and in every mode.
+    //
+    // The problem was not that it flew badly — it was that the *same gesture*
+    // both looked around and steered, so a player dragging to see where they
+    // were going rolled and pitched the aeroplane while doing it, and could not
+    // tell which of the two was happening. A camera control that silently
+    // commands the flight surfaces is not a control scheme, it is a bug the
+    // player has to work around. The mouse now moves the camera and nothing
+    // else; the aircraft is flown from the keyboard, a gamepad or the touch
+    // stick, all of which say what they do.
 
     // A gamepad, if one is plugged in, overrides nothing — it adds, so a player
     // can use both — but it does mark the frame analogue so the stick filter
@@ -393,16 +378,38 @@ export class InputManager {
     // A touch stick reports a continuous position too, so it gets the light
     // analogue filter rather than the heavy keyboard one.
     const touchDeflected = Math.abs(this.touchPitch) + Math.abs(this.touchRoll) > 0;
-    const analog = Boolean(pad?.active) || this.mouseFlight || touchDeflected;
+    const analog = Boolean(pad?.active) || touchDeflected;
 
     rawPitch = clamp(rawPitch);
     rawRoll = clamp(rawRoll);
     rawYaw = clamp(rawYaw);
 
+    // Sampled before the stick is shaped, because it changes *how* it is shaped.
+    // Shift is a held state, never a toggle: the manoeuvre law is somewhere the
+    // pilot goes for a manoeuvre and comes straight back from.
+    const directHeld =
+      this.has("ShiftLeft")
+      || this.has("ShiftRight")
+      || this.touchButtons.has("direct")
+      || (pad?.directLaw ?? false);
     if (dt !== undefined && dt > 0) {
-      const pitch = this.shaper.update("pitch", rawPitch, dt, analog);
-      const roll = this.shaper.update("roll", rawRoll, dt, analog);
-      const yaw = this.shaper.update("yaw", rawYaw, dt, analog);
+      // Ramped on the same ~0.15 s the control law engages over, so the stick
+      // and the law arrive together instead of one leading the other.
+      const step = dt / 0.15;
+      this.directShape = directHeld
+        ? Math.min(1, this.directShape + step)
+        : Math.max(0, this.directShape - step);
+    }
+
+    if (dt !== undefined && dt > 0) {
+      // The manoeuvre law gets a faster, less filtered virtual stick — see
+      // `DIRECT_KEYBOARD_SHAPE`. Driven by the same held signal that engages the
+      // law, so the stick quickens as the mode comes in rather than a frame
+      // before or after it.
+      const directShape = this.directShape;
+      const pitch = this.shaper.update("pitch", rawPitch, dt, analog, directShape);
+      const roll = this.shaper.update("roll", rawRoll, dt, analog, directShape);
+      const yaw = this.shaper.update("yaw", rawYaw, dt, analog, directShape);
       controls.pitch = pitch.command;
       controls.roll = roll.command;
       controls.yaw = yaw.command;
@@ -415,7 +422,7 @@ export class InputManager {
     }
     controls.raw = { pitch: rawPitch, roll: rawRoll, yaw: rawYaw };
     controls.analog = analog;
-    controls.virtualStick = this.mouseFlight ? { x: this.stickX, y: this.stickY } : null;
+    controls.virtualStick = null;
 
     // ── Reheat: latching, not held ──────────────────────────────────────────
     // Accelerating an F-22 from Mach 1 to Mach 2 takes the better part of a
@@ -463,11 +470,7 @@ export class InputManager {
     this.pitchTrim = clamp(this.pitchTrim);
     controls.pitchTrim = this.pitchTrim;
 
-    controls.directLaw =
-      this.has("ShiftLeft")
-      || this.has("ShiftRight")
-      || this.touchButtons.has("direct")
-      || (pad?.directLaw ?? false);
+    controls.directLaw = directHeld;
     controls.brake = this.has("KeyB") || (pad?.brake ?? false);
 
     controls.gearToggle = this.consume("KeyG") || this.consumeTouch("gear") || (pad?.gear ?? false);
@@ -484,7 +487,6 @@ export class InputManager {
     if (controls.resetRequest) {
       this.pitchTrim = 0;
       this.shaper.reset();
-      this.recentreStick();
       this.afterburnerLatched = false;
     }
 
@@ -593,9 +595,7 @@ export class InputManager {
     this.lookX = 0;
     this.lookY = 0;
     this.zoom = 0;
-    this.steering = false;
     this.looking = false;
-    this.recentreStick();
   };
 
   /**
@@ -615,19 +615,9 @@ export class InputManager {
    */
   private readonly onPointerDown = (event: PointerEvent): void => {
     if (!this.surface) return;
-    if (this.mouseFlight && event.button === 2) {
-      this.recentreStick();
-      return;
-    }
-    if (this.mouseFlight && event.button === 0) {
-      // Mouse-flight: the primary button flies the aircraft.
-      this.steering = true;
-    } else if (event.button === 0 || event.button === 2) {
-      // Otherwise it is a look-drag.
-      this.looking = true;
-    } else {
-      return;
-    }
+    // Either button drags the view. Nothing here touches the flight controls.
+    if (event.button !== 0 && event.button !== 2) return;
+    this.looking = true;
     if (document.pointerLockElement === this.surface) return;
     // Rejects outright in an embedded frame that has not been granted the
     // feature. An unhandled rejection on every click is noise that buries real
@@ -646,17 +636,11 @@ export class InputManager {
         document.exitPointerLock();
       }
     }
-    if (event.button !== 0 || !this.steering) return;
-    // Let go and the aircraft stops being flown: the stick returns to neutral so
-    // it does not hold whatever bank it was last given.
-    this.steering = false;
-    this.recentreStick();
   };
 
   private readonly onContextMenu = (event: Event): void => {
-    // Right-click is the stick recentre; a context menu over the canvas would
-    // steal it and leave the aircraft holding whatever it was last commanded.
-    if (this.mouseFlight) event.preventDefault();
+    // Right-drag pans the view, so the context menu must not interrupt it.
+    event.preventDefault();
   };
 
   private readonly onPointerLockChange = (): void => {
@@ -665,28 +649,13 @@ export class InputManager {
       this.lookX = 0;
       this.lookY = 0;
       this.looking = false;
-      // Releasing the pointer ends any steering hold cleanly.
-      if (this.steering) {
-        this.steering = false;
-        this.recentreStick();
-      }
     }
   };
 
   private readonly onPointerMove = (event: MouseEvent): void => {
     if (!this.locked) return;
-    if (this.mouseFlight) {
-      // In mouse-flight mode the pointer flies the aircraft *only* while the
-      // primary button is held. Without LMB, idle touchpad / mouse movement
-      // produces no effect at all — no camera orbit, no steering — so a laptop
-      // player is never surprised by the view or nose drifting on its own.
-      if (this.steering) {
-        this.stickX = clamp(this.stickX + event.movementX * MOUSE_STICK_SENSITIVITY);
-        this.stickY = clamp(this.stickY + event.movementY * MOUSE_STICK_SENSITIVITY);
-      }
-      return;
-    }
-    // Camera free-look, but only while a button is actually held down.
+    // Camera free-look, but only while a button is actually held down. Idle
+    // pointer movement moves nothing at all.
     if (!this.looking) return;
     this.lookX += event.movementX;
     this.lookY += event.movementY;

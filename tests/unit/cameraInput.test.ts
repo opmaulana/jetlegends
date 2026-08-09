@@ -152,3 +152,39 @@ describe("camera input", () => {
     expect(onScreen.y).toBeCloseTo(0, 5);
   });
 });
+
+/**
+ * The mouse moves the camera. It does not fly the aeroplane.
+ *
+ * There used to be a mouse-flight mode in which holding the left button turned
+ * the pointer into a virtual stick. The problem was never that it flew badly —
+ * it was that the *same gesture* both looked around and steered, so dragging to
+ * see where you were going silently rolled and pitched the aircraft, and there
+ * was no way to tell which was happening. These pin the guarantee that no
+ * pointer gesture can reach a control surface by any route.
+ */
+describe("the pointer never reaches the flight controls", () => {
+  it("keeps every wheel gesture on the camera", () => {
+    for (const [dx, dy, mode, pinch] of [
+      [0, 120, 0, false],
+      [40, -30, 0, false],
+      [0, 3, 1, false],
+      [0, -2, 0, true]
+    ] as Array<[number, number, number, boolean]>) {
+      const gesture = resolveWheelCameraInput(dx, dy, mode, pinch);
+      // A scroll changes how far away the shot sits, and nothing else — no
+      // orbit, and above all no control demand.
+      expect(gesture.lookX).toBe(0);
+      expect(gesture.lookY).toBe(0);
+      expect(gesture.zoom).toBe(dy);
+    }
+  });
+
+  it("derives attitude from the keyboard alone", () => {
+    // With no keys held there is no demand, whatever the pointer is doing:
+    // the attitude resolver has no pointer input to be influenced by, which is
+    // the structural version of the guarantee.
+    expect(resolveKeyboardAttitude(new Set())).toEqual({ pitch: 0, roll: 0, yaw: 0 });
+    expect(resolveKeyboardThrottle(new Set())).toBe(0);
+  });
+});

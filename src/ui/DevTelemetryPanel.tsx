@@ -129,6 +129,25 @@ export function DevTelemetryPanel(): JSX.Element | null {
               label="elev / ail / rud"
               value={`${axis(telemetry.elevator)} ${axis(telemetry.aileron)} ${axis(telemetry.rudder)}`}
             />
+            <Row
+              label="SAS p / r / y"
+              value={`${axis(telemetry.sasPitch)} ${axis(telemetry.sasRoll)} ${axis(telemetry.sasYaw)}`}
+            />
+            <Row label="direct blend" value={telemetry.directBlend.toFixed(2)} />
+            <Row label="TV share" value={telemetry.thrustVectorShare.toFixed(2)} />
+            <Row
+              label="stab L / R"
+              value={`${axis(telemetry.effectors.stabilatorLeft)} ${axis(telemetry.effectors.stabilatorRight)}`}
+            />
+            <Row
+              label="flaperon L / R"
+              value={`${axis(telemetry.effectors.flaperonLeft)} ${axis(telemetry.effectors.flaperonRight)}`}
+            />
+            <Row
+              label="rudder L / R"
+              value={`${axis(telemetry.effectors.rudderLeft)} ${axis(telemetry.effectors.rudderRight)}`}
+            />
+            <Row label="nozzle pitch" value={axis(telemetry.effectors.nozzlePitch)} />
             <Row label="auto-trim" value={axis(telemetry.autoTrim)} />
             <Row
               label="prot α / G / bank"

@@ -399,3 +399,92 @@ describe("exhaust soot across a floating-origin rebase", () => {
     smoke.dispose();
   });
 });
+
+/**
+ * The manoeuvre-law camera.
+ *
+ * Direct Law lifts the roll-rate and alpha caps, and the rates it reaches are
+ * several times what the chase camera was tuned against. Every adaptive term in
+ * `updateChase` used to saturate well before the airframe did — and past
+ * saturation the camera stops adapting while the aircraft keeps accelerating,
+ * which is what read as the render shaking during stunts.
+ *
+ * These are presentational guarantees only. Nothing here touches the flight
+ * model, and the same manoeuvre is flown whether the camera is watching or not.
+ */
+describe("direct-law camera compensation", () => {
+  /** Spin the airframe at a fixed body rate and report how far the shot rolled. */
+  function rollWorld(rateRadPerSec: number, maneuverBlend: number): number {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    (aircraft.state as { angularVelocity?: THREE.Vector3 }).angularVelocity =
+      new THREE.Vector3(0, 0, -rateRadPerSec);
+    controller.setManeuverBlend(maneuverBlend);
+
+    const dt = 1 / 60;
+    let bank = 0;
+    // Settle, so the measurement is of the roll and not of the camera arriving.
+    for (let i = 0; i < 30; i += 1) controller.update(aircraft, dt);
+
+    const startUp = view.up.clone();
+    for (let i = 0; i < 60; i += 1) {
+      bank += rateRadPerSec * dt;
+      aircraft.setAttitude(bank, 0);
+      controller.update(aircraft, dt);
+    }
+    return startUp.angleTo(view.up);
+  }
+
+  it("spins the horizon less under the manoeuvre law than under normal law", () => {
+    // A Direct-law rolling pull. The airframe rolls exactly the same amount in
+    // both cases; what differs is how much of it the camera adopts.
+    const normal = rollWorld(6, 0);
+    const maneuver = rollWorld(6, 1);
+    expect(maneuver).toBeLessThan(normal);
+  });
+
+  it("keeps adapting at post-stall rates instead of saturating", () => {
+    // The failure this fixes: past ~3.3 rad/s the aggressiveness term pinned at
+    // 1 and every downstream term froze, so 4 rad/s and 12 rad/s were treated
+    // identically. With the wider scale the camera goes on softening.
+    const fast = rollWorld(5, 1);
+    const violent = rollWorld(12, 1);
+    // Four times the aircraft's roll must not cost four times the world's.
+    expect(violent).toBeLessThan(fast * 3);
+  });
+
+  it("still frames the aircraft — a softer chase, never a lost one", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    (aircraft.state as { angularVelocity?: THREE.Vector3 }).angularVelocity =
+      new THREE.Vector3(0, 0, -12);
+    controller.setManeuverBlend(1);
+
+    const dt = 1 / 60;
+    let bank = 0;
+    let worstDistance = 0;
+    for (let i = 0; i < 240; i += 1) {
+      bank += 12 * dt;
+      aircraft.setAttitude(bank, 0);
+      controller.update(aircraft, dt);
+      worstDistance = Math.max(worstDistance, view.position.distanceTo(aircraft.position));
+      expect(Number.isFinite(view.position.lengthSq())).toBe(true);
+    }
+    // Loosening the attitude tracking must not let the shot drift away: the
+    // camera is carried by the aircraft, so distance is bounded by the framing.
+    expect(worstDistance).toBeLessThan(aircraft.visualSpan * 8);
+  });
+
+  it("ignores a nonsense blend rather than propagating it", () => {
+    const view = camera();
+    const controller = new CameraController(view);
+    controller.setManeuverBlend(Number.NaN);
+    controller.setManeuverBlend(4);
+    controller.setManeuverBlend(-2);
+    const aircraft = makeAircraft();
+    controller.update(aircraft, 1 / 60);
+    expect(Number.isFinite(view.position.lengthSq())).toBe(true);
+  });
+});

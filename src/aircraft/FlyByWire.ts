@@ -2,6 +2,32 @@ import * as THREE from "three";
 import type { AirframeModel } from "./AeroModel";
 import type { ControlDeflection } from "./Aerodynamics";
 import { approach } from "../utils/smoothing";
+import {
+  DIRECT_SAS,
+  NORMAL_SAS,
+  StabilityAugmentation,
+  blendAuthority,
+  type SasAuthority,
+  type SasOutput
+} from "./control/StabilityAugmentation";
+import {
+  allocate,
+  deflectionFromEffectors,
+  thrustVectorShare,
+  type ControlDemand
+} from "./control/ControlAllocator";
+import {
+  createEffectorState,
+  resetEffectors,
+  stepEffectors,
+  type EffectorState
+} from "./control/EffectorDynamics";
+import {
+  DirectLawBlend,
+  departureExtent,
+  directManeuverLaw
+} from "./control/DirectManeuverLaw";
+import { dynamicPressureRatio } from "./control/ControlAuthority";
 
 /**
  * The assist layer between the player's stick and the control surfaces.
@@ -59,8 +85,22 @@ export interface FlyByWireInput {
   pitchTrim: number;
   roll: number;
   yaw: number;
-  /** Which control law owns the surfaces this frame. */
+  /**
+   * The law the player selected: Assisted or Realistic.
+   *
+   * `"direct"` remains accepted for the development/debug path that pins the
+   * aircraft into the manoeuvre law permanently, but it is no longer reachable
+   * from gameplay — Shift is the only way in. See `directDemand`.
+   */
   law: ControlLawMode;
+  /**
+   * True while the pilot is *holding* the manoeuvre-law control.
+   *
+   * A held state, not a toggle. Direct Law is somewhere you go for a manoeuvre
+   * and come back from, and making it a mode you can leave the aircraft parked
+   * in is how you get a player wondering why their fighter will not fly straight.
+   */
+  directDemand: boolean;
   /**
    * Keep the aircraft inside its attitude envelope.
    *
@@ -98,6 +138,8 @@ export interface FlyByWireSense {
   /** Sideslip angle, radians, positive with the relative wind from the right. */
   beta: number;
   airspeed: number;
+  /** Flight Mach number — the authority schedule stiffens past the drag rise. */
+  mach: number;
   /** True while any wheel is on the ground. */
   onGround: boolean;
   /** Landing configuration — softens the protections for the flare. */
@@ -132,6 +174,24 @@ export interface ControlTelemetry {
   bankProtection: number;
   /** 0..1 how hard the departure-recovery layer is currently intervening. */
   departure: number;
+  /**
+   * Surface travel the stability augmentation is contributing, per axis.
+   *
+   * Separated from `elevator`/`aileron`/`rudder` — which are the totals actually
+   * sent to the surfaces — because the whole point of splitting augmentation out
+   * of the control law is being able to see how much of the aircraft's composure
+   * is the computer's doing. On the F-22 in Normal Law this is not a rounding
+   * error; it is what is holding the aeroplane up.
+   */
+  sasPitch: number;
+  sasRoll: number;
+  sasYaw: number;
+  /** 0 = pure normal law, 1 = pure manoeuvre law. */
+  directBlend: number;
+  /** Where the surfaces actually are, after rate limiting. */
+  effectors: Readonly<EffectorState>;
+  /** Share of the pitch axis currently carried by the nozzles, 0..1. */
+  thrustVectorShare: number;
 }
 
 /**
@@ -234,6 +294,15 @@ const BANK_WASHOUT = 0.7;
  */
 const ROLL_BRAKE = 12;
 /**
+ * Fastest the *commanded* roll rate may change, rad/s².
+ *
+ * Not a limit on the aircraft — a limit on the signal. Chosen a little above the
+ * roll acceleration the airframe can actually produce, so it smooths the
+ * protection's braking curve without ever becoming the thing that decides how
+ * quickly the aeroplane rolls.
+ */
+const ROLL_COMMAND_SLEW = 14;
+/**
  * C* crossover speed, m/s.
  *
  * Below this the pitch-rate term dominates the blend, above it the load-factor
@@ -272,6 +341,33 @@ const GROUND_ROTATE_ATTITUDE = 0.19;
  */
 const AUTO_TRIM_LIMIT = 0.18;
 
+/** Augmentation stood down — at a standstill, where its loops mean nothing. */
+const ZERO_SAS: Readonly<SasOutput> = { pitch: 0, roll: 0, yaw: 0 };
+
+/**
+ * How much of the augmentation is switched in at a given airspeed.
+ *
+ * Zero while taxiing and full well before rotation speed. The surfaces have
+ * almost no authority at the bottom of this range anyway, so the fade costs
+ * nothing; what it buys is that the stabiliser is never closing loops on flow
+ * angles measured in air that is barely moving past the aircraft.
+ */
+function airspeedFade(airspeed: number): number {
+  return THREE.MathUtils.smoothstep(airspeed, 12, 45);
+}
+
+/** Scale every term of an authority profile by one common factor. */
+function scaleAuthority(authority: SasAuthority, scale: number): SasAuthority {
+  if (scale >= 1) return authority;
+  return {
+    pitchStability: authority.pitchStability * scale,
+    pitchDamping: authority.pitchDamping * scale,
+    rollDamping: authority.rollDamping * scale,
+    yawDamping: authority.yawDamping * scale,
+    betaDamping: authority.betaDamping * scale
+  };
+}
+
 export class FlyByWire {
   /**
    * The bank the pilot has left the aircraft in, radians.
@@ -294,6 +390,8 @@ export class FlyByWire {
    * law. Reset the instant the stick eases, so the next tap is protected again.
    */
   private rollHoldTime = 0;
+  /** Previous frame's commanded roll rate, for the slew limit. */
+  private lastRollRateCommand = 0;
   /**
    * False until the reference has been synchronised to the airframe once.
    *
@@ -329,8 +427,33 @@ export class FlyByWire {
     alphaProtection: 0,
     gProtection: 0,
     bankProtection: 0,
-    departure: 0
+    departure: 0,
+    sasPitch: 0,
+    sasRoll: 0,
+    sasYaw: 0,
+    directBlend: 0,
+    effectors: createEffectorState(),
+    thrustVectorShare: 0
   };
+
+  /** The crossfade between the normal law and the manoeuvre law. */
+  private readonly directBlend = new DirectLawBlend();
+  /** Where the surfaces actually are; advanced at their real hinge rates. */
+  private readonly effectors = createEffectorState();
+  /** Where the allocator would like them to be. */
+  private readonly effectorCommand = createEffectorState();
+  /** Reused per frame so the control path allocates nothing while flying. */
+  private readonly demandScratch: ControlDemand = { pitch: 0, roll: 0, yaw: 0 };
+  private readonly directDemandScratch: ControlDemand = { pitch: 0, roll: 0, yaw: 0 };
+
+  /**
+   * The inner stabilising loop, running underneath whichever law owns the stick.
+   *
+   * Always present, never at the same authority: Normal Law flies behind full
+   * augmentation and meets a conventionally stable aeroplane, Direct Law keeps
+   * barely a third of it and meets the real one.
+   */
+  private readonly sas = new StabilityAugmentation();
 
   /** Live controller state, for the development telemetry panel and tests. */
   get telemetry(): Readonly<ControlTelemetry> {
@@ -343,6 +466,27 @@ export class FlyByWire {
     this.autoTrim = 0;
     this.departure = 0;
     this.rollHoldTime = 0;
+    this.lastRollRateCommand = 0;
+    this.sas.reset();
+    this.directBlend.reset();
+    resetEffectors(this.effectors);
+    resetEffectors(this.effectorCommand);
+    this.state.sasPitch = 0;
+    this.state.sasRoll = 0;
+    this.state.sasYaw = 0;
+    this.state.directBlend = 0;
+    this.state.thrustVectorShare = 0;
+  }
+
+  /**
+   * Where the surfaces are right now.
+   *
+   * Exposed so the visual model can be driven by the same effector state the
+   * physics is using, rather than by a second, independent guess at what the
+   * aircraft's control surfaces are doing.
+   */
+  get effectorState(): Readonly<EffectorState> {
+    return this.effectors;
   }
 
   /**
@@ -368,52 +512,69 @@ export class FlyByWire {
     this.state.alpha = sense.alpha;
     this.state.beta = sense.beta;
 
-    if (input.law === "direct") {
-      // ── Direct law: unprotected, but not violent ────────────────────────────
-      // The old direct law was a raw surface passthrough — full stick was full
-      // deflection at any speed, so a flick of aileron at 400 kt commanded a
-      // ~200°/s snap the pilot could neither meter nor stop. A real F-22 has no
-      // mechanical reversion; even its most manual mode is still fly-by-wire,
-      // where control power falls with dynamic pressure and a rate damper keeps
-      // the axes from running away. So this keeps the *protections* off — no
-      // bank, g, alpha or attitude limit, so loops, full rolls and the Cobra are
-      // all still available — while scheduling authority with airspeed and
-      // adding a light damper, which is what turns "violent and uncontrollable"
-      // into "manual and demanding". Low-speed authority stays near full, so the
-      // high-alpha handling the direct law exists for is untouched.
-      const speedRatio = THREE.MathUtils.clamp(
-        sense.airspeed / Math.max(40, airframe.stallSpeed * 5),
-        0,
-        1
-      );
-      const q = speedRatio * speedRatio;
-      const rollAuthority = THREE.MathUtils.lerp(1, 0.4, q);
-      const pitchAuthority = THREE.MathUtils.lerp(1, 0.62, q);
-      // Deliberately far lighter than the assisted rate loops: enough that a
-      // commanded rate settles instead of accelerating without bound, not so
-      // much that it flattens the response into normal law. Pitch is left
-      // undamped so the Cobra's aft-stick snap still departs cleanly.
-      const rollDamp = sense.rollRate * 0.09;
-      const yawDamp = sense.yawRate * 0.06;
-      controls.elevator = THREE.MathUtils.clamp(
-        (input.pitch + input.pitchTrim) * pitchAuthority,
-        -1,
-        1
-      );
-      controls.aileron = THREE.MathUtils.clamp(input.roll * rollAuthority - rollDamp, -1, 1);
-      controls.rudder = THREE.MathUtils.clamp(input.yaw * rollAuthority - yawDamp, -1, 1);
-      // Keep the reference under the aircraft, so handing control back to an
-      // assisted law holds the attitude it is actually in rather than snapping
-      // to a stale one.
-      this.bankReference = sense.bank;
-      this.hasReference = true;
-      this.autoTrim = 0;
-      this.departure = 0;
-      this.publish(controls, 0, 0, 0, 0, 0, 1);
-      return;
-    }
+    // The augmentation runs before either law and is added to whatever the law
+    // commands, rather than being one of the things the law computes.
+    //
+    // It is *not* gated on weight-on-wheels. A relaxed-stability aircraft is
+    // unflyable without its stabiliser and the real one does not switch off at
+    // rotation; gating it there let the divergent airframe rotate itself off the
+    // runway twenty knots early, because with the augmentation absent a nose-up
+    // alpha produced more nose-up rather than less. What the low-speed end
+    // actually needs is a fade, not a switch: taxiing, the flow angles the loops
+    // close on barely exist, and by rotation speed the augmentation is fully in.
+    // ── The Normal ⇄ Direct crossfade ────────────────────────────────────────
+    // Not a branch. Both laws are evaluated every frame and their outputs are
+    // interpolated, because everything that differs between them is a quantity:
+    // augmentation authority, surface authority, and how much of each protection
+    // survives. Switching between two code paths on one frame puts a step into
+    // the surface command, and a step into the surface command is a torque
+    // impulse — the aircraft twitches at the moment Shift goes down, which reads
+    // as the game glitching rather than the pilot taking control.
+    //
+    // It also gives the release for free. As the blend decays the protections
+    // fade *in* progressively from wherever the aircraft actually is, so Normal
+    // Law reacquires a departed aeroplane instead of snapping it: at 110° alpha
+    // the alpha limiter arrives gradually rather than immediately demanding 25°.
+    const directDemand = input.law === "direct" || input.directDemand;
+    const baseLaw: ControlLawMode = input.law === "direct" ? "realistic" : input.law;
+    const rateMagnitude = Math.hypot(sense.rollRate, sense.yawRate, sense.pitchRate);
+    const blend = this.directBlend.update(
+      directDemand,
+      departureExtent(sense.alpha, sense.beta, rateMagnitude, airframe),
+      dt
+    );
+    this.state.directBlend = blend;
+    this.state.law = blend > 0.5 ? "direct" : baseLaw;
 
-    const gains = gainsForLaw(input.law);
+    const sasFade = airspeedFade(sense.airspeed);
+    const sas = sasFade <= 0
+      ? ZERO_SAS
+      : this.sas.compute(
+        {
+          alpha: sense.alpha,
+          beta: sense.beta,
+          pitchRate: sense.pitchRate,
+          rollRate: sense.rollRate,
+          yawRate: sense.yawRate,
+          airspeed: sense.airspeed
+        },
+        airframe,
+        scaleAuthority(blendAuthority(NORMAL_SAS, DIRECT_SAS, blend), sasFade)
+      );
+    this.state.sasPitch = sas.pitch;
+    this.state.sasRoll = sas.roll;
+    this.state.sasYaw = sas.yaw;
+
+    // The manoeuvre law's demands, always computed — at blend 0 they cost three
+    // multiplications and are discarded.
+    const direct = directManeuverLaw(
+      { pitch: input.pitch, roll: input.roll, yaw: input.yaw, pitchTrim: input.pitchTrim },
+      { airspeed: sense.airspeed, mach: sense.mach, alpha: sense.alpha },
+      airframe,
+      this.directDemandScratch
+    );
+
+    const gains = gainsForLaw(baseLaw);
     const speedRatio = THREE.MathUtils.clamp(
       sense.airspeed / Math.max(40, airframe.stallSpeed * 5),
       0,
@@ -435,29 +596,93 @@ export class FlyByWire {
     // rates or fake velocity — it flies the recovery a pilot would, by unloading
     // alpha, damping the rotation and using rudder rather than aileron while
     // the wing is separated.
-    const severity = this.departure;
+    // Scaled by how much of the normal law is currently in charge. Holding Shift
+    // through a bad manoeuvre has to mean the aircraft can genuinely depart,
+    // spin, lose its energy and hit the ground — that is the price of the whole
+    // envelope, and an automatic recovery running underneath would quietly make
+    // Direct Law safe.
+    const severity = this.departure * (1 - blend);
+    let normalPitch: number;
+    let normalRoll: number;
+    let normalYaw: number;
     if (severity > 0.001) {
       const unload = THREE.MathUtils.clamp(-0.4 - sense.pitchRate * 0.55, -1, 0.1);
       const dampRoll = THREE.MathUtils.clamp(-sense.rollRate * 0.22, -0.5, 0.5);
       const antiSpin = THREE.MathUtils.clamp(-sense.yawRate * 0.7 + sense.beta * 0.5, -1, 1);
-      controls.elevator = THREE.MathUtils.lerp(pitch.elevator, unload, severity);
-      controls.aileron = THREE.MathUtils.lerp(roll.aileron, dampRoll, severity);
-      controls.rudder = THREE.MathUtils.lerp(yaw, antiSpin, severity);
+      normalPitch = THREE.MathUtils.lerp(pitch.elevator, unload, severity);
+      normalRoll = THREE.MathUtils.lerp(roll.aileron, dampRoll, severity);
+      normalYaw = THREE.MathUtils.lerp(yaw, antiSpin, severity);
     } else {
-      controls.elevator = pitch.elevator;
-      controls.aileron = roll.aileron;
-      controls.rudder = yaw;
+      normalPitch = pitch.elevator;
+      normalRoll = roll.aileron;
+      normalYaw = yaw;
     }
+
+    // ── Blend, augment, allocate ─────────────────────────────────────────────
+    // The two laws' outputs are in the same units — share of full travel per
+    // axis — so interpolating them is meaningful rather than a category error.
+    // Augmentation is added afterwards, because it is an inner loop that runs
+    // underneath whichever law happens to own the stick.
+    const demand = this.demandScratch;
+    demand.pitch = THREE.MathUtils.clamp(
+      THREE.MathUtils.lerp(normalPitch, direct.pitch, blend) + sas.pitch,
+      -1,
+      1
+    );
+    demand.roll = THREE.MathUtils.clamp(
+      THREE.MathUtils.lerp(normalRoll, direct.roll, blend) + sas.roll,
+      -1,
+      1
+    );
+    demand.yaw = THREE.MathUtils.clamp(
+      THREE.MathUtils.lerp(normalYaw, direct.yaw, blend) + sas.yaw,
+      -1,
+      1
+    );
+
+    this.allocateToSurfaces(demand, sense, airframe, controls, dt);
 
     this.publish(
       controls,
       roll.rateCommand,
       pitch.demand,
       pitch.cStar,
-      pitch.alphaProtection,
-      pitch.gProtection,
-      roll.bankProtection
+      pitch.alphaProtection * (1 - blend),
+      pitch.gProtection * (1 - blend),
+      1 - (1 - roll.bankProtection) * (1 - blend)
     );
+  }
+
+  /**
+   * Demands → surfaces → what the aerodynamics actually see.
+   *
+   * Three steps, and the order is the point. The allocator decides which
+   * surfaces would produce the demanded moments and how much thrust vectoring to
+   * fold in; the actuators then move toward that at their real hinge rates; and
+   * only then are the deflections read back for the aero model. So the
+   * coefficients are driven by where the surfaces *are*, not by what the control
+   * law wished for — a saturated stabilator genuinely costs pitch authority,
+   * and a step command cannot arrive at the airframe as a step.
+   */
+  private allocateToSurfaces(
+    demand: ControlDemand,
+    sense: FlyByWireSense,
+    airframe: AirframeModel,
+    controls: ControlDeflection,
+    dt: number
+  ): void {
+    const flow = {
+      alpha: sense.alpha,
+      dynamicPressureRatio: dynamicPressureRatio(sense.airspeed, airframe)
+    };
+    this.state.thrustVectorShare = thrustVectorShare(flow, airframe);
+    allocate(demand, flow, airframe, this.effectorCommand);
+    stepEffectors(this.effectors, this.effectorCommand, dt);
+
+    const deflection = deflectionFromEffectors(this.effectors);
+    controls.elevator = deflection.elevator;
+    controls.aileron = deflection.aileron;
+    controls.rudder = deflection.rudder;
   }
 
   private publish(
@@ -481,6 +706,7 @@ export class FlyByWire {
     this.state.gProtection = gProtection;
     this.state.bankProtection = 1 - bankAllowance;
     this.state.departure = this.departure;
+    this.state.effectors = this.effectors;
   }
 
   /**
@@ -537,15 +763,17 @@ export class FlyByWire {
     const magnitude = Math.abs(stick);
     const bank = sense.bank;
 
-    // ── Tap versus hold ───────────────────────────────────────────────────────
-    // Near-full deflection held for longer than a tap unlocks a full aileron
-    // roll even with the protection on. A brief nudge never reaches the
-    // threshold, so it stays a gentle, bank-limited correction; holding the key
-    // rolls the aircraft continuously all the way round. The aircraft has to be
-    // flying for it — on the runway this is nose-wheel territory, not aerobatics.
-    const held = magnitude > 0.82 && !sense.onGround;
-    this.rollHoldTime = held ? this.rollHoldTime + dt : 0;
-    const aerobatic = THREE.MathUtils.smoothstep(this.rollHoldTime, 0.3, 0.85);
+    // ── No aerobatic unlock ───────────────────────────────────────────────────
+    // A held roll key used to lift the bank cap after about a second, so that
+    // aerobatics were reachable without leaving the assisted law. That was the
+    // right answer when Normal Law was the only law a player could reach; it is
+    // the wrong one now. Shift is the single entrance to the whole envelope, and
+    // a protected law that quietly stops protecting you if you lean on the key
+    // long enough offers neither the safety a beginner needs nor the honesty an
+    // experienced pilot does. Hold the key in Normal Law and the aircraft banks
+    // and stays there; hold Shift as well and it rolls.
+    this.rollHoldTime = 0;
+    const aerobatic = 0;
 
     // Bank protection as a braking curve: the fastest roll rate that can still
     // be arrested in the bank remaining. Rolling *away* from the limit is never
@@ -610,6 +838,31 @@ export class FlyByWire {
       // does not fight the very rotation the held key is asking for.
       rateCommand -= (1 - aerobatic) * Math.sign(bank) * Math.min(excess * 1.6, 1.2);
     }
+
+    // ── Slew-limit the commanded rate ─────────────────────────────────────────
+    // The bank protection is a braking curve, `√(2·a·margin)`, whose derivative
+    // grows without bound as the margin closes: arriving at the limit quickly,
+    // the commanded rate can collapse by most of its value inside one frame.
+    // That is the hard stop the curve exists to avoid, reintroduced at the very
+    // last moment — and it was previously masked by the aerobatic unlock holding
+    // the command up.
+    //
+    // A commanded rate is an internal signal, and there is no reason for it ever
+    // to be discontinuous. Limiting how fast it may change makes the protection
+    // smooth at the limit as well as away from it.
+    // Scoped to the deflected case only. With the stick centred the loop is a
+    // bank hold, and its command is already smooth and small; limiting it there
+    // as well simply delays the roll stopping, which overshoots the bank the
+    // pilot was aiming for and then wanders away from it.
+    if (magnitude > STICK_DEADBAND) {
+      const slew = ROLL_COMMAND_SLEW * dt;
+      rateCommand = THREE.MathUtils.clamp(
+        rateCommand,
+        this.lastRollRateCommand - slew,
+        this.lastRollRateCommand + slew
+      );
+    }
+    this.lastRollRateCommand = rateCommand;
 
     // Model-based feed-forward: the aileron deflection this airframe actually
     // needs to *sustain* the commanded rate, from its own roll-damping

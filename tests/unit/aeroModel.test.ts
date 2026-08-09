@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import { buildAirframe } from "../../src/aircraft/AeroModel";
 import { aeroCoefficients, availableThrust, liftCoefficient } from "../../src/aircraft/Aerodynamics";
+import { surfaceEffectiveness } from "../../src/aircraft/control/ControlAllocator";
 import { FixedStepClock, integrateStep } from "../../src/aircraft/FlightIntegrator";
 import { getAircraftById } from "../../src/data/aircraft";
 import { aircraft } from "../../src/data/aircraft";
@@ -56,10 +57,42 @@ describe("airframe derivation", () => {
 describe("lift curve", () => {
   const airframe = buildAirframe(fighter);
 
-  it("is linear below the stall", () => {
+  it("is very nearly linear at small alpha, where the vortices have not formed", () => {
     const a = liftCoefficient(0.05, airframe, 0);
     const b = liftCoefficient(0.10, airframe, 0);
     const c = liftCoefficient(0.15, airframe, 0);
+    // Not exactly linear any more, and deliberately so — see below. Near the
+    // cruise the vortex term is a fraction of a percent of the total, which is
+    // what "the linear region" actually means on a wing like this.
+    expect(b - a).toBeCloseTo(c - b, 2);
+  });
+
+  it("adds vortex lift non-linearly as alpha builds", () => {
+    // A swept, sharp-edged fighter planform rolls the flow up into stable
+    // leading-edge vortices well before the stall, and the lift they contribute
+    // grows as sin²α. So the lift curve *steepens* with alpha rather than
+    // holding a constant slope — which is why this wing is still working at
+    // angles where a straight one has let go.
+    // Sampled as fractions of this airframe's own stall angle, so the high
+    // sample stays on the attached branch rather than falling off the back of
+    // the lift curve — where the slope is negative for reasons that have
+    // nothing to do with vortices.
+    const stall = airframe.stallAlpha;
+    const step = stall * 0.12;
+    const lowSlope =
+      liftCoefficient(stall * 0.2 + step, airframe, 0) - liftCoefficient(stall * 0.2, airframe, 0);
+    const highSlope =
+      liftCoefficient(stall * 0.85, airframe, 0) - liftCoefficient(stall * 0.85 - step, airframe, 0);
+    expect(highSlope).toBeGreaterThan(lowSlope);
+  });
+
+  it("gives an airliner no vortex lift at all", () => {
+    // Its wing is not doing anything of the kind.
+    const wing = buildAirframe(airliner);
+    expect(wing.vortexLift).toBe(0);
+    const a = liftCoefficient(0.05, wing, 0);
+    const b = liftCoefficient(0.10, wing, 0);
+    const c = liftCoefficient(0.15, wing, 0);
     expect(b - a).toBeCloseTo(c - b, 6);
   });
 
@@ -110,10 +143,31 @@ describe("stability derivatives", () => {
   });
 
   it("loses control authority past the stall", () => {
-    const commanded = { ...neutralControls, aileron: 1 };
-    const attached = aeroCoefficients(0.1, 0, 0, 0, 0, 0.3, airframe, commanded);
-    const departed = aeroCoefficients(airframe.stallAlpha + 0.2, 0, 0, 0, 0, 0.3, airframe, commanded);
-    expect(Math.abs(departed.croll)).toBeLessThan(Math.abs(attached.croll));
+    // The fade lives in the allocator now, not in the coefficient set. It used
+    // to be one shared `wingAttachment` number applied here, which forced the
+    // flaperons, the stabilators and the rudders to lose effectiveness at
+    // identical rates despite sitting in completely different flow — and so
+    // deleted high-alpha yaw control at the same instant as roll control instead
+    // of letting it outlast it. `aeroCoefficients` is now linear in the
+    // deflections it is handed, and the deflections arriving have already been
+    // scaled per surface group.
+    const attached = surfaceEffectiveness(0.1, airframe);
+    const departed = surfaceEffectiveness(airframe.stallAlpha + 0.2, airframe);
+
+    expect(departed.flaperon).toBeLessThan(attached.flaperon);
+    expect(departed.stabilator).toBeLessThan(attached.stabilator);
+    expect(departed.rudder).toBeLessThan(attached.rudder);
+  });
+
+  it("keeps the rudders working after the wing has stopped", () => {
+    // The ordering that makes post-stall flying possible: the flaperons are on
+    // the separated wing and go first, the stabilators are partly in its wake,
+    // and the canted rudders are outboard in clean air and outlast both. This is
+    // what allows a departed aircraft to be pointed in yaw when it can no longer
+    // be rolled.
+    const departed = surfaceEffectiveness(airframe.stallAlpha + 0.3, airframe);
+    expect(departed.rudder).toBeGreaterThan(departed.stabilator);
+    expect(departed.stabilator).toBeGreaterThan(departed.flaperon);
   });
 });
 

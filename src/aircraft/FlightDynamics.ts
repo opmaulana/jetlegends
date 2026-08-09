@@ -478,8 +478,11 @@ export class FlightDynamics {
         roll: input.roll,
         yaw: input.yaw,
         // Shift is a momentary Direct-law override on top of whichever law the
-        // player selected, so it works from Assisted and Realistic alike.
-        law: input.directLaw ? "direct" : config.law,
+        // player selected, so it works from Assisted and Realistic alike. It is
+        // passed as a *held demand* rather than by swapping the law, so the
+        // controller can crossfade between the two instead of switching.
+        law: config.law,
+        directDemand: input.directLaw,
         envelopeProtection: config.envelopeProtection
       },
       {
@@ -493,6 +496,7 @@ export class FlightDynamics {
         bank,
         pitchAttitude: Math.asin(THREE.MathUtils.clamp(this.forward.y, -1, 1)),
         airspeed,
+        mach: state.mach,
         onGround: state.landed,
         gearDown: state.gearDown,
         groundHeadingError: this.groundHeadingReference === null
@@ -554,11 +558,20 @@ export class FlightDynamics {
     this.stepForces.force.addScaledVector(this.forward, thrust);
     if (airframe.thrustVectorDegrees > 0) {
       // The F119 nozzles vector ±20° in pitch and are integrated into the
-      // flight-control system. Model the aft force couple as a pitch moment;
-      // unlike an artificial rate command, authority still follows actual
-      // throttle, density and spool state and remains useful at low airspeed.
+      // flight-control system.
+      //
+      // Driven by the nozzle's own effector position, not by the elevator. That
+      // distinction is the whole point of the allocator: previously the nozzles
+      // simply mirrored the tails, so thrust vectoring added a fixed fraction of
+      // pitch power everywhere and contributed *least* where it matters most. Now
+      // the allocator hands the nozzles a rising share of the pitch axis as
+      // dynamic pressure collapses and the tails stall out, and the nozzle moves
+      // at its own — comparatively slow — actuator rate to get there.
+      //
+      // Authority still follows real thrust, so it fades with throttle and
+      // altitude exactly as an engine-derived moment should.
       const vectorAngle = THREE.MathUtils.degToRad(airframe.thrustVectorDegrees)
-        * this.controls.elevator;
+        * this.fbw.effectorState.nozzlePitch;
       this.stepForces.torque.x -= thrust * airframe.chord * Math.sin(vectorAngle) * 0.78;
     }
 

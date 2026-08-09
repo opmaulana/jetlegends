@@ -37,6 +37,33 @@ interface Tracker {
 
 /** Alpha (radians) above which we consider the aircraft to be in a cobra. */
 const COBRA_ALPHA = 1.15; // ~66°
+
+/**
+ * Who is currently entitled to fly a scored manoeuvre.
+ *
+ * The player earns it by holding Shift. The Zen autopilot and the flight-school
+ * instructor claim it explicitly for the duration of a demonstration and drop it
+ * again when control returns — so an AI can show a Cobra without the player
+ * being able to collect one by holding the stick back in Normal Law.
+ */
+export type ManeuverSource = "player" | "training" | "zen";
+
+export interface ManeuverAuthority {
+  source: ManeuverSource;
+  active: boolean;
+  /** Increments on each new session; lets consumers tell one apart from the next. */
+  sessionId: number;
+}
+
+/**
+ * Seconds a session stays open after authority is dropped.
+ *
+ * Long enough for a Cobra's recovery to complete and be scored — the detector
+ * intentionally waits for the aircraft to fly away cleanly before naming one,
+ * and the natural way to fly it is to release Shift and let Normal Law catch the
+ * departure. Short enough that it is not a loophole for scoring ordinary flight.
+ */
+const RECOVERY_GRACE = 1.8;
 const FULL_TURN = Math.PI * 2;
 
 /**
@@ -87,11 +114,74 @@ export class StuntDetector {
   totalPoints = 0;
 
   /**
+   * Whether a manoeuvre session is currently open.
+   *
+   * The detector used to watch every second of flight and score whatever it
+   * happened to see, which made a Cobra something that could occur by accident
+   * during ordinary handling. Now a manoeuvre has to be *claimed*: the player
+   * claims it by holding Shift, and the AI instructors claim it explicitly when
+   * demonstrating. Arcs only accumulate inside a claimed session, so normal
+   * flight — however enthusiastic — cannot produce a score.
+   */
+  private authority: ManeuverAuthority = { source: "player", active: false, sessionId: 0 };
+  /**
+   * Seconds of grace remaining after authority is dropped.
+   *
+   * Without this the gating would break the one manoeuvre it most needs to
+   * allow. A Cobra is deliberately scored on *recovery* — the detector waits to
+   * see the aircraft fly away cleanly before naming it — and the natural way to
+   * fly one is to release Shift and let Normal Law catch the departure. Ending
+   * the session the instant the key comes up would therefore discard every
+   * correctly flown Cobra in the game.
+   */
+  private grace = 0;
+
+  /**
    * Advance the detector. Returns a stunt event on the frame one completes,
    * otherwise null.
    */
+  /**
+   * Open or close the manoeuvre session.
+   *
+   * Called every frame with whether anyone currently holds authority. Opening a
+   * session resets the arcs, so a manoeuvre is measured from the moment it was
+   * claimed rather than including whatever the aircraft was doing beforehand.
+   */
+  setAuthority(active: boolean, source: ManeuverSource, state: FlightState): void {
+    if (active && !this.authority.active) {
+      this.authority = {
+        source,
+        active: true,
+        sessionId: this.authority.sessionId + 1
+      };
+      this.grace = 0;
+      this.resetArcs(state);
+      return;
+    }
+    if (active) {
+      this.authority.source = source;
+      this.grace = 0;
+      return;
+    }
+    if (this.authority.active) {
+      this.authority.active = false;
+      this.grace = RECOVERY_GRACE;
+    }
+  }
+
+  /** The live session, for the HUD and for tests. */
+  get maneuverAuthority(): Readonly<ManeuverAuthority> {
+    return this.authority;
+  }
+
+  /** True while arcs are accumulating — a claimed session, or its grace period. */
+  get scoring(): boolean {
+    return this.authority.active || this.grace > 0;
+  }
+
   update(state: FlightState, dt: number): StuntEvent | null {
     this.cooldown = Math.max(0, this.cooldown - dt);
+    if (!this.authority.active) this.grace = Math.max(0, this.grace - dt);
 
     this.forward.copy(BODY_FORWARD).applyQuaternion(state.orientation);
     this.up.copy(BODY_UP).applyQuaternion(state.orientation);
@@ -99,6 +189,15 @@ export class StuntDetector {
 
     if (state.landed) {
       this.resetArcs(state);
+      return null;
+    }
+
+    // Outside a claimed session nothing accumulates and nothing scores. The
+    // arcs are reset rather than merely frozen, so the next session starts from
+    // zero instead of inheriting a half-completed rotation from ordinary flight.
+    if (!this.scoring) {
+      this.resetArcs(state);
+      this.pendingCobra = null;
       return null;
     }
 
@@ -174,7 +273,7 @@ export class StuntDetector {
         // a cobra. Counter-rotation is the recovery itself and must not cancel a
         // valid maneuver merely because the nose travelled a long way back down.
         this.pendingCobra = null;
-      } else if (level && Math.abs(state.angularVelocity.x) < 0.9 && this.cooldown === 0) {
+      } else if (this.cobraRecovered(state) && this.cooldown === 0) {
         const { peak, bled } = this.pendingCobra;
         this.pendingCobra = null;
         this.resetArcs(state);
@@ -289,6 +388,27 @@ export class StuntDetector {
   /** Wings roughly level and the nose near the horizon. */
   private isLevel(): boolean {
     return this.up.y > 0.8 && Math.abs(this.forward.y) < 0.35;
+  }
+
+  /**
+   * Has the aircraft flown away cleanly from the high-alpha excursion?
+   *
+   * Deliberately *not* `isLevel()`. That asks whether the nose is near the
+   * horizon, which is the wrong question here: a cobra flown well ends with the
+   * wing reattached, the rotation stopped and the aircraft flying away under
+   * control — and quite often in a healthy climb, because the pull traded a lot
+   * of speed for a nose-high flight path. Requiring the nose back inside 20° of
+   * the horizon threw away correctly flown cobras that recovered into a 25°
+   * climb, which reads to the player as the game simply not noticing.
+   *
+   * What actually defines the recovery is the wing: alpha back below the stall
+   * (attached flow), the pitch rotation arrested, and the aircraft the right way
+   * up. Attitude is the pilot's business.
+   */
+  private cobraRecovered(state: FlightState): boolean {
+    return this.up.y > 0.8
+      && Math.abs(state.alpha) < 0.35
+      && Math.abs(state.angularVelocity.x) < 0.9;
   }
 
   private heading(): number {

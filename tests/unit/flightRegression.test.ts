@@ -53,15 +53,38 @@ describe("held roll input", () => {
     expect(peakBank).toBeLessThan(75);
   });
 
-  it("rolls all the way round on a sustained full-stick hold", () => {
+  it("does NOT roll all the way round on a sustained full-stick hold", () => {
     const state = airborne(400);
     const dynamics = new FlightDynamics();
     let inverted = false;
 
-    // Holding the roll key past the tap threshold is a deliberate request for a
-    // full aileron roll, and the assisted law now grants it — the aircraft rolls
-    // right through inverted instead of pegging at the bank limit.
+    // The assisted law used to lift its bank cap after about a second of held
+    // stick, so that aerobatics were reachable without leaving it. That made
+    // sense when Normal Law was the only law a player could get to; it does not
+    // now. Shift is the single entrance to the full envelope, and a protected
+    // law that quietly stops protecting you if you lean on the key long enough
+    // is the worst of both worlds — no safety for a beginner, no honesty for
+    // anyone else. Hold the key here and the aircraft banks and stays banked.
     fly(state, { roll: 1 }, 3, dynamics, {
+      config: assisted,
+      onStep: (s) => {
+        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(s.orientation);
+        if (up.y <= 0) inverted = true;
+      }
+    });
+
+    expect(inverted).toBe(false);
+  });
+
+  it("rolls all the way round once Shift is held as well", () => {
+    const state = airborne(400);
+    const dynamics = new FlightDynamics();
+    let inverted = false;
+
+    // The same input, with the manoeuvre law claimed. This pair is the whole
+    // contract: identical stick, and the difference is entirely whether the
+    // pilot asked for the envelope.
+    fly(state, { roll: 1, directLaw: true }, 3, dynamics, {
       config: assisted,
       onStep: (s) => {
         const up = new THREE.Vector3(0, 1, 0).applyQuaternion(s.orientation);

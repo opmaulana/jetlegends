@@ -51,10 +51,69 @@ export interface AirframeModel {
   cl0: number;
   /** Angle of attack where the wing stalls, radians. */
   stallAlpha: number;
+  /**
+   * Vortex-lift coefficient, per the Polhamus leading-edge-suction analogy.
+   *
+   * A highly swept wing with sharp leading-edge extensions does not simply
+   * follow the linear lift curve until it stops. Well before the stall the flow
+   * rolls up into stable leading-edge vortices whose low-pressure cores sit over
+   * the upper surface and add lift *non-linearly* with alpha — which is why a
+   * delta or a LERX fighter keeps generating usable lift at angles where a
+   * straight wing has long since let go.
+   *
+   * Modelled as the `sin²α·cosα` term of the analogy. Zero on an airliner, whose
+   * wing is doing no such thing.
+   */
+  vortexLift: number;
   /** Critical Mach number where wave drag begins to build. */
   machCritical: number;
-  /** Static pitch stability, dCm/dα — negative is nose-down-with-alpha. */
+  /**
+   * Static pitch stability, dCm/dα — negative is nose-down-with-alpha.
+   *
+   * Positive on a relaxed-stability airframe: the centre of lift sits ahead of
+   * the centre of gravity, so alpha is self-*amplifying* and the aircraft has
+   * no natural trim point. That is not a bug to be corrected downstream; it is
+   * the defining property of a modern fighter, and the reason it needs a flight
+   * control system to be flyable at all. See `cmAlphaAugmented`.
+   */
   cmAlpha: number;
+  /**
+   * The effective dCm/dα the stability augmentation synthesises, per radian.
+   *
+   * A relaxed-stability airframe is flown by a computer that continuously
+   * manufactures the restoring moment the tail volume no longer provides. This
+   * is the target it flies to — so with full augmentation the aeroplane handles
+   * like a conventionally stable one, and as augmentation authority is removed
+   * the real, divergent airframe is progressively exposed.
+   *
+   * Equal to `cmAlpha` on airframes that are already stable, which makes their
+   * augmentation term identically zero and leaves them untouched.
+   */
+  cmAlphaAugmented: number;
+  /**
+   * dCm/dα once the flow is fully separated, per radian.
+   *
+   * Past the stall the wing stops being a wing and the centre of pressure walks
+   * aft toward the flat-plate half-chord, which is stabilising regardless of
+   * where the centre of gravity sits. Without this the relaxed airframe would
+   * keep amplifying alpha at 90° and simply tumble; with it, a Cobra has a real
+   * aerodynamic reason to stop pitching and come back down.
+   */
+  cmAlphaSeparated: number;
+  /**
+   * Rate-damping and weathercock derivatives the augmentation flies to.
+   *
+   * Same contract as `cmAlphaAugmented`: these are what the aircraft *appears*
+   * to have with the computer in the loop, and each defaults to the airframe's
+   * own value so the deficit — and therefore the whole augmentation — is exactly
+   * zero on an aeroplane that was not designed around one. An agile airframe is
+   * not sized for damping, so on the F-22 these are considerably stronger than
+   * the bare values and the difference is what the stabiliser manufactures.
+   */
+  cmQAugmented: number;
+  clPAugmented: number;
+  cnRAugmented: number;
+  cnBetaAugmented: number;
   /** Pitch damping, dCm/dq̂. */
   cmQ: number;
   /**
@@ -200,15 +259,61 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     clAlpha,
     cl0: cl0For(spec),
     stallAlpha,
+    // Sharp-edged, highly swept planforms roll up strong leading-edge vortices;
+    // a high-aspect-ratio airliner wing does not.
+    vortexLift: f22 ? 0.9 : hasAircraftTag(spec, "airliner") || hasAircraftTag(spec, "cargo")
+      ? 0
+      : swept ? 0.45 : 0.12,
     machCritical: f22 ? 0.92 : swept ? 0.88 : 0.74,
 
     // ── Stability derivatives ────────────────────────────────────────────────
     // Signs here are the whole personality of the aeroplane. Negative `cmAlpha`
     // is longitudinal static stability: pitch up, and the tail generates a
-    // restoring nose-down moment. Without it the aircraft diverges instead of
-    // settling, which is exactly what "not stable enough" describes.
-    cmAlpha: -0.62,
+    // restoring nose-down moment.
+    //
+    // The F-22 is the exception, and deliberately so. A relaxed-stability
+    // fighter carries its centre of gravity *behind* the aerodynamic centre, so
+    // alpha amplifies itself and the airframe has no trim point to settle into.
+    // Flying it is the flight-control system's job, which is the entire reason
+    // Normal Law and Direct Law can feel like different aircraft without the
+    // aerodynamics changing between them: Normal Law manufactures the missing
+    // stability (`cmAlphaAugmented`), Direct Law hands most of it back.
+    //
+    // +0.55 is calibrated behaviourally rather than copied from a number found
+    // online — see tests/unit/relaxedStability.test.ts. Unaugmented at 10,000 ft
+    // and 300 kt, a 1° disturbance takes about three seconds to become a visible
+    // attitude error, five to need real correction and eight to become a
+    // departure: fast enough that hands-off is untenable, slow enough that the
+    // pilot has time to see it coming and do something.
+    //
+    // Note what this is *not*: it is not a published static margin. Taken
+    // literally the value implies a considerably more relaxed airframe than the
+    // real aircraft, because the divergence has to be perceptible at the
+    // timescale a player reacts on and through a keyboard. The behaviour is the
+    // specification; the coefficient is the free variable.
+    //
+    // Two consequences fall out of the physics for free, and both are wanted:
+    // divergence rate scales with dynamic pressure, so the same neglect that is
+    // survivable at 150 kt is a departure inside four seconds at 600 kt.
+    cmAlpha: f22 ? 0.55 : -0.62,
+    cmAlphaAugmented: f22 ? -0.62 : -0.62,
+    // Flat-plate behaviour is stabilising whatever the centre of gravity is
+    // doing, so every airframe converges on the same value once separated.
+    // Deliberately equal to the conventional stable figure rather than something
+    // stronger: this exists to stop the relaxed airframe amplifying alpha for
+    // ever, not to drag the nose out of a manoeuvre. Pushed to -0.85 it also
+    // capped the attainable post-stall alpha below the Cobra, on every aircraft
+    // in the catalogue.
+    cmAlphaSeparated: -0.62,
     cmQ: -14.0,
+    // Augmented damping, and only where there is something to augment. Every
+    // non-F-22 entry sets these equal to its own derivatives, which makes the
+    // stabiliser identically zero and leaves the rest of the catalogue flying
+    // exactly as it did before the layer existed.
+    cmQAugmented: f22 ? -40 : -14.0,
+    clPAugmented: f22 ? -1.4 : -0.52,
+    cnRAugmented: f22 ? -0.8 : -0.24,
+    cnBetaAugmented: f22 ? 0.42 : 0.16,
     cmElevator: f22 ? 1.62 : 1.45,
 
     clBeta: -0.11,

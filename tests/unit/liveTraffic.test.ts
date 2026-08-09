@@ -14,6 +14,7 @@ function sample(overrides: Partial<TrafficStateVector> = {}): TrafficStateVector
     latitudeDeg: 40.64,
     longitudeDeg: -73.78,
     altitudeMeters: 3_000,
+    altitudeReported: true,
     headingDeg: 90,
     groundSpeedMps: 200,
     verticalRateMps: 0,

@@ -128,6 +128,8 @@ export class CameraController {
   private modeIndex = 0;
   private orbitAngle = 0;
   private shake = 0;
+  /** 0..1 crossfade into the manoeuvre-law camera; see `setManeuverBlend`. */
+  private maneuverBlend = 0;
   /** Elapsed seconds driving the buffet oscillator. */
   private shakeTime = 0;
   /** Buffet displacement currently baked into the camera, removed each frame. */
@@ -245,6 +247,30 @@ export class CameraController {
   /** Add a camera shake impulse (0..1), used for buffet and hard landings. */
   addShake(amount: number): void {
     this.shake = Math.min(1, this.shake + amount);
+  }
+
+  /**
+   * How much of the manoeuvre-law camera is switched in, 0..1.
+   *
+   * ## Why Direct Law needs its own camera at all
+   *
+   * The chase camera was tuned against Normal Law, where the flight control
+   * system caps roll rate and alpha and the airframe simply cannot rotate faster
+   * than the shot can absorb. Direct Law removes those caps, and the rates it
+   * reaches are not a little higher — they are several times higher. Every
+   * adaptive term in `updateChase` saturates well before the aircraft does, and
+   * past saturation the camera stops adapting while the airframe keeps
+   * accelerating. That is the shake: not noise, but a shot still trying to
+   * convoy with an aeroplane that has left its tracking envelope.
+   *
+   * The compensation below is *presentational only*. Nothing here touches the
+   * flight model, and the aircraft flies exactly the same manoeuvre whether the
+   * camera is watching it or not.
+   */
+  setManeuverBlend(blend: number): void {
+    this.maneuverBlend = Number.isFinite(blend)
+      ? Math.max(0, Math.min(1, blend))
+      : 0;
   }
 
   /** Remove residual buffet/crash impulses before a stabilized camera ride. */
@@ -435,7 +461,12 @@ export class CameraController {
    * reference is pulled forward until it does not. The clamp is what stops a
    * sustained 200°/s roll from walking the camera round to the aircraft's side.
    */
-  private trackFrame(aircraft: Aircraft, dt: number, rate: number): void {
+  private trackFrame(
+    aircraft: Aircraft,
+    dt: number,
+    rate: number,
+    maxLag = MAX_FRAME_LAG
+  ): void {
     if (!this.frameInitialised) {
       this.frameQuaternion.copy(aircraft.orientation);
       this.frameInitialised = true;
@@ -443,10 +474,10 @@ export class CameraController {
     } else {
       this.frameQuaternion.slerp(aircraft.orientation, approachFactor(rate, dt));
       const lag = this.frameQuaternion.angleTo(aircraft.orientation);
-      if (lag > MAX_FRAME_LAG) {
-        this.frameQuaternion.slerp(aircraft.orientation, 1 - MAX_FRAME_LAG / lag);
+      if (lag > maxLag) {
+        this.frameQuaternion.slerp(aircraft.orientation, 1 - maxLag / lag);
       }
-      this.frameLag = Math.min(lag, MAX_FRAME_LAG);
+      this.frameLag = Math.min(lag, maxLag);
     }
 
     this.frameForward.set(0, 0, 1).applyQuaternion(this.frameQuaternion);
@@ -470,12 +501,32 @@ export class CameraController {
     const state = aircraft.state as Aircraft["state"] | undefined;
     const gLoad = Math.abs(state?.gForce ?? 1);
     const angularSpeed = state?.angularVelocity?.length() ?? 0;
-    // 0..1 aggressiveness, peaks during snap rolls and high-G turns.
+    // 0..1 aggressiveness, peaks during snap rolls and high-G turns. Unchanged:
+    // this is the Normal-Law signal and it is correctly scaled for the rates a
+    // protected law can reach.
     const aggressiveness = THREE.MathUtils.clamp(
       (gLoad - 1.5) * 0.25 + angularSpeed * 0.3,
       0,
       1
     );
+
+    // ── Manoeuvre stabilisation ──────────────────────────────────────────────
+    // A *second*, independent signal, and it has to be second rather than a
+    // rescaling of the first.
+    //
+    // The tempting fix for "the camera saturates at Direct-Law rates" is to
+    // widen `aggressiveness`'s scale so it stops pinning at 1. That is worse
+    // than useless: widening the scale also *lowers* the term at every moderate
+    // rate, so the camera eases off less during exactly the manoeuvres it
+    // already handled, and the compensation runs backwards.
+    //
+    // So aggressiveness keeps its range and this adds on top of it — driven by
+    // raw angular speed over a band that reaches out to genuinely post-stall
+    // rotation, and gated on the manoeuvre blend so Normal Law is untouched. It
+    // is monotone by construction: more rotation, or more Direct Law, always
+    // means a steadier shot and never a busier one.
+    const maneuverStabilise =
+      this.maneuverBlend * THREE.MathUtils.smoothstep(angularSpeed, 1.5, 9);
 
     // ── Two separate channels, deliberately pulled apart ────────────────────
     // These used to share one multiplier, which is why hard manoeuvring looked
@@ -489,10 +540,25 @@ export class CameraController {
     //    instead of being transmitted to the viewer. The frame lag clamp in
     //    `trackFrame` still guarantees it catches up within a bounded angle,
     //    so this is a softer chase, never a lost one.
+    //
+    // Both channels are pushed further in the manoeuvre law. Attitude tracking
+    // in particular: the shot has to go *soft* precisely when the airframe is
+    // rotating hardest, or a 400°/s rolling pull is transmitted whole to the
+    // viewer and the world spins instead of the aeroplane.
     const positionBoost = 1 + aggressiveness * 0.75;
-    const attitudeEase = 1 - aggressiveness * 0.45;
+    const attitudeEase = (1 - aggressiveness * 0.45) * (1 - maneuverStabilise * 0.62);
     const baseTrackRate = cinematic ? FRAME_TRACK_RATE * 0.7 : FRAME_TRACK_RATE;
-    this.trackFrame(aircraft, dt, baseTrackRate * attitudeEase);
+    this.trackFrame(
+      aircraft,
+      dt,
+      baseTrackRate * attitudeEase,
+      // Let the frame trail further behind the airframe while manoeuvring. The
+      // lag clamp exists so the camera can never be *lost*, but at Direct-Law
+      // rates the aircraft crosses the normal allowance every few frames, and a
+      // clamp that fires every frame is a hard correction every frame — judder
+      // on top of the rotation it was meant to contain.
+      MAX_FRAME_LAG * (1 + maneuverStabilise * 1.5)
+    );
 
     // Distance gets its own spring so it can breathe with the shot — a little
     // further out under load, so a hard pull reveals more of where the aircraft
@@ -566,9 +632,13 @@ export class CameraController {
     // roll is what turns a reversal into a spinning horizon; giving some of
     // the horizon back to world-up keeps the manoeuvre legible without
     // flattening the roll out of the shot entirely at normal rates.
+    // Give more of the horizon back to world-up as the manoeuvre gets wilder.
+    // Holding a fixed share of the airframe's roll through a Direct-law rolling
+    // pull is the single largest contributor to "the render is shaking": the
+    // world genuinely is spinning, because the camera was told to spin with it.
     const rollBlend = freeLookActive
       ? 0
-      : HORIZON_ROLL_BLEND * (1 - aggressiveness * 0.4);
+      : HORIZON_ROLL_BLEND * (1 - aggressiveness * 0.4) * (1 - maneuverStabilise * 0.8);
     this.tmp.copy(WORLD_UP).lerp(this.frameUp, rollBlend);
     if (this.tmp.lengthSq() < 1e-6) this.tmp.copy(WORLD_UP);
     this.cameraUp.lerp(this.tmp.normalize(), approachFactor(6, dt)).normalize();

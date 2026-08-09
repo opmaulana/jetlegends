@@ -47,7 +47,20 @@ export interface AeroCoefficients {
  */
 export function liftCoefficient(alpha: number, airframe: AirframeModel, flaps: number): number {
   const stall = airframe.stallAlpha;
-  const attached = airframe.cl0 + airframe.clAlpha * alpha + 1.05 * flaps;
+  // ── Vortex lift ──────────────────────────────────────────────────────────
+  // The non-linear term of the Polhamus leading-edge-suction analogy. On a
+  // swept, sharp-edged fighter planform the flow rolls up into stable vortices
+  // whose cores sit over the upper surface, and the lift they add grows as
+  // sin²α — negligible in cruise, substantial by the time the aircraft is
+  // manoeuvring hard, and the reason such a wing keeps working at angles where a
+  // straight one has stopped.
+  //
+  // Bounded, because `sin²α·cosα` peaks near 55° and falls away on its own: it
+  // cannot run away, and past the stall the flat-plate branch takes over
+  // entirely rather than this being added to it for ever.
+  const vortex = airframe.vortexLift
+    * Math.sin(alpha) * Math.abs(Math.sin(alpha)) * Math.cos(alpha);
+  const attached = airframe.cl0 + airframe.clAlpha * alpha + vortex + 1.05 * flaps;
   const magnitude = Math.abs(alpha);
 
   if (magnitude <= stall) return attached;
@@ -56,7 +69,10 @@ export function liftCoefficient(alpha: number, airframe: AirframeModel, flaps: n
   // stall is a departure rather than a step change.
   const blend = THREE.MathUtils.smoothstep(magnitude, stall, stall + 0.21);
   const plate = 2 * Math.sin(alpha) * Math.cos(alpha);
-  const peak = airframe.cl0 + airframe.clAlpha * stall + 1.05 * flaps;
+  const peak = airframe.cl0
+    + airframe.clAlpha * stall
+    + airframe.vortexLift * Math.sin(stall) * Math.abs(Math.sin(stall)) * Math.cos(stall)
+    + 1.05 * flaps;
   const held = Math.sign(alpha) * peak;
   return THREE.MathUtils.lerp(held, plate, blend);
 }
@@ -128,34 +144,47 @@ export function aeroCoefficients(
   const cd = dragCoefficient(cl, alpha, mach, airframe, controls);
   const cy = airframe.cyBeta * beta;
 
-  // Control authority falls away past the stall: separated flow over the wing
-  // takes the ailerons with it, which is what makes a stalled aircraft roll off
-  // rather than answer the stick.
+  // How separated the flow is, for the static-stability shift below. Control
+  // authority is *not* faded here any more: it is faded per surface group in
+  // `ControlAllocator.surfaceEffectiveness`, because the flaperons, the
+  // stabilators and the canted rudders sit in completely different flow and lose
+  // their effectiveness at completely different rates. One shared number forced
+  // them to fade together, which is precisely what made high-alpha yaw control
+  // vanish at the same moment as roll control instead of outlasting it.
+  //
+  // The deflections arriving here have already been scaled by that per-surface
+  // effectiveness. Applying a fade again would count it twice.
   const separation = THREE.MathUtils.smoothstep(
     Math.abs(alpha),
     airframe.stallAlpha,
     airframe.stallAlpha + 0.18
   );
-  const wingAttachment = 1 - separation * 0.75;
-  // The tail is not on the separated part of the main wing for the whole alpha
-  // range. It loses effectiveness, but retaining a little over half is what lets
-  // a departed aircraft drive the nose through a loop or back toward recovery.
-  // Applying the wing's 25% floor to the elevator trapped direct-law aircraft at
-  // ~30° alpha: speed disappeared while pitch rotation simply stopped.
-  const tailAttachment = 1 - separation * 0.56;
 
-  const cpitch = airframe.cmAlpha * alpha
+  // Static pitch stability is not one number across the alpha range. Below the
+  // stall it is whatever the centre-of-gravity position makes it — negative and
+  // restoring on a conventional airframe, positive and divergent on a
+  // relaxed-stability fighter. Once the flow separates, the centre of pressure
+  // walks aft toward the flat-plate half-chord and the term turns stabilising on
+  // any airframe, which is what gives a Cobra an aerodynamic reason to stop
+  // pitching instead of tumbling onto its back.
+  const cmAlpha = THREE.MathUtils.lerp(
+    airframe.cmAlpha,
+    airframe.cmAlphaSeparated,
+    separation
+  );
+
+  const cpitch = cmAlpha * alpha
     + airframe.cmQ * q
-    + airframe.cmElevator * controls.elevator * tailAttachment;
+    + airframe.cmElevator * controls.elevator;
 
   const croll = airframe.clBeta * beta
     + airframe.clP * p
-    + airframe.clAileron * controls.aileron * wingAttachment;
+    + airframe.clAileron * controls.aileron;
 
   const cyaw = airframe.cnBeta * beta
     + airframe.cnR * r
     + airframe.cnRudder * controls.rudder
-    + airframe.cnAileron * controls.aileron * wingAttachment;
+    + airframe.cnAileron * controls.aileron;
 
   return {
     cl,

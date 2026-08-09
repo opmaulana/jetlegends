@@ -49,6 +49,10 @@ function fly(
   const steps = Math.round(seconds / DT);
   for (let i = 0; i < steps; i += 1) {
     dynamics.update(state, spec, merged, config, NO_WIND, 0, DT);
+    // Manoeuvre authority follows the same input that engages the manoeuvre
+    // law, exactly as it does in the game loop: a stunt is only scored inside a
+    // session the pilot deliberately claimed.
+    detector.setAuthority(merged.directLaw, "player", state);
     const event = detector.update(state, DT);
     if (event) events.push(event);
   }
@@ -58,18 +62,33 @@ function fly(
 describe("StuntDetector", () => {
   it("recognises a full aileron roll", () => {
     const state = cruising();
-    const events = fly(state, { roll: 1 }, 6, new StuntDetector(), new FlightDynamics());
+    const events = fly(
+      state,
+      { roll: 1, directLaw: true },
+      6,
+      new StuntDetector(),
+      new FlightDynamics()
+    );
     const ids = events.map((event) => event.id);
     expect(ids.some((id) => id === "roll" || id === "multi-roll")).toBe(true);
   });
 
-  it("recognises a loop from sustained back stick", () => {
-    const state = cruising(300);
+  it("recognises a loop from a sustained, metered pull", () => {
+    const state = cruising(400);
     // Direct law so the alpha protection doesn't cap the pitch rate mid-loop.
+    //
+    // A *metered* pull, not full deflection. Against the relaxed-stability
+    // airframe full aft stick with the augmentation switched down is not a loop
+    // at all: the airframe is helping the pull rather than resisting it, so
+    // alpha reaches 70° in about a second and the aircraft mushes there, burning
+    // its energy at a standstill instead of rotating the flight path. That is
+    // the correct behaviour for an unaugmented divergent fighter, and it is the
+    // reason Direct Law is worth having. Flying a loop means flying it — pulling
+    // to the buffet and holding it, which is what this commands.
     const events = fly(
       state,
-      { pitch: 1, directLaw: true, throttle: 1 },
-      14,
+      { pitch: 0.45, directLaw: true, throttle: 1, afterburner: true },
+      18,
       new StuntDetector(),
       new FlightDynamics()
     );
@@ -86,6 +105,7 @@ describe("StuntDetector", () => {
     const pull = { ...neutral, pitch: 1, directLaw: true, brake: true };
     for (let i = 0; i < Math.round(0.85 / DT); i += 1) {
       dynamics.update(state, spec, pull, config, NO_WIND, 0, DT);
+      detector.setAuthority(true, "player", state);
       detector.update(state, DT);
       peakAlpha = Math.max(peakAlpha, Math.abs(state.alpha));
     }
@@ -105,7 +125,89 @@ describe("StuntDetector", () => {
   it("accumulates style points across maneuvers", () => {
     const detector = new StuntDetector();
     const state = cruising();
-    fly(state, { roll: 1 }, 6, detector, new FlightDynamics());
+    fly(state, { roll: 1, directLaw: true }, 6, detector, new FlightDynamics());
     expect(detector.totalPoints).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * The gate, stated as the pair of cases that define it.
+ *
+ * This is the single most important behavioural guarantee in the stunt system:
+ * the *same* stick input scores or does not score purely on whether the pilot
+ * claimed the manoeuvre. Without it, holding a control down during ordinary
+ * flight eventually produces a Cobra by accident, and the whole scoring system
+ * stops meaning anything.
+ */
+describe("manoeuvre authority gates scoring", () => {
+  it("scores nothing at all without a claimed session", () => {
+    const detector = new StuntDetector();
+    const state = cruising();
+    // Full roll input, held long enough for several complete rotations — but no
+    // Shift, so no session was ever opened.
+    const events = fly(state, { roll: 1 }, 10, detector, new FlightDynamics());
+    expect(events).toHaveLength(0);
+    expect(detector.totalPoints).toBe(0);
+  });
+
+  it("scores the very same manoeuvre once the session is claimed", () => {
+    const detector = new StuntDetector();
+    const state = cruising();
+    const events = fly(state, { roll: 1, directLaw: true }, 10, detector, new FlightDynamics());
+    expect(events.length).toBeGreaterThan(0);
+    expect(detector.totalPoints).toBeGreaterThan(0);
+  });
+
+  it("lets an AI instructor claim authority the player never held", () => {
+    // Zen and the flight school demonstrate manoeuvres the player is watching
+    // rather than flying, so they claim the session explicitly.
+    const detector = new StuntDetector();
+    const dynamics = new FlightDynamics();
+    const state = cruising();
+    const input = { ...neutral, roll: 1, directLaw: true };
+    const events: StuntEvent[] = [];
+    for (let i = 0; i < Math.round(10 / DT); i += 1) {
+      dynamics.update(state, spec, input, config, NO_WIND, 0, DT);
+      detector.setAuthority(true, "zen", state);
+      const event = detector.update(state, DT);
+      if (event) events.push(event);
+    }
+    expect(events.length).toBeGreaterThan(0);
+    expect(detector.maneuverAuthority.source).toBe("zen");
+  });
+
+  it("keeps the session alive briefly after release, so a cobra can finish", () => {
+    const detector = new StuntDetector();
+    const state = cruising();
+    detector.setAuthority(true, "player", state);
+    expect(detector.scoring).toBe(true);
+
+    detector.setAuthority(false, "player", state);
+    // Still scoring the instant the key comes up …
+    expect(detector.scoring).toBe(true);
+    // … through the recovery …
+    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(state, DT);
+    expect(detector.scoring).toBe(true);
+    // … and closed once the grace has run out.
+    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(state, DT);
+    expect(detector.scoring).toBe(false);
+  });
+
+  it("starts each session from zero rather than inheriting earlier rotation", () => {
+    const detector = new StuntDetector();
+    const dynamics = new FlightDynamics();
+    const state = cruising();
+    //.. most of a roll flown unclaimed, which must not count toward the next
+    // session's arc.
+    fly(state, { roll: 1 }, 1.2, detector, new FlightDynamics());
+    const events: StuntEvent[] = [];
+    const input = { ...neutral, roll: 0 };
+    for (let i = 0; i < Math.round(0.5 / DT); i += 1) {
+      dynamics.update(state, spec, input, config, NO_WIND, 0, DT);
+      detector.setAuthority(true, "player", state);
+      const event = detector.update(state, DT);
+      if (event) events.push(event);
+    }
+    expect(events).toHaveLength(0);
   });
 });

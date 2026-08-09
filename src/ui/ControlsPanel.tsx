@@ -10,7 +10,7 @@ const FLYING: Array<[string, string]> = [
   ["+ −", "Throttle up / down (also PageUp / PageDown)"],
   ["Space", "Afterburner on / off — also drives the throttle to full"],
   ["Shift", "Direct law, while held — the full envelope is yours"],
-  ["L", "Cycle control law: Assisted → Realistic → Direct"],
+  ["L", "Switch control law: Assisted ⇄ Realistic"],
   [", .", "Pitch trim wheel"],
   ["T", "Reset trim"],
   ["B", "Airbrake / wheel brakes"]

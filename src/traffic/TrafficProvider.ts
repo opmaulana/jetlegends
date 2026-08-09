@@ -12,8 +12,20 @@ export interface TrafficStateVector {
   callsign: string;
   latitudeDeg: number;
   longitudeDeg: number;
-  /** Geometric altitude, metres MSL. */
+  /** Geometric altitude, metres MSL. Meaningless unless `altitudeReported`. */
   altitudeMeters: number;
+  /**
+   * Whether the feed actually carried an altitude for this aircraft.
+   *
+   * On-ground traffic almost always reports neither a geometric nor a
+   * barometric altitude, and the absence used to collapse to a literal zero —
+   * i.e. sea level. Every parked aeroplane at a field above MSL was therefore
+   * placed underground, and every one at a field below the rendered terrain
+   * surface was left hanging in the air. "No altitude" and "zero altitude" are
+   * different statements and have to stay different all the way to the renderer,
+   * which can then put the aircraft on the ground where it belongs.
+   */
+  altitudeReported: boolean;
   /** True track, degrees clockwise from north. */
   headingDeg: number;
   groundSpeedMps: number;
@@ -70,6 +82,7 @@ export function parseOpenSkyStates(body: unknown, fallbackTime: number): Traffic
       latitudeDeg: lat,
       longitudeDeg: lon,
       altitudeMeters: geoAltitude ?? baroAltitude ?? 0,
+      altitudeReported: geoAltitude !== null || baroAltitude !== null,
       headingDeg: typeof row[10] === "number" ? row[10] : 0,
       groundSpeedMps: typeof row[9] === "number" ? row[9] : 0,
       verticalRateMps: typeof row[11] === "number" ? row[11] : 0,

@@ -76,6 +76,44 @@ export const KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
 };
 
 /**
+ * Keyboard shaping while the manoeuvre law is engaged.
+ *
+ * The stick is the pilot's hand, and in Direct Law the hand is moving fast and
+ * decisively. Every axis reaches full authority in roughly 180–250 ms instead of
+ * ~400, and the centre expo drops because precision near neutral is not what
+ * this mode is for — committing to an input is.
+ *
+ * Yaw changes the most, proportionally. Under Normal Law it is heavily filtered
+ * because a snatched bootful of rudder is almost never what the pilot meant;
+ * under Direct Law it very much is, because pointing the aircraft in yaw at high
+ * alpha is half of what the mode exists to do.
+ *
+ * What this is *not* is a passthrough. Even here the raw key never becomes an
+ * instantaneous full deflection: a step command at the top of the envelope is a
+ * rate no one can meter, and it is the shortest path to keyboard-induced
+ * oscillation. Fast is the goal; instantaneous is a bug.
+ */
+export const DIRECT_KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
+  roll: { deflect: 26, centre: 30, expo: 0.22 },
+  pitch: { deflect: 21, centre: 26, expo: 0.26 },
+  yaw: { deflect: 18, centre: 24, expo: 0.3 }
+};
+
+/**
+ * Analogue shaping under the manoeuvre law.
+ *
+ * Barely different from the normal analogue profile, and deliberately so: a
+ * stick already carries the pilot's intent as a continuous position, so there is
+ * very little filtering left to remove. The gap between Normal and Direct is
+ * large on a keyboard because that is where the filter is doing real work.
+ */
+export const DIRECT_ANALOG_SHAPE: Record<ControlAxis, AxisShape> = {
+  roll: { deflect: 40, centre: 44, expo: 0.18 },
+  pitch: { deflect: 36, centre: 40, expo: 0.22 },
+  yaw: { deflect: 30, centre: 34, expo: 0.24 }
+};
+
+/**
  * Analogue shaping, per axis.
  *
  * A stick already carries the pilot's intent as a continuous position, so the
@@ -176,9 +214,28 @@ export class ControlShaper {
    * @param analog True when the demand came from a stick rather than a key, in
    *   which case the follower barely intervenes.
    */
-  update(axis: ControlAxis, raw: number, dt: number, analog: boolean): ShapedAxis {
+  update(
+    axis: ControlAxis,
+    raw: number,
+    dt: number,
+    analog: boolean,
+    directBlend = 0
+  ): ShapedAxis {
     const target = Math.max(-1, Math.min(1, Number.isFinite(raw) ? raw : 0));
-    const shape = (analog ? ANALOG_SHAPE : KEYBOARD_SHAPE)[axis];
+    // Interpolated rather than switched, for the same reason the control laws
+    // are: swapping filter coefficients discontinuously puts a step through the
+    // virtual stick, and the whole purpose of this class is that steps never
+    // reach the aircraft.
+    const blend = Math.max(0, Math.min(1, directBlend));
+    const normal = (analog ? ANALOG_SHAPE : KEYBOARD_SHAPE)[axis];
+    const direct = (analog ? DIRECT_ANALOG_SHAPE : DIRECT_KEYBOARD_SHAPE)[axis];
+    const shape: AxisShape = blend <= 0
+      ? normal
+      : {
+        deflect: normal.deflect + (direct.deflect - normal.deflect) * blend,
+        centre: normal.centre + (direct.centre - normal.centre) * blend,
+        expo: normal.expo + (direct.expo - normal.expo) * blend
+      };
     const damper = this.dampers[axis];
 
     // Returning is judged against the *filtered* position, not the raw one: a

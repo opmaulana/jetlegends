@@ -1,3 +1,4 @@
+import { HeadingRateTracker, trafficAttitude } from "./TrafficAttitude";
 import type {
   TrafficBoundingBox,
   TrafficProvider,
@@ -29,6 +30,21 @@ export interface TrafficEntityView {
   headingDeg: number;
   groundSpeedMps: number;
   onGround: boolean;
+  /** Positive climbing, m/s — as reported, not differentiated from altitude. */
+  verticalRateMps: number;
+  /** False when the feed carried no altitude; the renderer must ground it. */
+  altitudeReported: boolean;
+  /**
+   * Inferred attitude, radians. See `TrafficAttitude`.
+   *
+   * Neither angle is in the surveillance feed; both are recovered from the
+   * flight path, because they are not independent of it. Without them every
+   * aircraft in the sky flies wings-level through its turns and flat through its
+   * climbs, which is the single most obviously synthetic thing about live
+   * traffic.
+   */
+  pitchRad: number;
+  bankRad: number;
   /** True while the runway-exclusivity rule is hiding this aircraft. */
   suppressed: boolean;
   /**
@@ -123,6 +139,8 @@ interface TrafficEntity {
   sinceSeen: number;
   /** Seconds since the last track breadcrumb was laid. */
   sinceTrack: number;
+  /** Smooths the reported track into a turn rate, for the bank angle. */
+  headingRate: HeadingRateTracker;
   view: TrafficEntityView;
 }
 
@@ -202,6 +220,22 @@ export class TrafficSystem {
       view.headingDeg = entity.sample.headingDeg;
       view.groundSpeedMps = entity.sample.groundSpeedMps;
       view.onGround = entity.sample.onGround;
+      view.verticalRateMps = entity.sample.verticalRateMps;
+      view.altitudeReported = entity.sample.altitudeReported;
+
+      // Attitude from the flight path. The turn rate is smoothed across frames
+      // rather than taken from one pair of samples: reported track is quantised
+      // and arrives every few seconds, so a raw difference produces a bank angle
+      // that snaps between values several degrees apart.
+      const turnRate = entity.headingRate.update(view.headingDeg, dt);
+      const attitude = trafficAttitude(
+        view.groundSpeedMps,
+        view.verticalRateMps,
+        turnRate,
+        view.onGround
+      );
+      view.pitchRad = attitude.pitch;
+      view.bankRad = attitude.bank;
 
       // Lay a breadcrumb every couple of seconds so the map can draw where
       // this aircraft has come from. Bounded ring: the oldest point falls off.
@@ -253,6 +287,7 @@ export class TrafficSystem {
           sinceSample: 0,
           sinceSeen: 0,
           sinceTrack: 0,
+          headingRate: new HeadingRateTracker(),
           view: {
             id: sample.id,
             callsign: sample.callsign,
@@ -262,6 +297,10 @@ export class TrafficSystem {
             headingDeg: sample.headingDeg,
             groundSpeedMps: sample.groundSpeedMps,
             onGround: sample.onGround,
+            verticalRateMps: sample.verticalRateMps,
+            altitudeReported: sample.altitudeReported,
+            pitchRad: 0,
+            bankRad: 0,
             suppressed: false,
             track: [[sample.latitudeDeg, sample.longitudeDeg]]
           }
