@@ -74,7 +74,19 @@ export function sootEmission(
     0,
     1
   );
-  const steady = tendency * THREE.MathUtils.smoothstep(throttle, 0.22, 0.95);
+  // Steady output is *quadratic* in tendency, not linear.
+  //
+  // Linear made the difference between a smokeless engine and a dirty one a
+  // matter of degree, and the F-22 sat at a low-but-permanently-visible 0.06 —
+  // which, once it reached the emitter's own floors below, became a continuous
+  // string of dark puffs behind an aircraft whose defining exhaust
+  // characteristic is that it does not make any. Squaring separates the cases
+  // instead of scaling them: 0.06 becomes 0.006 and disappears, while a classic
+  // turbojet at 0.5 stays at 0.4 and still smokes the way it should.
+  const steady = tendency * tendency * 1.6 * THREE.MathUtils.smoothstep(throttle, 0.22, 0.95);
+  // The transient stays linear. A slam acceleration briefly running the fuel
+  // schedule rich is real on a clean engine too — it is just brief, which is
+  // exactly what makes it read as an event rather than as a trail.
   const puff = tendency * 4 * transient;
   return THREE.MathUtils.clamp((steady + puff) * THREE.MathUtils.clamp(densityRatio, 0, 1), 0, 1);
 }
@@ -224,7 +236,14 @@ export class EngineSmoke {
     }
     // Emission is time-based with a carried remainder, so density does not
     // depend on frame rate — the same failure the contrail system had to fix.
-    const perSecond = 6 + rate * 26;
+    //
+    // Strictly proportional to rate, with **no floor**. The floor used to be
+    // six puffs a second regardless of how clean the engine was, which meant
+    // the rate argument barely mattered: a smokeless F119 and a smoky old
+    // turbojet emitted almost the same number of particles, and the F-22 towed
+    // a permanent row of dark blobs. A clean engine must emit approximately
+    // nothing, and "approximately nothing" has to include the count.
+    const perSecond = rate * 44;
     this.carry += perSecond * dt;
     const count = Math.min(6, Math.floor(this.carry));
     this.carry -= count;
@@ -265,7 +284,11 @@ export class EngineSmoke {
     particle.lifetime = 2.6 + rate * 2.4;
     particle.size = scale * (0.16 + rate * 0.22);
     particle.stretch = 2.4 + Math.min(6, jetSpeed / 42);
-    particle.opacity = THREE.MathUtils.clamp(0.22 + rate * 0.5, 0, 0.85);
+    // Proportional to rate, again with no floor. A 0.22 baseline meant every
+    // puff the emitter produced was a quarter-opaque dark grey sprite however
+    // clean the engine was — the second half of the blob defect, and the reason
+    // dropping the particle count alone would not have fixed it.
+    particle.opacity = THREE.MathUtils.clamp(rate * 0.95, 0, 0.85);
     particle.seed = seed;
     particle.active = true;
   }

@@ -279,6 +279,75 @@ describe("engine soot", () => {
     expect(sootEmission(0.06, 0.9, 1.4, 0.9, 0.08)).toBeLessThan(slam * 0.2);
   });
 
+  it("leaves a clean engine essentially smokeless at steady power", () => {
+    // The defect this pins down: an F-22 towing a continuous row of dark blobs.
+    // The F119 is smokeless, and "smokeless" has to survive all the way to the
+    // emitter rather than being a low number that three separate floors then
+    // turn back into visible smoke.
+    const clean = sootEmission(0.06, 0.95, 0, 0, 1);
+    const classic = sootEmission(0.5, 0.95, 0, 0, 1);
+    expect(clean).toBeLessThan(0.01);
+    // A dirty old turbojet must still smoke — this is a separation, not a
+    // global reduction that makes every engine clean.
+    expect(classic).toBeGreaterThan(0.3);
+    expect(classic).toBeGreaterThan(clean * 30);
+  });
+
+  it("emits almost no particles for a clean engine, and plenty for a dirty one", () => {
+    const nozzles = [new THREE.Vector3()];
+    const direction = new THREE.Vector3(0, 0, -1);
+    const velocity = new THREE.Vector3(0, 0, 200);
+
+    // Counted by *visibility*, not by pool occupancy. A particle at half a
+    // percent opacity is not smoke, and asserting on the raw count would make
+    // this test fail for a trail nobody can see.
+    const VISIBLE = 0.02;
+
+    const visiblePuffs = (tendency: number): number => {
+      const smoke = new EngineSmoke();
+      const rate = sootEmission(tendency, 0.95, 0, 0, 1);
+      // Ten seconds of steady cruise at full dry power.
+      for (let frame = 0; frame < 600; frame += 1) {
+        smoke.emit(1 / 60, rate, nozzles, direction, velocity, 90, 1);
+        smoke.update(1 / 60, new THREE.Vector3());
+      }
+      const mesh = smoke.group.children[0] as THREE.InstancedMesh;
+      const alpha = mesh.geometry.getAttribute("puffAlpha");
+      let visible = 0;
+      for (let index = 0; index < alpha.count; index += 1) {
+        if (alpha.getX(index) > VISIBLE) visible += 1;
+      }
+      smoke.dispose();
+      return visible;
+    };
+
+    expect(visiblePuffs(0.06)).toBe(0);
+    expect(visiblePuffs(0.5)).toBeGreaterThan(10);
+  });
+
+  it("scales puff opacity with emission rate instead of a dark floor", () => {
+    // Every puff used to be born at least 22% opaque in near-black, so even a
+    // single stray particle read as a blob.
+    const smoke = new EngineSmoke();
+    smoke.emit(1, 0.01, [new THREE.Vector3()], new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 90, 1);
+    smoke.update(1 / 60, new THREE.Vector3());
+    const mesh = smoke.group.children[0] as THREE.InstancedMesh;
+    const alpha = mesh.geometry.getAttribute("puffAlpha");
+    let peak = 0;
+    for (let index = 0; index < alpha.count; index += 1) {
+      peak = Math.max(peak, alpha.getX(index));
+    }
+    expect(peak).toBeLessThan(0.05);
+    smoke.dispose();
+  });
+
+  it("still shows a slam acceleration on a clean engine", () => {
+    // Soot is a transient, and suppressing the transient too would be the
+    // opposite error: a visible puff on a throttle slam is real.
+    const slam = sootEmission(0.06, 0.9, 1.4, 0.9, 1);
+    expect(slam).toBeGreaterThan(0.15);
+  });
+
   it("expands and dissolves rather than ending as a hard blob", () => {
     expect(sootExpansion(3, 5)).toBeGreaterThan(sootExpansion(1, 5));
     expect(sootOpacity(0, 5)).toBe(0);
