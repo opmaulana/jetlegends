@@ -3,17 +3,17 @@ import { useGameStore } from "../game/store";
 
 const FLYING: Array<[string, string]> = [
   ["W S", "Throttle up / down — on the runway and in the air"],
-  ["A D", "Rudder — yaw the nose left / right"],
+  ["A D", "Turn the fighter left / right — bank, pull and rudder together"],
   ["↑ ↓", "Pitch — nose up / down"],
   ["← →", "Roll — bank left / right"],
-  ["Q E", "Rudder — same as A / D"],
+  ["Q E", "Rudder — yaw left / right, on its own"],
   ["+ −", "Throttle up / down (also PageUp / PageDown)"],
   ["Space", "Afterburner on / off — also drives the throttle to full"],
   ["Shift", "Direct law, while held — the full envelope is yours"],
+  ["B", "Speed brake · with a turn or a pull, a Tactical Break"],
   ["L", "Switch control law: Assisted ⇄ Realistic"],
   [", .", "Pitch trim wheel"],
-  ["T", "Reset trim"],
-  ["B", "Airbrake / wheel brakes"]
+  ["T", "Reset trim"]
 ];
 
 const SYSTEMS: Array<[string, string]> = [
@@ -63,9 +63,17 @@ export function ControlsPanel(): JSX.Element {
           <kbd>Space</kbd> for full power, let the speed build down the runway, then ease back on{" "}
           <kbd>↑</kbd> to rotate — the aircraft stays on the wheels until you ask
           it to fly. <kbd>W</kbd> stays on the throttle the whole time, so nothing changes under
-          your fingers at liftoff. Raise the gear with <kbd>G</kbd>. To turn, tap <kbd>→</kbd> until
-          the aircraft is banked and let go — it holds the bank and keeps turning, so you never
-          have to hold the key through a whole turn.
+          your fingers at liftoff. Raise the gear with <kbd>G</kbd>. To turn, just hold{" "}
+          <kbd>D</kbd> — the aircraft banks, pulls and coordinates the turn for you, and the nose
+          comes round.
+        </p>
+        <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
+          <strong style={{ color: "var(--text)" }}>Four ways to turn, and they all work at
+          once.</strong> <kbd>D</kbd> asks for a turn and lets the aircraft work out the bank and
+          the g. <kbd>→</kbd> then <kbd>↑</kbd> is the same turn flown by hand. <kbd>E</kbd> is
+          rudder alone, which yaws and slips rather than turning. And <kbd>B</kbd> with any of them
+          is a Tactical Break: the hardest turn the aircraft can make from the energy it has right
+          now, with the speed brake scheduled for you.
         </p>
         <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
           <strong style={{ color: "var(--text)" }}>Flying a Cobra:</strong> get fast and level, cut
@@ -73,6 +81,14 @@ export function ControlsPanel(): JSX.Element {
           <kbd>↑</kbd>. The
           wing stalls, the nose swings up past vertical, and the aircraft keeps sliding forward
           before the nose drops back down. A gamepad works too.
+        </p>
+        <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
+          <strong style={{ color: "var(--text)" }}>There are no stunt keys.</strong>{" "}
+          <kbd>Shift</kbd> + <kbd>↑</kbd> + <kbd>E</kbd> is not "spin" — it is Direct law, nose up
+          and right rudder, and what happens next depends entirely on how fast you are, how much
+          alpha you are carrying and which way the aircraft is already rotating. The same three
+          keys will give you a climbing yaw, a post-stall reversal, a departure or a spin, and the
+          aeroplane decides which.
         </p>
       </section>
     </div>

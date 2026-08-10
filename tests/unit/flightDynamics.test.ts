@@ -227,7 +227,7 @@ describe("FlightDynamics", () => {
     expect(state.afterburnerLevel).toBe(0);
   });
 
-  it("swings the nose right round on full rudder", () => {
+  it("answers full rudder with real yaw and real sideslip", () => {
     const state = cruising();
     const dynamics = new FlightDynamics();
     const headingOf = () => {
@@ -236,15 +236,22 @@ describe("FlightDynamics", () => {
     };
 
     const start = headingOf();
-    // Rudder is a primary axis: holding it should produce a genuine flat turn,
-    // not the brief nudge that weathercock stability used to cancel out.
+    // Rudder is a pedal, not a turn command. It used to be asserted here that a
+    // held rudder swings the nose more than 60° in five seconds — which it did,
+    // by settling into a 20° flat skid that out-turned a properly banked turn.
+    // What a rudder actually owes the pilot is yaw and sideslip: slips,
+    // crosswind correction, nose alignment, knife-edge and departure entry.
+    // Turning is A/D's job.
+    let peakBeta = 0;
     for (let i = 0; i < 60 * 5; i += 1) {
       dynamics.update(state, spec, { ...neutral, yaw: 1 }, config, NO_WIND, 0, DT);
+      peakBeta = Math.max(peakBeta, Math.abs(state.beta));
     }
 
     let swept = Math.abs(headingOf() - start) % (Math.PI * 2);
     if (swept > Math.PI) swept = Math.PI * 2 - swept;
-    expect((swept * 180) / Math.PI).toBeGreaterThan(60);
+    expect((swept * 180) / Math.PI).toBeGreaterThan(8);
+    expect((peakBeta * 180) / Math.PI).toBeGreaterThan(3);
   });
 
   it("rolls when commanded and stops when centred", () => {

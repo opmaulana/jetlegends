@@ -177,12 +177,29 @@ export function aeroCoefficients(
     + airframe.cmQ * q
     + airframe.cmElevator * controls.elevator;
 
+  // ── Autorotation ─────────────────────────────────────────────────────────
+  // Past the stall the down-going wing is the *more* separated one, so it makes
+  // less lift and more drag than the up-going one. Roll rate then reinforces
+  // itself and yaws the aircraft the way it is rolling. That pair of couplings
+  // is the entire mechanism of a spin, and it is the reason there is no spin
+  // button anywhere in this codebase: the aircraft either is in a state where
+  // autorotation is available or it is not, and the controls only decide what
+  // disturbance it gets.
+  //
+  // Saturating in roll rate rather than linear, because the real moment peaks
+  // and falls away while `clP`'s honest damping keeps growing with p̂. Where the
+  // two cross is the steady spin rate — found by the airframe, not written down.
+  const autorotation = Math.tanh(p * 6) * separation;
+
   const croll = airframe.clBeta * beta
     + airframe.clP * p
+    + airframe.clPAuto * autorotation
+    + airframe.clR * r
     + airframe.clAileron * controls.aileron;
 
   const cyaw = airframe.cnBeta * beta
     + airframe.cnR * r
+    + airframe.cnPAuto * autorotation
     + airframe.cnRudder * controls.rudder
     + airframe.cnAileron * controls.aileron;
 

@@ -41,12 +41,20 @@ export interface FlightInput {
   pitch: number;
   /** -1 (left) .. 1 (right) */
   roll: number;
-  /** -1 .. 1 rudder */
+  /** -1 (left) .. 1 (right) pure rudder pedal. Never a turn command. */
   yaw: number;
+  /**
+   * -1 (turn left) .. 1 (turn right) fighter-steering intent.
+   *
+   * Optional so existing callers — the Zen autopilot, the flight-school
+   * demonstrator, tests — keep compiling and simply do not steer this way.
+   */
+  turn?: number;
   /** -1 (close) .. 1 (open) continuous throttle axis. */
   throttle: number;
   /** -1..1 pitch trim: the flight-path angle the autopilot holds. */
   pitchTrim: number;
+  /** Wheel brakes on the ground; the speed brake and Break modifier in the air. */
   brake: boolean;
   /** Afterburner, held. */
   afterburner: boolean;
@@ -108,6 +116,14 @@ export interface FlightState {
   controlLaw: ControlLawMode;
   /** 0..1 afterburner spool state. Drives thrust, fuel burn and the flame. */
   afterburnerLevel: number;
+  /**
+   * 0..1 where the speed brake actually is, after rate limiting.
+   *
+   * Not "is B held". The energy manager schedules the boards and the actuator
+   * takes time to move them, so this is the number the drag model, the HUD and
+   * the visual model all have to read.
+   */
+  speedBrake: number;
 
   // ── High-altitude & space flight telemetry ─────────────────────────────────
   /** Mach number relative to local speed of sound. */
@@ -156,6 +172,7 @@ export function createFlightState(spec: AircraftSpec, position: THREE.Vector3, h
     directLaw: false,
     controlLaw: "assisted",
     afterburnerLevel: 0,
+    speedBrake: 0,
     mach: 0,
     dynamicPressure: 0,
     reentryGlow: 0,
@@ -358,7 +375,10 @@ export class FlightDynamics {
     }
 
     this.controls.gearDown = state.gearDown;
-    this.controls.airbrake = input.brake ? 1 : 0;
+    // The speed brake is scheduled by the energy manager inside the control law
+    // and moved at a finite rate; see `FlyByWire`. It is no longer a boolean the
+    // key sets directly, because "B is down" and "the boards are out" are not
+    // the same statement once the aircraft is managing its own energy.
     // Flaps come out with the gear below a speed the wing actually needs them.
     // Take-off/approach flap, not full landing flap. Full flap at neutral alpha
     // generated enough lift to launch the aircraft hands-off before rotation and
@@ -416,6 +436,7 @@ export class FlightDynamics {
     }
 
     state.verticalSpeed = state.velocity.y;
+    state.speedBrake = this.controls.airbrake;
     state.directLaw = input.directLaw || config.law === "direct";
     state.controlLaw = state.directLaw ? "direct" : config.law;
     this.updateGroundState(state, spec, airframe, config, groundHeight);
@@ -483,6 +504,11 @@ export class FlightDynamics {
         // controller can crossfade between the two instead of switching.
         law: config.law,
         directDemand: input.directLaw,
+        // A/D fighter steering and the B speed brake / Tactical Break modifier.
+        // Both are demands the control law interprets; neither reaches the
+        // integrator except through the surfaces the law ends up moving.
+        turn: input.turn ?? 0,
+        breakDemand: input.brake,
         envelopeProtection: config.envelopeProtection
       },
       {
@@ -497,6 +523,12 @@ export class FlightDynamics {
         pitchAttitude: Math.asin(THREE.MathUtils.clamp(this.forward.y, -1, 1)),
         airspeed,
         mach: state.mach,
+        // Last step's dynamic pressure: the turn director and energy manager
+        // need q̄ to state their answers in g, and it is measured a few
+        // milliseconds before the aero pass recomputes it.
+        dynamicPressure: state.dynamicPressure,
+        verticalSpeed: state.velocity.y,
+        altitudeAGL: state.position.y - groundHeight,
         onGround: state.landed,
         gearDown: state.gearDown,
         groundHeadingError: this.groundHeadingReference === null
@@ -777,11 +809,33 @@ export class FlightDynamics {
   ): void {
     state.throttle = THREE.MathUtils.clamp(state.throttle + input.throttle * 0.5 * dt, 0, 1);
 
+    // ── The energy manager's throttle ceiling ────────────────────────────────
+    // A speed brake is only a speed brake if the engine lets it be one: with
+    // reheat lit the boards are worth less thrust than the burner adds, so B
+    // deployed fully still *accelerates* the aircraft. Since reheat latches,
+    // that leaves a player who lit it once wondering why the brake does nothing
+    // at all. Closing the throttle and opening the boards is one decision, so
+    // the manager makes it as one. See `TacticalBreak`.
+    //
+    // Applied as a ceiling that eases in, never as a command: it can only take
+    // power away, the pilot's lever position is untouched underneath it, and
+    // the moment the schedule retracts the boards the ceiling lifts with them.
+    const ceiling = this.fbw.telemetry.throttleLimit;
+    if (ceiling < 1) {
+      state.throttle = Math.min(
+        state.throttle,
+        THREE.MathUtils.lerp(state.throttle, ceiling, 1 - Math.exp(-3.5 * dt))
+      );
+    }
+
     // The burner needs the engine near military power and fuel in the tanks.
     // Military power alone is *not* reheat: an F-22 supercruises past Mach 1.4
     // dry at altitude, and cannot pass Mach 1 dry down low. Both are correct,
     // and both are what makes the burner worth having.
-    const wantsBurner = input.afterburner && state.throttle > 0.55 && state.fuel > 0;
+    const wantsBurner = input.afterburner
+      && !this.fbw.telemetry.suppressAfterburner
+      && state.throttle > 0.55
+      && state.fuel > 0;
     const spoolRate = wantsBurner ? AFTERBURNER_SPOOL_UP : AFTERBURNER_SPOOL_DOWN;
     state.afterburnerLevel = THREE.MathUtils.clamp(
       state.afterburnerLevel + (wantsBurner ? spoolRate : -spoolRate) * dt,

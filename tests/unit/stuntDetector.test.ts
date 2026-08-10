@@ -8,6 +8,7 @@ import {
   type FlightState
 } from "../../src/aircraft/FlightDynamics";
 import { StuntDetector, type StuntEvent } from "../../src/aircraft/StuntDetector";
+import { ManeuverObserver, type ManeuverStateSnapshot } from "../../src/aircraft/ManeuverState";
 import { getAircraftById } from "../../src/data/aircraft";
 
 const spec = getAircraftById("f-22-raptor");
@@ -18,6 +19,7 @@ const neutral: FlightInput = {
   pitch: 0,
   roll: 0,
   yaw: 0,
+  turn: 0,
   throttle: 0,
   pitchTrim: 0,
   brake: false,
@@ -36,24 +38,60 @@ function cruising(speed = 260): FlightState {
   return state;
 }
 
+/**
+ * Build the shared manoeuvre snapshot, exactly as the game loop does.
+ *
+ * The detector reads nothing else — no flight state, no keyboard — so a test
+ * that wants to exercise it has to go through the same observer the runtime
+ * uses. That is the point: there is no back door through which a test could
+ * hand the detector a manoeuvre the simulation did not produce.
+ */
+function observe(
+  observer: ManeuverObserver,
+  dynamics: FlightDynamics,
+  state: FlightState,
+  input: FlightInput,
+  detector: StuntDetector,
+  dt: number
+): Readonly<ManeuverStateSnapshot> {
+  return observer.update(
+    state,
+    spec,
+    dynamics.telemetry,
+    {
+      command: { pitch: input.pitch, roll: input.roll, yaw: input.yaw, turn: input.turn ?? 0 },
+      brakeHeld: input.brake,
+      directHeld: input.directLaw,
+      altitudeMSL: state.position.y,
+      altitudeAGL: state.position.y,
+      source: "player",
+      sessionActive: detector.scoring,
+      sessionId: detector.maneuverAuthority.sessionId
+    },
+    dt
+  );
+}
+
 /** Fly the given input for `seconds`, collecting every stunt recognised. */
 function fly(
   state: FlightState,
   input: Partial<FlightInput>,
   seconds: number,
   detector: StuntDetector,
-  dynamics: FlightDynamics
+  dynamics: FlightDynamics,
+  observer = new ManeuverObserver()
 ): StuntEvent[] {
   const merged = { ...neutral, ...input };
   const events: StuntEvent[] = [];
   const steps = Math.round(seconds / DT);
   for (let i = 0; i < steps; i += 1) {
-    dynamics.update(state, spec, merged, config, NO_WIND, 0, DT);
+    dynamics.update(state, spec, merged, config, NO_WIND, -10_000, DT);
+    const snapshot = observe(observer, dynamics, state, merged, detector, DT);
     // Manoeuvre authority follows the same input that engages the manoeuvre
     // law, exactly as it does in the game loop: a stunt is only scored inside a
     // session the pilot deliberately claimed.
-    detector.setAuthority(merged.directLaw, "player", state);
-    const event = detector.update(state, DT);
+    detector.setAuthority(merged.directLaw, "player", snapshot);
+    const event = detector.update(snapshot, DT);
     if (event) events.push(event);
   }
   return events;
@@ -102,17 +140,19 @@ describe("StuntDetector", () => {
 
     // A cobra is a *brief* pull — hold it longer and it becomes a loop.
     let peakAlpha = 0;
+    const observer = new ManeuverObserver();
     const pull = { ...neutral, pitch: 1, directLaw: true, brake: true };
     for (let i = 0; i < Math.round(0.85 / DT); i += 1) {
-      dynamics.update(state, spec, pull, config, NO_WIND, 0, DT);
-      detector.setAuthority(true, "player", state);
-      detector.update(state, DT);
+      dynamics.update(state, spec, pull, config, NO_WIND, -10_000, DT);
+      const snapshot = observe(observer, dynamics, state, pull, detector, DT);
+      detector.setAuthority(true, "player", snapshot);
+      detector.update(snapshot, DT);
       peakAlpha = Math.max(peakAlpha, Math.abs(state.alpha));
     }
     expect(peakAlpha).toBeGreaterThan(1.15);
 
     // Release and push the nose back down; the cobra is scored on recovery.
-    const recovery = fly(state, { pitch: -0.5, throttle: 1 }, 3, detector, dynamics);
+    const recovery = fly(state, { pitch: -0.5, throttle: 1 }, 3, detector, dynamics, observer);
     expect(recovery.some((event) => event.id === "cobra")).toBe(true);
   });
 
@@ -164,12 +204,14 @@ describe("manoeuvre authority gates scoring", () => {
     const detector = new StuntDetector();
     const dynamics = new FlightDynamics();
     const state = cruising();
+    const observer = new ManeuverObserver();
     const input = { ...neutral, roll: 1, directLaw: true };
     const events: StuntEvent[] = [];
     for (let i = 0; i < Math.round(10 / DT); i += 1) {
-      dynamics.update(state, spec, input, config, NO_WIND, 0, DT);
-      detector.setAuthority(true, "zen", state);
-      const event = detector.update(state, DT);
+      dynamics.update(state, spec, input, config, NO_WIND, -10_000, DT);
+      const snapshot = observe(observer, dynamics, state, input, detector, DT);
+      detector.setAuthority(true, "zen", snapshot);
+      const event = detector.update(snapshot, DT);
       if (event) events.push(event);
     }
     expect(events.length).toBeGreaterThan(0);
@@ -178,18 +220,21 @@ describe("manoeuvre authority gates scoring", () => {
 
   it("keeps the session alive briefly after release, so a cobra can finish", () => {
     const detector = new StuntDetector();
+    const dynamics = new FlightDynamics();
+    const observer = new ManeuverObserver();
     const state = cruising();
-    detector.setAuthority(true, "player", state);
+    const snapshot = observe(observer, dynamics, state, neutral, detector, DT);
+    detector.setAuthority(true, "player", snapshot);
     expect(detector.scoring).toBe(true);
 
-    detector.setAuthority(false, "player", state);
+    detector.setAuthority(false, "player", snapshot);
     // Still scoring the instant the key comes up …
     expect(detector.scoring).toBe(true);
     // … through the recovery …
-    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(state, DT);
+    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(snapshot, DT);
     expect(detector.scoring).toBe(true);
     // … and closed once the grace has run out.
-    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(state, DT);
+    for (let i = 0; i < Math.round(1.2 / DT); i += 1) detector.update(snapshot, DT);
     expect(detector.scoring).toBe(false);
   });
 
@@ -200,12 +245,14 @@ describe("manoeuvre authority gates scoring", () => {
     //.. most of a roll flown unclaimed, which must not count toward the next
     // session's arc.
     fly(state, { roll: 1 }, 1.2, detector, new FlightDynamics());
+    const observer = new ManeuverObserver();
     const events: StuntEvent[] = [];
     const input = { ...neutral, roll: 0 };
     for (let i = 0; i < Math.round(0.5 / DT); i += 1) {
-      dynamics.update(state, spec, input, config, NO_WIND, 0, DT);
-      detector.setAuthority(true, "player", state);
-      const event = detector.update(state, DT);
+      dynamics.update(state, spec, input, config, NO_WIND, -10_000, DT);
+      const snapshot = observe(observer, dynamics, state, input, detector, DT);
+      detector.setAuthority(true, "player", snapshot);
+      const event = detector.update(snapshot, DT);
       if (event) events.push(event);
     }
     expect(events).toHaveLength(0);

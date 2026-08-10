@@ -39,7 +39,17 @@ import { CriticalDamper } from "../utils/smoothing";
  * filter already partially deflected.
  */
 
-export type ControlAxis = "pitch" | "roll" | "yaw";
+/**
+ * The four shaped axes.
+ *
+ * `turn` is not a control surface. It is the A/D fighter-steering *intent* — "put
+ * the aeroplane into a turn this way" — and it is shaped here for the same reason
+ * the others are: a key is a step, and a step in steering intent produces a step
+ * in the bank the director asks for. It is deliberately the slowest and most
+ * heavily damped of the four, because it represents a decision rather than a
+ * hand movement.
+ */
+export type ControlAxis = "pitch" | "roll" | "yaw" | "turn";
 
 export interface AxisShape {
   /**
@@ -72,7 +82,13 @@ export interface AxisShape {
 export const KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
   roll: { deflect: 13.5, centre: 19, expo: 0.42 },
   pitch: { deflect: 10.5, centre: 15, expo: 0.5 },
-  yaw: { deflect: 7.5, centre: 12, expo: 0.55 }
+  yaw: { deflect: 7.5, centre: 12, expo: 0.55 },
+  // Steering intent, not stick position, and close to linear because "how hard
+  // do I want to turn" has no reason to be soft near centre the way a surface
+  // command does. Quick enough that pressing D reads as a decision the aircraft
+  // acts on immediately — the airframe's own roll rate is what actually limits
+  // how fast the bank arrives, and it should be the only thing that does.
+  turn: { deflect: 9, centre: 12, expo: 0.2 }
 };
 
 /**
@@ -96,7 +112,10 @@ export const KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
 export const DIRECT_KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
   roll: { deflect: 26, centre: 30, expo: 0.22 },
   pitch: { deflect: 21, centre: 26, expo: 0.26 },
-  yaw: { deflect: 18, centre: 24, expo: 0.3 }
+  yaw: { deflect: 18, centre: 24, expo: 0.3 },
+  // Unchanged by Direct Law. The turn director is a Normal-Law facility; Shift
+  // hands the aircraft to the pilot rather than making the avionics keener.
+  turn: { deflect: 9, centre: 12, expo: 0.2 }
 };
 
 /**
@@ -110,7 +129,8 @@ export const DIRECT_KEYBOARD_SHAPE: Record<ControlAxis, AxisShape> = {
 export const DIRECT_ANALOG_SHAPE: Record<ControlAxis, AxisShape> = {
   roll: { deflect: 40, centre: 44, expo: 0.18 },
   pitch: { deflect: 36, centre: 40, expo: 0.22 },
-  yaw: { deflect: 30, centre: 34, expo: 0.24 }
+  yaw: { deflect: 30, centre: 34, expo: 0.24 },
+  turn: { deflect: 9, centre: 12, expo: 0.18 }
 };
 
 /**
@@ -124,7 +144,8 @@ export const DIRECT_ANALOG_SHAPE: Record<ControlAxis, AxisShape> = {
 export const ANALOG_SHAPE: Record<ControlAxis, AxisShape> = {
   roll: { deflect: 32, centre: 36, expo: 0.35 },
   pitch: { deflect: 28, centre: 32, expo: 0.4 },
-  yaw: { deflect: 22, centre: 26, expo: 0.45 }
+  yaw: { deflect: 22, centre: 26, expo: 0.45 },
+  turn: { deflect: 9, centre: 12, expo: 0.18 }
 };
 
 /** Below this the stick is centred; above it, the pilot means it. */
@@ -186,18 +207,20 @@ export class ControlShaper {
   private readonly dampers: Record<ControlAxis, CriticalDamper> = {
     pitch: new CriticalDamper(),
     roll: new CriticalDamper(),
-    yaw: new CriticalDamper()
+    yaw: new CriticalDamper(),
+    turn: new CriticalDamper()
   };
 
   private readonly output: Record<ControlAxis, ShapedAxis> = {
     pitch: emptyAxis(),
     roll: emptyAxis(),
-    yaw: emptyAxis()
+    yaw: emptyAxis(),
+    turn: emptyAxis()
   };
 
   /** Drop the stick to centre — a respawn, a pause, or losing window focus. */
   reset(): void {
-    for (const axis of ["pitch", "roll", "yaw"] as const) {
+    for (const axis of ["pitch", "roll", "yaw", "turn"] as const) {
       this.dampers[axis].reset(0);
       this.output[axis] = emptyAxis();
     }

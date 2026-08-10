@@ -7,16 +7,16 @@
  */
 export const keyboardControls = [
   ["W / S", "Throttle — ground and air"],
-  ["A / D", "Rudder — yaw left / right"],
   ["↑ / ↓", "Pitch — nose up / down"],
   ["← / →", "Roll — bank left / right"],
-  ["Q / E", "Rudder (same as A / D)"],
+  ["Q / E", "Rudder — yaw left / right"],
+  ["A / D", "Fighter steering — turn left / right"],
   ["+ / −", "Throttle (also PageUp / PageDown)"],
   ["Space", "Afterburner on / off — also drives the throttle to full"],
   ["Shift", "Direct law while held"],
+  ["B", "Speed brake · Tactical Break with a manoeuvre input"],
   ["L", "Cycle control law"],
   [", / .", "Pitch trim · T resets"],
-  ["B", "Airbrake / wheel brakes"],
   ["G", "Landing gear"],
   ["C", "Camera"],
   ["X", "Pressure wave"],
@@ -27,10 +27,11 @@ export const keyboardControls = [
 export const gamepadControls = [
   ["Left stick", "Roll and pitch"],
   ["Right stick X", "Rudder"],
+  ["D-pad ← / →", "Fighter steering"],
   ["RT / LT", "Throttle up / down"],
   ["A", "Afterburner"],
   ["X", "Direct law"],
   ["B", "Landing gear"],
   ["Y", "Camera"],
-  ["LB", "Airbrake"]
+  ["LB", "Speed brake / Tactical Break"]
 ] as const;

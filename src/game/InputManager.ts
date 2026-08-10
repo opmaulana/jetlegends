@@ -11,11 +11,32 @@ export interface ControlState {
   pitch: number;
   /** -1 (roll left) .. 1 (roll right), after command shaping. */
   roll: number;
-  /** -1 .. 1 rudder command, after command shaping. */
+  /**
+   * -1 (left rudder) .. 1 (right rudder), after command shaping.
+   *
+   * Q/E, and nothing else. This is a rudder pedal: it commands yaw and only yaw.
+   * It does not set a bank target, a pitch demand, a heading or a coordinated
+   * turn — see `turn` for the control that does.
+   */
   yaw: number;
+  /**
+   * -1 (turn left) .. 1 (turn right): the A/D fighter-steering demand.
+   *
+   * Not an axis of the aeroplane. This is *intent* — "steer the fighter this
+   * way" — which `TurnDirector` converts into a bank target, a load factor and
+   * the yaw coordination that goes with them. It composes with everything else:
+   * a pilot can hold D and still add their own pitch, roll and rudder on top.
+   */
+  turn: number;
   /** -1 .. 1 continuous throttle axis. */
   throttle: number;
-  /** Wheel brakes / airbrake. */
+  /**
+   * B, held.
+   *
+   * On the ground: wheel brakes. Airborne on its own: a speed-brake request.
+   * Airborne together with a manoeuvre demand: the Tactical Break modifier. What
+   * it never is, is a scripted manoeuvre — see `TacticalBreak`.
+   */
   brake: boolean;
   /** Afterburner, held. Also drives the throttle to full while it is down. */
   afterburner: boolean;
@@ -50,9 +71,9 @@ export interface ControlState {
   pointerLocked: boolean;
 
   /** Raw, unshaped stick demands — the top of the telemetry chain. */
-  raw: { pitch: number; roll: number; yaw: number };
+  raw: { pitch: number; roll: number; yaw: number; turn: number };
   /** Virtual stick position after filtering, before the expo curve. */
-  filtered: { pitch: number; roll: number; yaw: number };
+  filtered: { pitch: number; roll: number; yaw: number; turn: number };
   /** True while the demand came from a gamepad/stick rather than a key. */
   analog: boolean;
   /**
@@ -69,6 +90,9 @@ type TouchAction =
   | "throttleDown"
   | "afterburner"
   | "direct"
+  | "turnLeft"
+  | "turnRight"
+  | "brake"
   | "gear"
   | "camera"
   | "shockwave"
@@ -78,6 +102,7 @@ const empty: ControlState = {
   pitch: 0,
   roll: 0,
   yaw: 0,
+  turn: 0,
   throttle: 0,
   pitchTrim: 0,
   brake: false,
@@ -93,8 +118,8 @@ const empty: ControlState = {
   lookY: 0,
   zoom: 0,
   pointerLocked: false,
-  raw: { pitch: 0, roll: 0, yaw: 0 },
-  filtered: { pitch: 0, roll: 0, yaw: 0 },
+  raw: { pitch: 0, roll: 0, yaw: 0, turn: 0 },
+  filtered: { pitch: 0, roll: 0, yaw: 0, turn: 0 },
   analog: false,
   virtualStick: null
 };
@@ -131,21 +156,36 @@ export function resolveWheelCameraInput(
 /**
  * The attitude keys.
  *
- * The two hands do different jobs, which is how a real cockpit is laid out and
- * why the keys are split this way:
+ * Four independent demands, all live at once:
  *
  * ```
- *   left hand           right hand
- *   ─────────           ──────────
- *   W / S   throttle    ↑ / ↓   pitch
- *   A / D   rudder      ← / →   roll
+ *   ↑ / ↓   pure pitch          — nose up / down
+ *   ← / →   pure roll           — bank left / right
+ *   Q / E   pure rudder         — yaw left / right
+ *   A / D   fighter steering    — "turn the aeroplane this way"
  * ```
  *
- * A/D used to be a second copy of ←/→, so half the keyboard did nothing the
- * other half did not already do and the rudder was stranded on Q/E where
- * nobody found it. Now the left hand flies the engine and the feet, the right
- * hand flies the stick. Q/E stay live as rudder aliases for anyone who has
- * already learned them.
+ * ## Why A/D and Q/E are no longer the same thing
+ *
+ * They used to be aliases: both were the rudder, so a keyboard with four
+ * lateral keys offered two lateral controls, one of which was hidden. That left
+ * the game with no answer to the single most common thing a player wants to do
+ * — *turn* — other than "bank with → and then remember to pull with ↑". A
+ * beginner banks, sees the aeroplane roll, does not pull, and the nose never
+ * comes round: the aircraft looks like it is turning and is in fact flying
+ * straight ahead on its side.
+ *
+ * So the four keys are now four different intentions. Arrows and Q/E are the
+ * three *axes of the aeroplane* and command nothing but themselves. A/D is the
+ * one control that is not an axis at all: it states an outcome, and
+ * `TurnDirector` works out the bank, load factor and coordination that would
+ * produce it — subject entirely to what the aircraft can actually do from the
+ * state it is in.
+ *
+ * Nothing here is exclusive. `Right + Up + E` is roll, pull and right rudder
+ * simultaneously; `D + Up` is a commanded turn with the pilot adding their own
+ * pull on top. There are no modes and no combinations reserved for a named
+ * manoeuvre.
  *
  * ## Why W/S are deliberately absent here
  *
@@ -164,13 +204,15 @@ export function resolveKeyboardAttitude(keys: ReadonlySet<string>): {
   pitch: number;
   roll: number;
   yaw: number;
+  turn: number;
 } {
   return {
     pitch: (keys.has("ArrowUp") ? 1 : 0) + (keys.has("ArrowDown") ? -1 : 0),
     roll: (keys.has("ArrowRight") ? 1 : 0) + (keys.has("ArrowLeft") ? -1 : 0),
-    yaw:
-      (keys.has("KeyD") || keys.has("KeyE") ? 1 : 0)
-      + (keys.has("KeyA") || keys.has("KeyQ") ? -1 : 0)
+    // Rudder pedals. Q is left, E is right, and neither does anything else.
+    yaw: (keys.has("KeyE") ? 1 : 0) + (keys.has("KeyQ") ? -1 : 0),
+    // Fighter steering. Not rudder, not aileron, not a heading command.
+    turn: (keys.has("KeyD") ? 1 : 0) + (keys.has("KeyA") ? -1 : 0)
   };
 }
 
@@ -212,15 +254,16 @@ const SWALLOWED = new Set([
  * Control scheme
  * ──────────────
  *   W / S            throttle up / down — on the runway and in the air
- *   A / D            rudder — yaw left / right (Q / E alias)
- *   ↑ / ↓            pitch — nose up / down
- *   ← / →            roll — bank left / right
+ *   ↑ / ↓            pitch — nose up / down (pure axis)
+ *   ← / →            roll — bank left / right (pure axis)
+ *   Q / E            rudder — yaw left / right (pure axis)
+ *   A / D            fighter steering — turn the aircraft left / right
  *   + / −            throttle up / down (also PageUp / PageDown)
  *   Space            afterburner on / off — also drives the throttle to full
  *   Shift            momentary Direct law
  *   L                cycle control law: Assisted → Realistic → Direct
  *   , / .            pitch trim wheel · T resets it
- *   B                airbrake / wheel brakes
+ *   B                speed brake / wheel brakes · Tactical Break modifier
  *   X                pressure wave / air-pocket effect
  *   G / C / R / P    gear, camera, restart, pause
  *   Mouse free-look       click+hold LMB to steer; idle = nothing
@@ -327,7 +370,7 @@ export class InputManager {
   }
 
   /** Shaped state of one axis, for the development telemetry panel. */
-  axis(name: "pitch" | "roll" | "yaw"): ShapedAxis {
+  axis(name: "pitch" | "roll" | "yaw" | "turn"): ShapedAxis {
     return this.shaper.read(name);
   }
 
@@ -340,14 +383,17 @@ export class InputManager {
   sample(dt?: number): ControlState {
     const controls: ControlState = {
       ...empty,
-      raw: { pitch: 0, roll: 0, yaw: 0 },
-      filtered: { pitch: 0, roll: 0, yaw: 0 }
+      raw: { pitch: 0, roll: 0, yaw: 0, turn: 0 },
+      filtered: { pitch: 0, roll: 0, yaw: 0, turn: 0 }
     };
 
     const keyboard = resolveKeyboardAttitude(this.keys);
     let rawPitch = keyboard.pitch + this.touchPitch;
     let rawRoll = keyboard.roll + this.touchRoll;
     let rawYaw = keyboard.yaw;
+    let rawTurn = keyboard.turn
+      + (this.touchButtons.has("turnRight") ? 1 : 0)
+      + (this.touchButtons.has("turnLeft") ? -1 : 0);
     let throttleDemand = resolveKeyboardThrottle(this.keys)
       + (this.touchButtons.has("throttleUp") ? 1 : 0)
       + (this.touchButtons.has("throttleDown") ? -1 : 0);
@@ -373,6 +419,7 @@ export class InputManager {
       rawPitch += pad.pitch;
       rawRoll += pad.roll;
       rawYaw += pad.yaw;
+      rawTurn += pad.turn;
       throttleDemand += pad.throttle;
     }
     // A touch stick reports a continuous position too, so it gets the light
@@ -383,6 +430,7 @@ export class InputManager {
     rawPitch = clamp(rawPitch);
     rawRoll = clamp(rawRoll);
     rawYaw = clamp(rawYaw);
+    rawTurn = clamp(rawTurn);
 
     // Sampled before the stick is shaped, because it changes *how* it is shaped.
     // Shift is a held state, never a toggle: the manoeuvre law is somewhere the
@@ -410,17 +458,25 @@ export class InputManager {
       const pitch = this.shaper.update("pitch", rawPitch, dt, analog, directShape);
       const roll = this.shaper.update("roll", rawRoll, dt, analog, directShape);
       const yaw = this.shaper.update("yaw", rawYaw, dt, analog, directShape);
+      const turn = this.shaper.update("turn", rawTurn, dt, analog, directShape);
       controls.pitch = pitch.command;
       controls.roll = roll.command;
       controls.yaw = yaw.command;
-      controls.filtered = { pitch: pitch.filtered, roll: roll.filtered, yaw: yaw.filtered };
+      controls.turn = turn.command;
+      controls.filtered = {
+        pitch: pitch.filtered,
+        roll: roll.filtered,
+        yaw: yaw.filtered,
+        turn: turn.filtered
+      };
     } else {
       controls.pitch = rawPitch;
       controls.roll = rawRoll;
       controls.yaw = rawYaw;
-      controls.filtered = { pitch: rawPitch, roll: rawRoll, yaw: rawYaw };
+      controls.turn = rawTurn;
+      controls.filtered = { pitch: rawPitch, roll: rawRoll, yaw: rawYaw, turn: rawTurn };
     }
-    controls.raw = { pitch: rawPitch, roll: rawRoll, yaw: rawYaw };
+    controls.raw = { pitch: rawPitch, roll: rawRoll, yaw: rawYaw, turn: rawTurn };
     controls.analog = analog;
     controls.virtualStick = null;
 
@@ -471,7 +527,8 @@ export class InputManager {
     controls.pitchTrim = this.pitchTrim;
 
     controls.directLaw = directHeld;
-    controls.brake = this.has("KeyB") || (pad?.brake ?? false);
+    controls.brake =
+      this.has("KeyB") || this.touchButtons.has("brake") || (pad?.brake ?? false);
 
     controls.gearToggle = this.consume("KeyG") || this.consumeTouch("gear") || (pad?.gear ?? false);
     controls.cameraToggle =
@@ -516,6 +573,7 @@ export class InputManager {
     pitch: number;
     roll: number;
     yaw: number;
+    turn: number;
     throttle: number;
     active: boolean;
     afterburner: boolean;
@@ -532,11 +590,16 @@ export class InputManager {
     const pitch = -applyDeadzone(gamepad.axes[1] ?? 0, ANALOG_DEADZONE);
     const yaw = applyDeadzone(gamepad.axes[2] ?? 0, ANALOG_DEADZONE);
     const throttle = (gamepad.buttons[7]?.value ?? 0) - (gamepad.buttons[6]?.value ?? 0);
+    // Fighter steering lands on the D-pad rather than stealing an existing axis:
+    // the right stick stays the rudder it has always been, and the two controls
+    // remain as independent on a pad as they are on the keyboard.
+    const turn = (gamepad.buttons[15]?.pressed ? 1 : 0) - (gamepad.buttons[14]?.pressed ? 1 : 0);
 
     return {
       pitch,
       roll,
       yaw,
+      turn,
       throttle,
       active: Math.abs(roll) + Math.abs(pitch) + Math.abs(yaw) > 0,
       afterburner: gamepad.buttons[0]?.pressed ?? false,

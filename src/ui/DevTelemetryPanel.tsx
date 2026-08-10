@@ -93,6 +93,7 @@ export function DevTelemetryPanel(): JSX.Element | null {
         telemetry ? (
           <div className="devPanel__grid">
             <Row label="law" value={telemetry.law} />
+            <Row label="regime / source" value={`${telemetry.regime} · ${telemetry.maneuverSource}`} />
             <Row
               label="raw p/r/y"
               value={`${axis(telemetry.raw.pitch)} ${axis(telemetry.raw.roll)} ${axis(telemetry.raw.yaw)}`}
@@ -104,6 +105,26 @@ export function DevTelemetryPanel(): JSX.Element | null {
             <Row
               label="command"
               value={`${axis(telemetry.command.pitch)} ${axis(telemetry.command.roll)} ${axis(telemetry.command.yaw)}`}
+            />
+            <Row
+              label="A/D turn · B · Shift"
+              value={`${axis(telemetry.command.turn)} ${telemetry.brakeHeld ? "B" : "–"} ${telemetry.directHeld ? "SH" : "–"}`}
+            />
+            <Row
+              label="turn intensity / bank tgt"
+              value={`${telemetry.turnIntensity.toFixed(2)} / ${degrees(telemetry.turnBankTarget)}`}
+            />
+            <Row
+              label="break / extra G"
+              value={`${telemetry.breakDemand.toFixed(2)} / ${telemetry.commandedExtraLoad.toFixed(2)}`}
+            />
+            <Row
+              label="speed brake / surplus"
+              value={`${telemetry.speedBrake.toFixed(2)} / ${telemetry.energySurplus.toFixed(2)}`}
+            />
+            <Row
+              label="throttle ceiling"
+              value={telemetry.throttleLimit >= 0.999 ? "—" : telemetry.throttleLimit.toFixed(2)}
             />
             <Row
               label="roll rate cmd / act"
@@ -153,8 +174,50 @@ export function DevTelemetryPanel(): JSX.Element | null {
               label="prot α / G / bank"
               value={`${telemetry.alphaProtection.toFixed(2)} ${telemetry.gProtection.toFixed(2)} ${telemetry.bankProtection.toFixed(2)}`}
             />
-            <Row label="departure" value={telemetry.departure.toFixed(2)} />
+            <Row label="departure (law)" value={telemetry.departure.toFixed(2)} />
+            <Row
+              label="surface eff f/s/r"
+              value={`${telemetry.surfaceEffectiveness.flaperon.toFixed(2)} ${telemetry.surfaceEffectiveness.stabilator.toFixed(2)} ${telemetry.surfaceEffectiveness.rudder.toFixed(2)}`}
+            />
+            <Row
+              label="V / M / q"
+              value={`${telemetry.airspeed.toFixed(0)} / ${telemetry.mach.toFixed(2)} / ${Math.round(telemetry.dynamicPressure)}`}
+            />
+            <Row label="yaw rate" value={degrees(telemetry.yawRate)} />
+            <Row
+              label="Es / trend"
+              value={`${Math.round(telemetry.specificEnergy)} m / ${telemetry.energyTrend.toFixed(1)}`}
+            />
+            <Row
+              label="speed / alt trend"
+              value={`${telemetry.speedTrend.toFixed(1)} / ${telemetry.altitudeTrend.toFixed(1)}`}
+            />
+            <Row label="nose vs path" value={degrees(telemetry.flightPathDivergence)} />
+            <Row
+              label="state / severity"
+              value={`${telemetry.departureState} ${telemetry.departureSeverity.toFixed(2)}`}
+            />
+            <Row
+              label="spin / dir / tumble"
+              value={`${telemetry.spinSeverity.toFixed(2)} ${telemetry.spinDirection > 0 ? "R" : telemetry.spinDirection < 0 ? "L" : "–"} ${telemetry.tumbleSeverity.toFixed(2)}`}
+            />
+            <Row
+              label="recovery / session"
+              value={`${telemetry.recovery.toFixed(2)} / #${telemetry.sessionId}`}
+            />
             <Row label="camera lag" value={`${telemetry.cameraLagDegrees.toFixed(1)}°`} />
+            <Row
+              label="cam dist / fov"
+              value={`${telemetry.cameraDistanceScale.toFixed(2)}× / +${telemetry.cameraFovOffset.toFixed(1)}°`}
+            />
+            <Row
+              label="cam lead v / turn"
+              value={`${telemetry.cameraVelocityLead.toFixed(2)} / ${telemetry.cameraTurnLead.toFixed(2)}`}
+            />
+            <Row
+              label="cam world / roll"
+              value={`${telemetry.cameraWorldStabilisation.toFixed(2)} / ${telemetry.cameraRollFollow.toFixed(2)}`}
+            />
             <Row
               label="throttle / reheat"
               value={`${telemetry.throttle.toFixed(2)} / ${telemetry.afterburner.toFixed(2)}`}

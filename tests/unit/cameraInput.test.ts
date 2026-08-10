@@ -13,24 +13,46 @@ import {
 } from "../../src/game/InputManager";
 
 describe("camera input", () => {
-  it("gives each hand its own axes: arrows fly the stick, A/D the rudder", () => {
-    // Right hand — the stick.
-    expect(resolveKeyboardAttitude(new Set(["ArrowUp"]))).toEqual({ pitch: 1, roll: 0, yaw: 0 });
-    expect(resolveKeyboardAttitude(new Set(["ArrowDown"]))).toEqual({ pitch: -1, roll: 0, yaw: 0 });
-    expect(resolveKeyboardAttitude(new Set(["ArrowRight"]))).toEqual({ pitch: 0, roll: 1, yaw: 0 });
-    expect(resolveKeyboardAttitude(new Set(["ArrowLeft"]))).toEqual({ pitch: 0, roll: -1, yaw: 0 });
+  it("gives every intention its own keys: arrows, Q/E and A/D are four different controls", () => {
+    const none = { pitch: 0, roll: 0, yaw: 0, turn: 0 };
 
-    // Left hand — the rudder. A/D used to be a duplicate of the roll arrows,
-    // which left half the keyboard redundant and the rudder stranded on Q/E.
-    expect(resolveKeyboardAttitude(new Set(["KeyD"]))).toEqual({ pitch: 0, roll: 0, yaw: 1 });
-    expect(resolveKeyboardAttitude(new Set(["KeyA"]))).toEqual({ pitch: 0, roll: 0, yaw: -1 });
-    // Q/E stay live for anyone who already learned them.
-    expect(resolveKeyboardAttitude(new Set(["KeyE"]))).toEqual({ pitch: 0, roll: 0, yaw: 1 });
-    expect(resolveKeyboardAttitude(new Set(["KeyQ"]))).toEqual({ pitch: 0, roll: 0, yaw: -1 });
+    // The stick: pure pitch and pure roll, and nothing else.
+    expect(resolveKeyboardAttitude(new Set(["ArrowUp"]))).toEqual({ ...none, pitch: 1 });
+    expect(resolveKeyboardAttitude(new Set(["ArrowDown"]))).toEqual({ ...none, pitch: -1 });
+    expect(resolveKeyboardAttitude(new Set(["ArrowRight"]))).toEqual({ ...none, roll: 1 });
+    expect(resolveKeyboardAttitude(new Set(["ArrowLeft"]))).toEqual({ ...none, roll: -1 });
 
-    // No key drives two axes, and no axis has two unrelated owners.
+    // The pedals. Q is left rudder, E is right rudder, and neither produces a
+    // bank, a pitch demand or a heading — that is what "pure rudder" means.
+    expect(resolveKeyboardAttitude(new Set(["KeyQ"]))).toEqual({ ...none, yaw: -1 });
+    expect(resolveKeyboardAttitude(new Set(["KeyE"]))).toEqual({ ...none, yaw: 1 });
+
+    // Fighter steering. A/D are no longer rudder aliases: they state an
+    // outcome, which `TurnDirector` turns into a bank and a load factor.
+    expect(resolveKeyboardAttitude(new Set(["KeyA"]))).toEqual({ ...none, turn: -1 });
+    expect(resolveKeyboardAttitude(new Set(["KeyD"]))).toEqual({ ...none, turn: 1 });
+    expect(resolveKeyboardAttitude(new Set(["KeyD"])).yaw).toBe(0);
+    expect(resolveKeyboardAttitude(new Set(["KeyA"])).yaw).toBe(0);
+    expect(resolveKeyboardAttitude(new Set(["KeyE"])).turn).toBe(0);
+
+    // No key drives two demands, and no demand has two unrelated owners.
     expect(resolveKeyboardAttitude(new Set(["KeyA"])).roll).toBe(0);
     expect(resolveKeyboardAttitude(new Set(["ArrowLeft"])).yaw).toBe(0);
+    expect(resolveKeyboardAttitude(new Set(["ArrowLeft"])).turn).toBe(0);
+  });
+
+  it("lets every lateral control coexist rather than making them exclusive", () => {
+    // `Shift + → + ↑ + E` is roll, pull and right rudder at once; adding D puts
+    // a steering demand on top of all three. Nothing here is a mode.
+    const all = resolveKeyboardAttitude(
+      new Set(["ArrowRight", "ArrowUp", "KeyE", "KeyD"])
+    );
+    expect(all).toEqual({ pitch: 1, roll: 1, yaw: 1, turn: 1 });
+
+    // Opposing keys cancel within their own demand and leave the others alone.
+    const opposed = resolveKeyboardAttitude(new Set(["KeyQ", "KeyE", "KeyD"]));
+    expect(opposed.yaw).toBe(0);
+    expect(opposed.turn).toBe(1);
   });
 
   it("keeps W/S on the throttle and off the pitch axis", () => {
@@ -184,7 +206,7 @@ describe("the pointer never reaches the flight controls", () => {
     // With no keys held there is no demand, whatever the pointer is doing:
     // the attitude resolver has no pointer input to be influenced by, which is
     // the structural version of the guarantee.
-    expect(resolveKeyboardAttitude(new Set())).toEqual({ pitch: 0, roll: 0, yaw: 0 });
+    expect(resolveKeyboardAttitude(new Set())).toEqual({ pitch: 0, roll: 0, yaw: 0, turn: 0 });
     expect(resolveKeyboardThrottle(new Set())).toBe(0);
   });
 });

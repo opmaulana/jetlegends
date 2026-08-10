@@ -28,6 +28,18 @@ import {
   directManeuverLaw
 } from "./control/DirectManeuverLaw";
 import { dynamicPressureRatio } from "./control/ControlAuthority";
+import {
+  createTurnCommand,
+  turnDirector,
+  type TurnDirectorCommand
+} from "./control/TurnDirector";
+import {
+  createBreakOutput,
+  tacticalBreak,
+  type BreakDemand,
+  type BreakOutput,
+  type BreakSense
+} from "./control/TacticalBreak";
 
 /**
  * The assist layer between the player's stick and the control surfaces.
@@ -84,7 +96,21 @@ export interface FlyByWireInput {
   /** -1..1 pitch trim: a standing bias on the pitch demand. */
   pitchTrim: number;
   roll: number;
+  /** -1..1 pure rudder pedal. Never a bank, pitch or heading command. */
   yaw: number;
+  /**
+   * -1..1 fighter-steering intent from A/D.
+   *
+   * Handed to `TurnDirector`, which converts it into a bank target and a load
+   * factor that the ordinary roll and pitch loops below then fly. It composes
+   * with the pilot's own axes rather than replacing them.
+   */
+  turn: number;
+  /**
+   * True while B is held: a speed-brake request, and — with a manoeuvre demand
+   * alongside it — the Tactical Break modifier. See `TacticalBreak`.
+   */
+  breakDemand: boolean;
   /**
    * The law the player selected: Assisted or Realistic.
    *
@@ -140,6 +166,18 @@ export interface FlyByWireSense {
   airspeed: number;
   /** Flight Mach number — the authority schedule stiffens past the drag rise. */
   mach: number;
+  /**
+   * Dynamic pressure, Pa.
+   *
+   * The turn director and the energy manager both work from the load factor the
+   * wing can actually make, and that is `q̄·S·CL_max/W`. Passing q̄ itself rather
+   * than a normalised proxy is what lets them state the answer in g.
+   */
+  dynamicPressure: number;
+  /** Vertical speed, m/s — the Break gives energy back while climbing. */
+  verticalSpeed: number;
+  /** Height above terrain, m. `Infinity` when it is not known. */
+  altitudeAGL: number;
   /** True while any wheel is on the ground. */
   onGround: boolean;
   /** Landing configuration — softens the protections for the flare. */
@@ -192,6 +230,24 @@ export interface ControlTelemetry {
   effectors: Readonly<EffectorState>;
   /** Share of the pitch axis currently carried by the nozzles, 0..1. */
   thrustVectorShare: number;
+
+  // ── Fighter steering and Tactical Break ───────────────────────────────────
+  /** 0..1 how much of the aircraft the A/D turn director is asking for. */
+  turnIntensity: number;
+  /** Bank the turn director is commanding, radians. Zero when disengaged. */
+  turnBankTarget: number;
+  /** 0..1 measured Break demand — B *plus* a manoeuvre, not B on its own. */
+  breakDemand: number;
+  /** Speed-brake command the energy manager has scheduled, 0..1. */
+  speedBrake: number;
+  /** Ceiling the energy manager is putting on the throttle, 0..1. */
+  throttleLimit: number;
+  /** True while the energy manager is standing the burner down. */
+  suppressAfterburner: boolean;
+  /** 0..1 how much energy the aircraft is carrying above what it can turn with. */
+  energySurplus: number;
+  /** Load factor the directors are asking for above the level-turn hold, g. */
+  commandedExtraLoad: number;
 }
 
 /**
@@ -340,6 +396,24 @@ const GROUND_ROTATE_ATTITUDE = 0.19;
  * aircraft is a trim authority that can quietly *become* the pilot's input.
  */
 const AUTO_TRIM_LIMIT = 0.18;
+/**
+ * Speed-brake travel rate, in fractions of full extension per second.
+ *
+ * The boards on a fighter run out in a little under a second. Rate limiting them
+ * matters for the same reason it matters for every other effector: B is a
+ * digital key, and a step change in drag is a step change in deceleration that
+ * no mechanism could produce.
+ */
+const SPEED_BRAKE_RATE = 1.3;
+/**
+ * Rate the turn director's bank reference is allowed to move, rad/s.
+ *
+ * A ceiling on the *reference*, not on the aeroplane: the roll loop underneath
+ * still has to fly the reference with real ailerons, and how quickly it gets
+ * there is the airframe's business. This exists so that stabbing A or D does
+ * not put a step into the bank error and therefore into the aileron command.
+ */
+const TURN_REFERENCE_RATE = 2.6;
 
 /** Augmentation stood down — at a standstill, where its loops mean nothing. */
 const ZERO_SAS: Readonly<SasOutput> = { pitch: 0, roll: 0, yaw: 0 };
@@ -433,8 +507,42 @@ export class FlyByWire {
     sasYaw: 0,
     directBlend: 0,
     effectors: createEffectorState(),
-    thrustVectorShare: 0
+    thrustVectorShare: 0,
+    turnIntensity: 0,
+    turnBankTarget: 0,
+    breakDemand: 0,
+    speedBrake: 0,
+    throttleLimit: 1,
+    suppressAfterburner: false,
+    energySurplus: 0,
+    commandedExtraLoad: 0
   };
+
+  /** Reused between frames; the control path allocates nothing while flying. */
+  private readonly turn: TurnDirectorCommand = createTurnCommand();
+  private readonly breakOutput: BreakOutput = createBreakOutput();
+  private readonly breakDemandScratch: BreakDemand = {
+    held: false,
+    turn: 0,
+    pitch: 0,
+    roll: 0,
+    yaw: 0
+  };
+  private readonly breakSenseScratch: BreakSense = {
+    airspeed: 0,
+    dynamicPressure: 0,
+    alpha: 0,
+    beta: 0,
+    bank: 0,
+    pitchAttitude: 0,
+    loadFactor: 1,
+    onGround: false,
+    verticalSpeed: 0,
+    altitudeAGL: Infinity,
+    mach: 0
+  };
+  /** Smoothed speed-brake position, so the boards move rather than teleport. */
+  private speedBrake = 0;
 
   /** The crossfade between the normal law and the manoeuvre law. */
   private readonly directBlend = new DirectLawBlend();
@@ -476,6 +584,15 @@ export class FlyByWire {
     this.state.sasYaw = 0;
     this.state.directBlend = 0;
     this.state.thrustVectorShare = 0;
+    this.state.turnIntensity = 0;
+    this.state.turnBankTarget = 0;
+    this.state.breakDemand = 0;
+    this.state.speedBrake = 0;
+    this.state.throttleLimit = 1;
+    this.state.suppressAfterburner = false;
+    this.state.energySurplus = 0;
+    this.state.commandedExtraLoad = 0;
+    this.speedBrake = 0;
   }
 
   /**
@@ -586,9 +703,35 @@ export class FlyByWire {
 
     this.updateDeparture(sense, airframe, gains, dt);
 
+    // ── Fighter steering and Tactical Break ──────────────────────────────────
+    // Both run *before* the control laws and produce nothing but demands the
+    // laws below then fly. Neither touches an orientation, a heading or a rate.
+    //
+    // Both are also faded out by the Direct blend, and that is the substance of
+    // the difference between B and Shift+B: the Break is protected avionics
+    // spending the airframe's capability on the pilot's behalf, and Direct Law
+    // is the pilot being handed the aeroplane. They cannot both be in charge, so
+    // holding Shift progressively takes the directors away — including their
+    // speed-brake scheduling, which reverts to a manual full-boards dump.
+    const directorAuthority = 1 - blend;
+    this.runDirectors(input, sense, airframe, gains, directorAuthority);
+
     const roll = this.rollCommand(input, sense, airframe, gains, dt);
     const pitch = this.pitchCommand(input, sense, airframe, gains, authority, dt);
-    const yaw = this.yawCommand(input, sense, gains, roll.aileron);
+    const yaw = this.yawCommand(input, sense, airframe, gains, roll.aileron);
+
+    // The boards are an effector like any other: commanded here, moved at a
+    // finite rate, and read back by the drag model. A digital key never becomes
+    // an instantaneous full-drag device.
+    const brakeCommand = sense.onGround
+      ? (input.breakDemand ? 1 : 0)
+      : this.breakOutput.speedBrake;
+    const brakeRate = SPEED_BRAKE_RATE * dt;
+    const brakeDelta = THREE.MathUtils.clamp(brakeCommand, 0, 1) - this.speedBrake;
+    this.speedBrake += Math.abs(brakeDelta) <= brakeRate
+      ? brakeDelta
+      : Math.sign(brakeDelta) * brakeRate;
+    controls.airbrake = this.speedBrake;
 
     // ── Departure recovery ────────────────────────────────────────────────────
     // Only reached under a genuine loss of control: high alpha *and* large
@@ -641,6 +784,15 @@ export class FlyByWire {
     );
 
     this.allocateToSurfaces(demand, sense, airframe, controls, dt);
+
+    this.state.turnIntensity = this.turn.intensity;
+    this.state.turnBankTarget = this.turn.bankTarget;
+    this.state.breakDemand = this.breakOutput.demand;
+    this.state.speedBrake = this.speedBrake;
+    this.state.throttleLimit = this.breakOutput.throttleLimit;
+    this.state.suppressAfterburner = this.breakOutput.suppressAfterburner;
+    this.state.energySurplus = this.breakOutput.energySurplus;
+    this.state.commandedExtraLoad = this.turn.extraLoad;
 
     this.publish(
       controls,
@@ -707,6 +859,67 @@ export class FlyByWire {
     this.state.bankProtection = 1 - bankAllowance;
     this.state.departure = this.departure;
     this.state.effectors = this.effectors;
+  }
+
+  /**
+   * Run the turn director and the Tactical Break for this frame.
+   *
+   * Both write into reused scratch objects and produce only demands. `authority`
+   * is `1 − directBlend`, so holding Shift progressively takes both directors
+   * away and hands the aeroplane to the pilot — the whole distinction between
+   * `B + D` and `Shift + B + D`.
+   */
+  private runDirectors(
+    input: FlyByWireInput,
+    sense: FlyByWireSense,
+    airframe: AirframeModel,
+    gains: LawGains,
+    authority: number
+  ): void {
+    const senseScratch = this.breakSenseScratch;
+    senseScratch.airspeed = sense.airspeed;
+    senseScratch.dynamicPressure = sense.dynamicPressure;
+    senseScratch.alpha = sense.alpha;
+    senseScratch.beta = sense.beta;
+    senseScratch.bank = sense.bank;
+    senseScratch.pitchAttitude = sense.pitchAttitude;
+    senseScratch.loadFactor = sense.loadFactor;
+    senseScratch.onGround = sense.onGround;
+    senseScratch.verticalSpeed = sense.verticalSpeed;
+    senseScratch.altitudeAGL = sense.altitudeAGL;
+    senseScratch.mach = sense.mach;
+
+    turnDirector(
+      input.turn * authority,
+      senseScratch,
+      airframe,
+      gains.gLimit,
+      this.turn
+    );
+
+    const demand = this.breakDemandScratch;
+    demand.held = input.breakDemand;
+    demand.turn = input.turn;
+    demand.pitch = input.pitch;
+    demand.roll = input.roll;
+    demand.yaw = input.yaw;
+
+    tacticalBreak(
+      demand,
+      senseScratch,
+      airframe,
+      gains.gLimit,
+      // "Managed" is the protected schedule. Under Direct Law there is no
+      // schedule: B is a manual full-boards dump and the consequences are the
+      // pilot's, which is exactly what Shift + B is for.
+      authority > 0.5,
+      this.turn,
+      this.breakOutput
+    );
+    // Fade the break's own demands with the same authority, so releasing into
+    // Direct Law does not leave a standing g command behind.
+    this.turn.extraLoad *= authority;
+    this.breakOutput.demand *= authority;
   }
 
   /**
@@ -784,6 +997,57 @@ export class FlyByWire {
     const margin = Math.max(0, gains.bankLimit - Math.abs(bank));
     const brakeRate = Number.isFinite(margin) ? Math.sqrt(2 * ROLL_BRAKE * margin) : Infinity;
     let bankAllowance = 1;
+
+    // ── The turn director owns the bank the pilot is not commanding ──────────
+    // A/D and the roll axis are not rivals and must not be blended into one
+    // number: they are different statements. The roll axis says "roll now", the
+    // director says "be banked *there*". So the director drives the same bank
+    // *reference* the roll axis leaves behind when it is released, which means
+    // holding D banks the aircraft and holds it, holding → and D together lets
+    // the pilot roll straight through the director's target, and releasing →
+    // hands the aircraft back to the director rather than freezing it wherever
+    // the manual roll happened to stop.
+    //
+    // The pilot always wins while the stick is deflected. That is not a
+    // priority scheme — it is what "the arrows are a pure axis" means.
+    const turn = this.turn;
+    const directing = turn.intensity > 0.01 && magnitude <= STICK_DEADBAND;
+    if (directing) {
+      // ── The bank limit does not apply to the director ─────────────────────
+      // `gains.bankLimit` exists to stop a *player* over-banking with the roll
+      // axis and ending up somewhere they did not intend. The turn director is
+      // not a player: it has already worked out the steepest bank the wing can
+      // support from the load factor actually available, and clamping that to
+      // the assisted law's 71° ceiling was capping the commanded turn at about
+      // half the aircraft's capability. The result was the worst of both — a
+      // spectacular bank angle with a turn rate a manually flown roll-and-pull
+      // comfortably beat, which is precisely the wrong lesson for the control
+      // that is supposed to be the easy way to turn.
+      const target = turn.bankTarget;
+      // Slew the reference rather than jumping it, so the aileron command that
+      // comes out of the bank error below is continuous from the first frame.
+      const step = TURN_REFERENCE_RATE * dt;
+      const error = target - this.bankReference;
+      this.bankReference += Math.abs(error) <= step ? error : Math.sign(error) * step;
+      const rate = THREE.MathUtils.clamp(
+        (this.bankReference - bank) * BANK_TRACK_GAIN,
+        -Math.min(turn.rollRate, gains.maxRollRate),
+        Math.min(turn.rollRate, gains.maxRollRate)
+      );
+      this.lastRollRateCommand = rate;
+      const speedD = Math.max(50, sense.airspeed);
+      const ff = THREE.MathUtils.clamp(
+        (-airframe.clP * ((rate * airframe.span) / (2 * speedD)))
+          / Math.max(0.01, airframe.clAileron),
+        -0.85,
+        0.85
+      );
+      return {
+        aileron: THREE.MathUtils.clamp(ff + (rate - sense.rollRate) * ROLL_RATE_GAIN, -1, 1),
+        rateCommand: rate,
+        bankProtection: 1
+      };
+    }
 
     let rateCommand: number;
     if (magnitude > STICK_DEADBAND) {
@@ -985,11 +1249,25 @@ export class FlyByWire {
     // Compensating with cos(pitch attitude) makes centred stick mean "hold the
     // path you are on", level or climbing, which is both the correct
     // flight-path-stable behaviour and the only one a player can predict.
-    const cosBank = Math.max(0.25, Math.cos(sense.bank));
+    // ── The turn compensation has to reach the load a steep turn needs ───────
+    // A level turn at bank φ needs n = 1/cos φ, and this is the term that
+    // supplies it. It used to be capped at 4 g, which quietly broke every turn
+    // steeper than 76°: the aircraft would roll to the bank it was asked for,
+    // refuse to pull more than 4 g, and then *mush* — descending out of the turn
+    // at a fraction of the heading rate it should have had. Holding D produced a
+    // spectacular 78° of bank and about 7°/s of actual turn, which is the
+    // "I can see it bank but the nose isn't going anywhere" complaint restated
+    // as a number.
+    //
+    // The cap is now the law's own structural limit, which is what it should
+    // always have been. The thing it was really guarding against — an unusual
+    // attitude demanding a load factor the wing cannot make — is already handled
+    // properly downstream by `noseUpAllowed`, which fades the authority out
+    // continuously as alpha and g run out. A fixed number here could only ever
+    // be wrong at one speed.
+    const cosBank = Math.max(0.1, Math.cos(sense.bank));
     const pathHold = Math.cos(THREE.MathUtils.clamp(sense.pitchAttitude, -1.45, 1.45));
-    // Turn compensation, capped so an over-banked recovery cannot demand a load
-    // factor the wing has no hope of making.
-    const holdG = Math.min(pathHold / cosBank, 4);
+    const holdG = Math.min(pathHold / cosBank, gains.gLimit);
     // A level turn is not a zero-pitch-rate condition: the nose has to track
     // round the horizon at q = (g/V)·sin φ·tan φ. Since C* counts pitch rate as
     // part of the demand, leaving that term out means the loop reads a
@@ -1003,9 +1281,20 @@ export class FlyByWire {
     );
     const holdCStar = holdG + turnPitchRate;
 
+    // The directors' load demand rides on top of the pilot's own stick, through
+    // the same protections. That is what makes the Break "aggressive protected
+    // avionics" rather than a second law: at 480 kt the aircraft delivers nearly
+    // all of it, near the stall `noseUpAllowed` eats nearly all of it, and
+    // neither case is special-cased anywhere.
+    const directorLoad = this.turn.extraLoad;
+    const directorTerm = directorLoad >= 0
+      ? directorLoad * noseUpAllowed
+      : directorLoad * noseDownAllowed;
+
     let demand = stick >= 0
       ? holdCStar + stick * gains.pullDemand * noseUpAllowed
       : holdCStar + stick * gains.pushDemand * noseDownAllowed;
+    demand += directorTerm;
     demand = THREE.MathUtils.clamp(demand, gains.gLimitNegative, gains.gLimit + 6);
 
     // C*: load factor blended with pitch rate. The pitch-rate term is what makes
@@ -1035,6 +1324,7 @@ export class FlyByWire {
       || Math.abs(sense.pitchAttitude) > 0.3
       || Math.abs(sense.pitchRate) > 0.06
       || alphaUsed > 0.25
+      || this.turn.intensity > 0.02
       || this.departure > 0.01;
     if (gains.autoTrimGain > 0 && !manoeuvring) {
       this.autoTrim = THREE.MathUtils.clamp(
@@ -1084,6 +1374,7 @@ export class FlyByWire {
   private yawCommand(
     input: FlyByWireInput,
     sense: FlyByWireSense,
+    airframe: AirframeModel,
     gains: LawGains,
     aileron: number
   ): number {
@@ -1098,19 +1389,63 @@ export class FlyByWire {
         1
       );
     }
-    if (Math.abs(input.yaw) > STICK_DEADBAND) {
-      // Normal law commands a yaw *rate*, not unlimited rudder deflection. Raw
-      // rudder at speed drove the lightly damped Dutch-roll mode past 600°/s,
-      // which looked like a random teleport rather than a turn.
-      const targetYawRate = input.yaw * 0.7;
-      return THREE.MathUtils.clamp((targetYawRate - sense.yawRate) * 0.9, -1, 1);
-    }
+    // ── Pilot rudder and turn coordination, together ─────────────────────────
+    // These used to be exclusive: any pedal input switched the coordinator off
+    // entirely. That put a discontinuity at the deadband — a hair of rudder
+    // deleted every bit of yaw damping the aircraft had — and it meant a pilot
+    // could not add a touch of rudder to a coordinated turn without the turn
+    // stopping being coordinated.
+    //
+    // So both run, and the coordinator is faded out in proportion to how much
+    // pedal the pilot is actually using. A light touch is a nudge inside a
+    // coordinated turn; full pedal is a deliberate slip, a knife-edge or a
+    // departure entry, and by then the coordinator is gone. Q/E remain a pure
+    // yaw axis throughout: nothing here produces bank, pitch, or a heading.
+    const pedal = THREE.MathUtils.clamp(input.yaw, -1, 1);
+    const pedalMagnitude = Math.abs(pedal);
+    // Normal law commands a yaw *rate*, not unlimited rudder deflection. Raw
+    // rudder at speed drove the lightly damped Dutch-roll mode past 600°/s,
+    // which looked like a random teleport rather than a turn.
+    //
+    // ── Why the commanded rate is scheduled with q̄ ──────────────────────────
+    // A flat 0.7 rad/s at every speed made the pedals the *best* turning control
+    // in the aircraft: at 500 kt, full rudder settled into a 20° skid that swung
+    // the nose round faster than a properly flown 78° banked turn did. That is
+    // both wrong and backwards — it rewarded flying the aeroplane sideways, and
+    // it made Q/E indistinguishable from a turn command, which is exactly what
+    // splitting them from A/D was meant to end.
+    //
+    // A real pedal is a force the pilot pushes against, and the sideslip it buys
+    // falls away as dynamic pressure rises, because the fin is fighting back
+    // harder. Scheduling the commanded rate the same way keeps full authority
+    // where the rudder genuinely matters — slow, high alpha, post-stall nose
+    // pointing, spin entry and recovery — and makes it a firm slip rather than a
+    // flat skid at the top of the envelope.
+    const pedalAuthority = THREE.MathUtils.lerp(
+      0.75,
+      0.22,
+      dynamicPressureRatio(sense.airspeed, airframe)
+    );
+    const pilotRudder = pedalMagnitude > STICK_DEADBAND
+      ? THREE.MathUtils.clamp((pedal * pedalAuthority - sense.yawRate) * 0.9, -1, 1)
+      : 0;
+
     // Aileron produces adverse yaw, and the amount is known: cancel it directly
     // rather than waiting for the sideslip it causes to show up in beta. That
     // feed-forward is what keeps a rolling entry clean instead of fishtailing
     // into the turn and then correcting.
     const adverseYaw = aileron * 0.07;
     const damper = sense.beta * 0.95 - sense.yawRate * 0.62 + adverseYaw;
-    return THREE.MathUtils.clamp(damper * gains.coordination, -0.75, 0.75);
+    // A commanded turn asks for tighter coordination than ordinary flight, so
+    // the nose tracks round the turn instead of sliding out of it — the single
+    // behaviour that makes A/D read as "the fighter is steering".
+    const coordination = Math.max(gains.coordination, this.turn.coordination);
+    const damperShare = Math.max(0, 1 - pedalMagnitude * 1.6);
+    const coordinated = THREE.MathUtils.clamp(
+      damper * coordination * damperShare,
+      -0.75,
+      0.75
+    );
+    return THREE.MathUtils.clamp(pilotRudder + coordinated, -1, 1);
   }
 }

@@ -3,6 +3,10 @@ import type { Aircraft } from "../aircraft/Aircraft";
 import { rebaseRenderPosition, renderFrameRotation } from "./FloatingOrigin";
 import type { ECEFCoord } from "../world/GeoCoordinates";
 import { CriticalDamper, approachFactor } from "../utils/smoothing";
+import {
+  createManeuverCameraState,
+  type ManeuverCameraState
+} from "./ManeuverCameraDirector";
 
 /** Never let the camera get closer than this to the ground. */
 const GROUND_CLEARANCE = 4;
@@ -130,6 +134,19 @@ export class CameraController {
   private shake = 0;
   /** 0..1 crossfade into the manoeuvre-law camera; see `setManeuverBlend`. */
   private maneuverBlend = 0;
+  /**
+   * The framing `ManeuverCameraDirector` has asked for.
+   *
+   * Held rather than passed per call, because the director runs once per frame
+   * in the game loop and the camera is updated from several places (the idle
+   * shot, the flying shot, the menu backdrop) that must all see the same
+   * framing. A default-constructed state is exactly "no manoeuvre", so a camera
+   * nobody has told about the aircraft behaves as it always did.
+   */
+  private maneuverCamera: Readonly<ManeuverCameraState> = createManeuverCameraState();
+  /** Where the aircraft is actually going — the high-alpha shot needs it. */
+  private readonly velocityDirection = new THREE.Vector3(0, 0, 1);
+  private hasVelocityDirection = false;
   /** Elapsed seconds driving the buffet oscillator. */
   private shakeTime = 0;
   /** Buffet displacement currently baked into the camera, removed each frame. */
@@ -175,6 +192,20 @@ export class CameraController {
   private readonly frameForward = new THREE.Vector3();
   private readonly frameRight = new THREE.Vector3();
   private readonly frameUp = new THREE.Vector3();
+  /**
+   * A very slowly tracking copy of the frame's forward direction.
+   *
+   * This is what "world stabilisation" is built out of. During a spin the
+   * airframe's heading sweeps through a full circle every second or so; a camera
+   * offset built from it orbits with the aeroplane, and the result on screen is
+   * a stationary aircraft in a spinning world — the exact opposite of what is
+   * happening. Blending the offset toward this near-fixed direction instead lets
+   * the aircraft rotate *inside* the frame against a readable horizon, which is
+   * the only way a spin is legible from outside at all.
+   */
+  private readonly stableForward = new THREE.Vector3(0, 0, 1);
+  /** The offset direction actually used, after world stabilisation. */
+  private readonly framingForward = new THREE.Vector3();
   private readonly cameraUp = new THREE.Vector3(0, 1, 0);
 
   /** Velocity of the position spring, so it is a spring and not a lerp. */
@@ -273,6 +304,25 @@ export class CameraController {
       : 0;
   }
 
+  /**
+   * Adopt the framing the manoeuvre camera director has derived.
+   *
+   * The director watches the aircraft's *trajectory*; this class remains the
+   * execution layer that springs toward what it asked for. Keeping the two
+   * apart is what stops the camera from ever inferring a manoeuvre from a key:
+   * nothing that reaches this method has seen an input.
+   */
+  setManeuverCamera(state: Readonly<ManeuverCameraState>): void {
+    this.maneuverCamera = state;
+  }
+
+  /** The direction the aircraft is actually travelling, for high-alpha framing. */
+  setVelocityDirection(direction: THREE.Vector3): void {
+    if (!Number.isFinite(direction.lengthSq()) || direction.lengthSq() < 1e-6) return;
+    this.velocityDirection.copy(direction).normalize();
+    this.hasVelocityDirection = true;
+  }
+
   /** Remove residual buffet/crash impulses before a stabilized camera ride. */
   clearShake(): void {
     this.shake = 0;
@@ -302,6 +352,8 @@ export class CameraController {
     this.frameInitialised = false;
     this.frameLag = 0;
     this.zenTime = 0;
+    this.hasVelocityDirection = false;
+    this.stableForward.set(0, 0, 0);
     this.cameraUp.set(0, 1, 0);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.smoothedLook);
@@ -333,6 +385,13 @@ export class CameraController {
     this.offsetVelocity.applyQuaternion(rotation);
     if (this.frameInitialised) this.frameQuaternion.premultiply(rotation).normalize();
     this.cameraUp.applyQuaternion(rotation).normalize();
+    // Directions in the render frame turn with it. Left behind, the world
+    // stabilisation reference would point somewhere else entirely and the shot
+    // would swing round the aircraft on the frame after every rebase.
+    if (this.stableForward.lengthSq() > 1e-6) {
+      this.stableForward.applyQuaternion(rotation).normalize();
+    }
+    if (this.hasVelocityDirection) this.velocityDirection.applyQuaternion(rotation).normalize();
   }
 
   update(
@@ -357,6 +416,12 @@ export class CameraController {
     this.camera.position.sub(this.shakeOffset);
     this.shakeOffset.set(0, 0, 0);
     this.shake = stableRide ? 0 : Math.max(0, this.shake - dt * 1.6);
+    // Buffet the director derived from measured separation and load. A floor
+    // rather than an addition, so it cannot compound with the weather's own
+    // turbulence into something violent.
+    if (!stableRide && this.mode !== "Cockpit") {
+      this.shake = Math.max(this.shake, this.maneuverCamera.buffet * 0.45);
+    }
 
     const state = aircraft.state as Aircraft["state"] | undefined;
     const speed = state?.airspeed ?? 0;
@@ -369,7 +434,12 @@ export class CameraController {
     // arrives with reheat and leaves with it reads as speed.
     const speedStretch = THREE.MathUtils.smoothstep(speed, 180, 620) * 6 + reheat * 2.5;
     const baseFov = this.mode === "Cockpit" ? 74 : this.mode === "Cinematic" ? 70 : 60;
-    const targetFov = this.mode === "Cockpit" ? baseFov : baseFov + speedStretch;
+    // The cockpit is welded to the airframe and is deliberately excluded from
+    // every cinematic term: pointing the pilot's own view away from the nose
+    // because a manoeuvre was detected is not a camera decision, it is a lie.
+    const targetFov = this.mode === "Cockpit"
+      ? baseFov
+      : baseFov + speedStretch + this.maneuverCamera.fovOffset;
     // Slow on purpose. Field of view is the one channel a viewer reads as the
     // *shot* changing rather than the aircraft moving, so it has to arrive
     // well behind the throttle — a FOV that tracks reheat closely pumps the
@@ -483,6 +553,14 @@ export class CameraController {
     this.frameForward.set(0, 0, 1).applyQuaternion(this.frameQuaternion);
     this.frameRight.set(1, 0, 0).applyQuaternion(this.frameQuaternion);
     this.frameUp.set(0, 1, 0).applyQuaternion(this.frameQuaternion);
+
+    // The world-stabilised reference follows the airframe only over seconds, so
+    // rotation faster than that simply does not reach it.
+    if (!this.frameInitialised || this.stableForward.lengthSq() < 1e-6) {
+      this.stableForward.copy(this.frameForward);
+    } else {
+      this.stableForward.lerp(this.frameForward, approachFactor(0.7, dt)).normalize();
+    }
   }
 
   private updateChase(
@@ -547,23 +625,36 @@ export class CameraController {
     // viewer and the world spins instead of the aeroplane.
     const positionBoost = 1 + aggressiveness * 0.75;
     const attitudeEase = (1 - aggressiveness * 0.45) * (1 - maneuverStabilise * 0.62);
+    const maneuver = this.maneuverCamera;
     const baseTrackRate = cinematic ? FRAME_TRACK_RATE * 0.7 : FRAME_TRACK_RATE;
     this.trackFrame(
       aircraft,
       dt,
-      baseTrackRate * attitudeEase,
+      baseTrackRate * attitudeEase * maneuver.trackRateScale,
       // Let the frame trail further behind the airframe while manoeuvring. The
       // lag clamp exists so the camera can never be *lost*, but at Direct-Law
       // rates the aircraft crosses the normal allowance every few frames, and a
       // clamp that fires every frame is a hard correction every frame — judder
       // on top of the rotation it was meant to contain.
-      MAX_FRAME_LAG * (1 + maneuverStabilise * 1.5)
+      MAX_FRAME_LAG * (1 + maneuverStabilise * 1.5) * maneuver.lagScale
     );
+
+    // The direction the chase offset is built from. At `worldStabilisation` = 0
+    // this is the airframe reference and the camera rides the aeroplane; at 1 it
+    // is the near-fixed world direction and the aeroplane rotates in frame.
+    this.framingForward
+      .copy(this.frameForward)
+      .lerp(this.stableForward, maneuver.worldStabilisation);
+    if (this.framingForward.lengthSq() < 1e-6) this.framingForward.copy(this.frameForward);
+    this.framingForward.normalize();
 
     // Distance gets its own spring so it can breathe with the shot — a little
     // further out under load, so a hard pull reveals more of where the aircraft
     // is going rather than filling the frame with aeroplane.
-    const baseDistance = (cinematic ? 2.45 : CHASE_DISTANCE_SPANS) * size * this.zoom;
+    const baseDistance = (cinematic ? 2.45 : CHASE_DISTANCE_SPANS)
+      * size
+      * this.zoom
+      * maneuver.distanceScale;
     const distance = this.distanceSpring.step(1 + this.inertiaSpring.position * 0.28, 4, dt)
       * baseDistance;
     const height = (cinematic ? 0.58 : CHASE_HEIGHT_SPANS) * size;
@@ -579,12 +670,12 @@ export class CameraController {
     // aircraft by the free-look angles. Rotating the offset rather than the
     // camera keeps the aeroplane in frame while the view orbits it.
     this.offset
-      .copy(this.frameForward)
+      .copy(this.framingForward)
       .multiplyScalar(-distance)
-      .addScaledVector(this.frameRight, side);
+      .addScaledVector(this.frameRight, side + maneuver.lateralOffset * size);
     // Lift along world up, not the airframe's, so the camera doesn't rise and
     // fall through the aircraft as it rolls.
-    this.offset.y += height;
+    this.offset.y += height + maneuver.verticalOffset * size;
     this.applyLook(this.offset);
 
     // ── The camera rides the aircraft; only the framing eases ───────────────
@@ -638,7 +729,13 @@ export class CameraController {
     // world genuinely is spinning, because the camera was told to spin with it.
     const rollBlend = freeLookActive
       ? 0
-      : HORIZON_ROLL_BLEND * (1 - aggressiveness * 0.4) * (1 - maneuverStabilise * 0.8);
+      : HORIZON_ROLL_BLEND
+        * (1 - aggressiveness * 0.4)
+        * (1 - maneuverStabilise * 0.8)
+        // The director's own reading of how much of the roll is worth carrying,
+        // derived from the measured rate and from any departure under way.
+        * maneuver.rollFollow
+        * (1 - maneuver.worldStabilisation * 0.85);
     this.tmp.copy(WORLD_UP).lerp(this.frameUp, rollBlend);
     if (this.tmp.lengthSq() < 1e-6) this.tmp.copy(WORLD_UP);
     this.cameraUp.lerp(this.tmp.normalize(), approachFactor(6, dt)).normalize();
@@ -685,10 +782,19 @@ export class CameraController {
     // world it's flying into visible above it — but aim at the aeroplane itself
     // once the view has been swung away, otherwise orbiting round the nose
     // points the camera off into empty sky.
-    const lead = freeLookActive ? 0 : 0.92 * size;
+    const lead = freeLookActive ? 0 : (0.92 + maneuver.turnLead) * size;
     this.lookTarget
       .copy(aircraft.position)
       .addScaledVector(this.frameForward, lead);
+    // ── The high-alpha shot ─────────────────────────────────────────────────
+    // Lead the *velocity* vector as well as the nose. In ordinary flight the two
+    // point the same way and this changes nothing; at 60° alpha they are most of
+    // a right angle apart, and aiming between them is what puts the nose and the
+    // flight path in the same frame — which is the entire visual content of a
+    // Cobra or a post-stall reversal.
+    if (!freeLookActive && this.hasVelocityDirection && maneuver.velocityLead > 0.001) {
+      this.lookTarget.addScaledVector(this.velocityDirection, maneuver.velocityLead * size);
+    }
     // At altitude, reveal a little more of the ground and curved horizon below
     // the jet. The old fixed upward bias could leave a climb framed against
     // featureless sky, making a real increase in altitude look visually capped.

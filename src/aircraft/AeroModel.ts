@@ -128,6 +128,49 @@ export interface AirframeModel {
   clBeta: number;
   /** Roll damping, dCl/dp̂. */
   clP: number;
+  /**
+   * Peak autorotative rolling moment once the wing is fully separated.
+   *
+   * ## Why a spin needs its own term, and why this is the whole of it
+   *
+   * Below the stall, roll rate is self-damping: the down-going wing meets the
+   * relative wind at a higher local angle of attack, makes more lift, and pushes
+   * the roll back. That is `clP`, and it is negative.
+   *
+   * Past the stall the same geometry produces the opposite answer. The
+   * down-going wing's local alpha increase now takes it *further* past CL_max, so
+   * it makes *less* lift than the up-going one and the roll is reinforced. The
+   * aircraft is now a machine that converts its own rotation into more rotation,
+   * and that — not a rudder input, not a key — is what a spin is.
+   *
+   * Modelled as a saturating term rather than a linear derivative, because it is
+   * one physically. The autorotative moment peaks at a moderate roll rate and
+   * falls away beyond it, while `clP`'s honest linear damping keeps growing. The
+   * two therefore cross, and the crossing point is the steady spin rate — an
+   * equilibrium the aircraft finds for itself, from its own coefficients, rather
+   * than a number written down anywhere. Change the airframe and the spin rate
+   * changes with it.
+   */
+  clPAuto: number;
+  /**
+   * Rolling moment from yaw rate, dCl/dr̂ — positive.
+   *
+   * In a yaw the outer wing travels faster, makes more lift, and rolls the
+   * aircraft into the yaw. Ordinary flight barely notices it; it is one of the
+   * two couplings that make a spin sustain itself, the other being `cnPAuto`.
+   */
+  clR: number;
+  /**
+   * Pro-spin yawing moment from roll rate once separated, positive.
+   *
+   * The other half of the coupling. The down-going stalled wing is also the
+   * draggier one, so autorotation yaws the aircraft in the direction it is
+   * rolling — which feeds sideslip, which feeds the roll. Together with
+   * `clPAuto` this closes the loop that distinguishes a spin from a steep spiral:
+   * a spiral is a normal, attached, over-banked turn, and no amount of it ever
+   * becomes autorotative.
+   */
+  cnPAuto: number;
   /** Aileron roll authority. */
   clAileron: number;
   /** Weathercock stability, dCn/dβ — positive yaws into the relative wind. */
@@ -318,6 +361,13 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
 
     clBeta: -0.11,
     clP: -0.52,
+    // Sized against `clAileron` rather than picked in isolation: at its peak the
+    // autorotative moment is roughly half of full aileron, so opposite stick can
+    // still fight a developing departure but cannot simply cancel one — which is
+    // why the standard recovery is rudder and unloading, not aileron.
+    clPAuto: 0.09,
+    clR: 0.1,
+    cnPAuto: 0.035,
     clAileron: 0.19,
 
     cnBeta: 0.16,

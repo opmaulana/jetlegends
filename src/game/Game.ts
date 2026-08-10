@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
-import { StuntDetector, type ManeuverSource } from "../aircraft/StuntDetector";
+import { StuntDetector } from "../aircraft/StuntDetector";
+import { ManeuverObserver, type ManeuverSource } from "../aircraft/ManeuverState";
+import { ManeuverCameraDirector } from "./ManeuverCameraDirector";
 import { gearLayoutFor, gearRestHeight } from "../aircraft/GearGeometry";
 import { airframeFor } from "../aircraft/AeroModel";
 import { getAircraftById } from "../data/aircraft";
@@ -266,6 +268,18 @@ export class Game {
   private readonly groundShadow = new AircraftGroundShadow();
   private readonly sonicBoom = new SonicBoomEffect();
   private readonly stunts = new StuntDetector();
+  /**
+   * The single derived reading of what the aircraft is doing.
+   *
+   * Built once per frame from the authoritative flight state and control-law
+   * telemetry, then handed to the detector, the camera director and the
+   * telemetry panel. None of them looks at the keyboard, which is what makes a
+   * key combination incapable of selecting a manoeuvre, a shot or a score.
+   */
+  private readonly maneuverObserver = new ManeuverObserver();
+  private readonly maneuverCamera = new ManeuverCameraDirector();
+  /** Scratch for the camera's velocity-direction feed; no per-frame allocation. */
+  private readonly velocityDirection = new THREE.Vector3();
   private supersonicLatched = false;
   private shockwaveCooldown = 0;
   private airport: AirportBuilder;
@@ -2034,6 +2048,7 @@ export class Game {
         pitch: controls.pitch,
         roll: controls.roll,
         yaw: controls.yaw,
+        turn: controls.turn,
         throttle: controls.throttle,
         pitchTrim: controls.pitchTrim,
         brake: controls.brake,
@@ -2157,11 +2172,61 @@ export class Game {
     // every score is something the pilot deliberately went and got. The AI
     // claims it explicitly while demonstrating, which is why Zen and the flight
     // school can still fly a Cobra without handing the player a free one.
-    const maneuverSource: ManeuverSource = zenActive ? "zen" : "player";
-    this.stunts.setAuthority(input.directLaw, maneuverSource, this.player.state);
+    const maneuverSource: ManeuverSource = zenActive
+      ? "zen"
+      : trainingDemo
+        ? "training"
+        : "player";
 
-    const stunt = this.stunts.update(this.player.state, dt);
+    // ── The one derived reading everything downstream shares ─────────────────
+    // Built here, once, from the flight state and the control law's own
+    // telemetry. The detector classifies from it, the camera frames from it and
+    // the telemetry panel prints it — so there is exactly one answer to "what is
+    // the aircraft doing", and none of the three can disagree with the others.
+    const telemetry = this.player.dynamics.telemetry;
+    const snapshot = this.maneuverObserver.update(
+      this.player.state,
+      this.player.spec,
+      telemetry,
+      {
+        command: {
+          pitch: input.pitch,
+          roll: input.roll,
+          yaw: input.yaw,
+          turn: input.turn ?? 0
+        },
+        brakeHeld: input.brake,
+        directHeld: input.directLaw,
+        altitudeMSL: this.altitudeState.altitudeMSL,
+        altitudeAGL: this.altitudeState.altitudeAGL,
+        source: maneuverSource,
+        sessionActive: this.stunts.scoring,
+        sessionId: this.stunts.maneuverAuthority.sessionId
+      },
+      dt
+    );
+
+    // A manoeuvre session opens when somebody claims one. Shift is the player's
+    // claim, and a genuine Tactical Break is the other — a break turn is a real
+    // manoeuvre and requiring Shift to score one would make the whole of the
+    // aircraft's protected repertoire worthless.
+    this.stunts.setAuthority(
+      input.directLaw || telemetry.breakDemand > 0.2,
+      maneuverSource,
+      snapshot
+    );
+
+    const stunt = this.stunts.update(snapshot, dt);
     if (stunt) store.awardStunt(stunt.name, stunt.flavour, stunt.points);
+
+    // ── The camera watches the trajectory, never the keys ────────────────────
+    this.maneuverCamera.update(snapshot, zenActive ? 0 : dt);
+    this.cameraController.setManeuverCamera(this.maneuverCamera.state);
+    if (this.player.state.velocity.lengthSq() > 1) {
+      this.cameraController.setVelocityDirection(
+        this.velocityDirection.copy(this.player.state.velocity)
+      );
+    }
 
     this.updateCrash(dt);
     this.fire.update(dt);
@@ -2311,11 +2376,31 @@ export class Game {
   ): void {
     const control = this.player.dynamics.telemetry;
     const state = this.player.state;
+    // The manoeuvre reading and the camera framing are shown from the *same*
+    // snapshot the detector and the camera consumed this frame, not recomputed
+    // here. A telemetry panel that derives its own answer is a panel that can
+    // disagree with the game it is meant to be explaining.
+    const maneuver = this.maneuverObserver.state;
+    const camera = this.maneuverCamera.state;
     store.setTelemetry({
       raw: controls.raw,
       filtered: controls.filtered,
-      command: { pitch: controls.pitch, roll: controls.roll, yaw: controls.yaw },
+      command: {
+        pitch: controls.pitch,
+        roll: controls.roll,
+        yaw: controls.yaw,
+        turn: controls.turn
+      },
+      brakeHeld: controls.brake,
+      directHeld: controls.directLaw,
       law: control.law,
+      turnIntensity: control.turnIntensity,
+      turnBankTarget: control.turnBankTarget,
+      breakDemand: control.breakDemand,
+      speedBrake: control.speedBrake,
+      throttleLimit: control.throttleLimit,
+      energySurplus: control.energySurplus,
+      commandedExtraLoad: control.commandedExtraLoad,
       rollRateCommand: control.rollRateCommand,
       rollRate: control.rollRate,
       bankReference: control.bankReference,
@@ -2340,7 +2425,32 @@ export class Game {
       gProtection: control.gProtection,
       bankProtection: control.bankProtection,
       departure: control.departure,
+      airspeed: maneuver.airspeed,
+      mach: maneuver.mach,
+      dynamicPressure: maneuver.dynamicPressure,
+      surfaceEffectiveness: maneuver.surfaces,
+      yawRate: maneuver.yawRate,
+      specificEnergy: maneuver.specificEnergy,
+      energyTrend: maneuver.energyTrend,
+      speedTrend: maneuver.speedTrend,
+      altitudeTrend: maneuver.altitudeTrend,
+      flightPathDivergence: maneuver.flightPathDivergence,
+      regime: maneuver.context.regime,
+      maneuverSource: maneuver.context.source,
+      departureState: maneuver.departure,
+      departureSeverity: maneuver.departureSeverity,
+      spinSeverity: maneuver.spinSeverity,
+      spinDirection: maneuver.spinDirection,
+      tumbleSeverity: maneuver.tumbleSeverity,
+      recovery: maneuver.recovery,
+      sessionId: this.stunts.maneuverAuthority.sessionId,
       cameraLagDegrees: this.cameraController.lagDegrees,
+      cameraDistanceScale: camera.distanceScale,
+      cameraFovOffset: camera.fovOffset,
+      cameraVelocityLead: camera.velocityLead,
+      cameraTurnLead: camera.turnLead,
+      cameraWorldStabilisation: camera.worldStabilisation,
+      cameraRollFollow: camera.rollFollow,
       throttle: state.throttle,
       afterburner: state.afterburnerLevel,
       plumeLength: this.exhaust.plumeLength,

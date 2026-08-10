@@ -250,10 +250,29 @@ export interface HudSnapshot {
  * looking at it would be a pointless re-render every frame.
  */
 export interface DevTelemetry {
-  raw: { pitch: number; roll: number; yaw: number };
-  filtered: { pitch: number; roll: number; yaw: number };
-  command: { pitch: number; roll: number; yaw: number };
+  raw: { pitch: number; roll: number; yaw: number; turn: number };
+  filtered: { pitch: number; roll: number; yaw: number; turn: number };
+  command: { pitch: number; roll: number; yaw: number; turn: number };
+  /** True while B and Shift are held — the two modifiers. */
+  brakeHeld: boolean;
+  directHeld: boolean;
   law: ControlLawMode;
+
+  // ── Fighter steering, Tactical Break and energy ───────────────────────────
+  /** 0..1 how much of the aircraft the A/D turn director is asking for. */
+  turnIntensity: number;
+  /** Bank the turn director is commanding, radians. */
+  turnBankTarget: number;
+  /** 0..1 measured Break demand — B *with* a manoeuvre, not B on its own. */
+  breakDemand: number;
+  /** Where the speed brake actually is, after actuator rate limiting. */
+  speedBrake: number;
+  /** Ceiling the energy manager is putting on the throttle, 0..1. */
+  throttleLimit: number;
+  /** 0..1 energy carried above what the airframe can convert into turn. */
+  energySurplus: number;
+  /** Load factor the directors are asking for above the level-turn hold, g. */
+  commandedExtraLoad: number;
   rollRateCommand: number;
   rollRate: number;
   bankReference: number;
@@ -291,8 +310,42 @@ export interface DevTelemetry {
   /** How much of the commanded roll rate the bank limiter is holding back. */
   bankProtection: number;
   departure: number;
+
+  // ── Flow, energy and the manoeuvre reading ────────────────────────────────
+  airspeed: number;
+  mach: number;
+  /** Dynamic pressure, Pa. */
+  dynamicPressure: number;
+  /** Per-surface-group control effectiveness, 0..1. */
+  surfaceEffectiveness: { flaperon: number; stabilator: number; rudder: number };
+  yawRate: number;
+  /** Specific energy in metres, and its trend in m/s. */
+  specificEnergy: number;
+  energyTrend: number;
+  speedTrend: number;
+  altitudeTrend: number;
+  /** Angle between the nose and the flight path, radians. */
+  flightPathDivergence: number;
+  /** What the shared snapshot says the aircraft is doing. */
+  regime: string;
+  maneuverSource: string;
+  departureState: string;
+  departureSeverity: number;
+  spinSeverity: number;
+  spinDirection: number;
+  tumbleSeverity: number;
+  recovery: number;
+  sessionId: number;
+
+  // ── Camera, as the director derived it ────────────────────────────────────
   /** Degrees the chase camera's frame is currently lagging the airframe. */
   cameraLagDegrees: number;
+  cameraDistanceScale: number;
+  cameraFovOffset: number;
+  cameraVelocityLead: number;
+  cameraTurnLead: number;
+  cameraWorldStabilisation: number;
+  cameraRollFollow: number;
   /** Exhaust state, so plume tuning can be judged against real engine numbers. */
   throttle: number;
   afterburner: number;

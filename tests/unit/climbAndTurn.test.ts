@@ -82,29 +82,60 @@ describe("climbing", () => {
   });
 });
 
-describe("rudder turn", () => {
-  it("keeps turning for as long as rudder is held", () => {
+describe("rudder", () => {
+  /**
+   * The rudder slips the aircraft; A/D turns it.
+   *
+   * This test used to assert the opposite — that a held rudder "should sweep the
+   * nose a long way round" — and that was right when Q/E and A/D were the same
+   * control and the rudder was the only lateral axis besides roll. It is wrong
+   * now, and it was wrong in a way a player could feel: full pedal settled into a
+   * 20° skid that swung the nose faster than a properly banked turn did, so the
+   * fastest way round the sky was to fly the aeroplane sideways.
+   *
+   * A rudder is a rudder. It yaws, it slips, and the heading drifts as a
+   * consequence of the slip rather than as a commanded turn.
+   */
+  function sweep(input: Partial<FlightInput>, seconds: number): { swept: number; beta: number } {
     const state = cruising();
     const dynamics = new FlightDynamics();
-    const headingOf = () => {
+    const headingOf = (): number => {
       const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
       return Math.atan2(forward.x, forward.z);
     };
 
     let previous = headingOf();
     let totalSwept = 0;
-    for (let i = 0; i < 60 * 6; i += 1) {
-      dynamics.update(state, spec, { ...neutral, yaw: 1, throttle: 1 }, config, NO_WIND, 0, DT);
+    let peakBeta = 0;
+    for (let i = 0; i < Math.round(60 * seconds); i += 1) {
+      dynamics.update(state, spec, { ...neutral, ...input }, config, NO_WIND, 0, DT);
       const now = headingOf();
       let step = now - previous;
       if (step > Math.PI) step -= Math.PI * 2;
       if (step < -Math.PI) step += Math.PI * 2;
       totalSwept += step;
       previous = now;
+      peakBeta = Math.max(peakBeta, Math.abs(state.beta));
     }
+    return { swept: (totalSwept * 180) / Math.PI, beta: (peakBeta * 180) / Math.PI };
+  }
 
-    // A held rudder should sweep the nose a long way round, not snap back.
-    expect(Math.abs((totalSwept * 180) / Math.PI)).toBeGreaterThan(90);
+  it("yaws and slips rather than commanding a turn", () => {
+    const pedal = sweep({ yaw: 1, throttle: 1 }, 6);
+    // It does something, and what it does is put the aircraft out of balance.
+    expect(Math.abs(pedal.swept)).toBeGreaterThan(5);
+    expect(pedal.beta).toBeGreaterThan(3);
+  });
+
+  it("never out-turns the control whose job is turning", () => {
+    const pedal = sweep({ yaw: 1, throttle: 1 }, 6);
+    const commanded = sweep({ turn: 1, throttle: 1 }, 6);
+
+    // The whole point of splitting A/D from Q/E: the turn command has to be the
+    // better way to turn, or the player learns to skid everywhere.
+    expect(Math.abs(commanded.swept)).toBeGreaterThan(Math.abs(pedal.swept) * 2);
+    // And it does it in balance, which the rudder deliberately does not.
+    expect(commanded.beta).toBeLessThan(pedal.beta);
   });
 
   it("returns the yaw-induced bank to level without an altitude jump after D is released", () => {
