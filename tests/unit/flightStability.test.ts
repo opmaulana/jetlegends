@@ -39,7 +39,7 @@ function airborne(speedKt: number, altitude = 3000, bank = 0): FlightState {
   state.throttle = 1;
   if (bank !== 0) {
     state.orientation.multiply(
-      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -bank)
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), bank)
     );
   }
   state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(speedKt / KNOTS);

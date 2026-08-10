@@ -16,8 +16,11 @@ function sample(overrides: Partial<TrafficStateVector> = {}): TrafficStateVector
     altitudeMeters: 3_000,
     altitudeReported: true,
     headingDeg: 90,
+    headingReported: true,
     groundSpeedMps: 200,
+    velocityReported: true,
     verticalRateMps: 0,
+    verticalRateReported: true,
     onGround: false,
     timestamp: 0,
     ...overrides

@@ -299,7 +299,19 @@ export class ManeuverCameraDirector {
       const to = target[key];
       // Distance, FOV and framing all read as "the shot changing" rather than
       // "the aeroplane moving", so they are the slowest channels of all.
-      const rate = to > from ? 2.6 : 1.4;
+      //
+      // Slow enough to be measured in *seconds*, not tenths. These were 2.6 and
+      // 1.4, which is a ~0.4 s time constant — fine when the inputs move at
+      // Normal-Law speed, and not fine at all under Direct Law, where bank,
+      // load, roll rate and separation can each swing through their whole range
+      // several times a second. The framing then chased them, and a shot that
+      // re-frames three times a second is indistinguishable from an unstable one.
+      //
+      // Direct Law is meant to make the *aircraft* uncontrollable. The camera is
+      // how the player reads what the aeroplane is doing, so it has to stay
+      // legible precisely when the flying does not. It may take a second or two
+      // to arrive at a new framing; it may never be hurried.
+      const rate = to > from ? 0.85 : 0.55;
       out[key] = from + (to - from) * (1 - Math.exp(-rate * dt));
     }
   }

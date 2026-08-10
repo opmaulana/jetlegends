@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useGameStore } from "../game/store";
+import { useGameStore, type HudSnapshot } from "../game/store";
 import { WorldMiniMap } from "./WorldMiniMap";
 
 /** Compass letters every 45°, numbers in between. */
@@ -71,6 +71,59 @@ function StuntToast(): JSX.Element | null {
   );
 }
 
+/**
+ * The velocity vector, drawn where the aircraft is actually going.
+ *
+ * ## Why this is the most important symbol on the HUD
+ *
+ * There are two facts about an aeroplane that a player has no other way to
+ * tell apart, and they are routinely tens of degrees apart:
+ *
+ * ```
+ *        +          where the nose is pointing
+ *
+ *              ○    where the aircraft is going
+ * ```
+ *
+ * At low alpha they sit on top of each other and the distinction does not
+ * arise. In a banked turn, a slip, a flare, or anywhere near the high-alpha
+ * regime this aircraft exists to fly, they separate — and the gap *is* the
+ * manoeuvre. Without this marker there is no way to see that the aeroplane is
+ * pointed 60° up and travelling nearly level, which is the single most
+ * important fact about that situation.
+ *
+ * The position comes from projecting the authoritative world velocity through
+ * the render camera; see `ScreenProjection`. It is deliberately not pinned to
+ * screen centre and not derived from where the camera is looking, because a
+ * marker computed from the view would move when the player dragged the camera
+ * and would be an instrument that lies.
+ */
+function FlightPathMarker({ hud }: { hud: HudSnapshot }): JSX.Element | null {
+  if (!hud.fpmVisible) return null;
+  // Labelled only once the nose and the flight path have genuinely parted
+  // company. Printing "2°" in cruise is noise; printing "48°" in a high-alpha
+  // pass is the whole story.
+  const diverged = hud.fpmDivergence >= 8;
+  return (
+    <div
+      className="fpm"
+      style={{ left: `${hud.fpmLeft}%`, top: `${hud.fpmTop}%` }}
+      aria-hidden="true"
+      data-diverged={diverged}
+    >
+      <svg viewBox="-24 -16 48 32" className="fpm__symbol">
+        <circle cx="0" cy="0" r="5" />
+        <line x1="-16" y1="0" x2="-5" y2="0" />
+        <line x1="5" y1="0" x2="16" y2="0" />
+        <line x1="0" y1="-5" x2="0" y2="-12" />
+      </svg>
+      {diverged ? (
+        <span className="fpm__divergence">{Math.round(hud.fpmDivergence)}°</span>
+      ) : null}
+    </div>
+  );
+}
+
 export function Hud(): JSX.Element | null {
   const phase = useGameStore((state) => state.phase);
   const hud = useGameStore((state) => state.hud);
@@ -102,6 +155,8 @@ export function Hud(): JSX.Element | null {
   return (
     <div className="hud">
       <Compass heading={hud.heading} />
+
+      <FlightPathMarker hud={hud} />
 
       <WorldMiniMap hud={hud} />
 

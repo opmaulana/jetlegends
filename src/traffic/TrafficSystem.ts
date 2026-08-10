@@ -17,9 +17,33 @@ import type {
  *
  * Provider failures never propagate: the poll backs off exponentially and the
  * sky keeps flying on prediction until data returns.
+ *
+ * ## Three clocks, and why they must stay apart
+ *
+ * ```
+ *   PHYSICS CLOCK        fixed-step simulation dt
+ *   WORLD / SUN CLOCK    may be compressed — an eight-minute day is a setting
+ *   LIVE TRAFFIC CLOCK   real elapsed seconds, plus provider timestamps
+ * ```
+ *
+ * Live traffic is a window onto aeroplanes that genuinely exist right now, so
+ * it advances in real seconds and nothing else. Scaling it by the day/night
+ * cycle would make a real aircraft's ground speed a function of a gameplay
+ * setting; the two are unrelated and must stay that way. This class therefore
+ * takes `dt` in real seconds and additionally reads each sample's own provider
+ * timestamp, so a snapshot that took eight seconds to reach the browser is
+ * rendered where the aircraft is *now* rather than where it was when the
+ * provider observed it.
  */
 
 const METERS_PER_DEGREE_LAT = 111_320;
+
+/** Hermite smoothstep, so this module does not pull in a 3D maths library. */
+function smoothstep(value: number, edge0: number, edge1: number): number {
+  if (!(edge1 > edge0)) return value >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
 
 export interface TrafficEntityView {
   id: string;
@@ -48,6 +72,17 @@ export interface TrafficEntityView {
   /** True while the runway-exclusivity rule is hiding this aircraft. */
   suppressed: boolean;
   /**
+   * 1 while the feed is current, falling toward 0 through a long outage.
+   *
+   * The renderer's cue that a contact is being extrapolated rather than
+   * observed. A stale aeroplane should fade, not freeze and not vanish
+   * abruptly — and it must never be presented at full confidence when the last
+   * real observation of it was a minute ago.
+   */
+  confidence: number;
+  /** Seconds since the provider observed this state, including transit. */
+  sampleAgeSeconds: number;
+  /**
    * Recent ground track, oldest first, as [lat, lon] pairs.
    *
    * For the minimap only. Deliberately not drawn in the world: a real sky has
@@ -70,7 +105,12 @@ export interface RunwayCorridor {
   elevationMeters: number;
 }
 
-/** Advance a state vector along its reported track by `seconds`. */
+/**
+ * Advance a state vector along its reported track by `seconds`.
+ *
+ * `seconds` is *real* elapsed time, and it includes however long the sample
+ * took to reach the browser — see `TrafficEntity.sinceSample`.
+ */
 export function deadReckon(
   sample: TrafficStateVector,
   seconds: number
@@ -133,8 +173,25 @@ interface TrafficEntity {
   blendFromLat: number;
   blendFromLon: number;
   blendFromAlt: number;
-  /** Seconds since the sample arrived (drives prediction and blending). */
+  /**
+   * Seconds of prediction to apply to the sample.
+   *
+   * Seeded with how old the observation already was when it reached the browser
+   * and advanced in real time from there, so the rendered aircraft represents
+   * approximately *now* rather than where the provider saw it several seconds
+   * ago.
+   */
   sinceSample: number;
+  /**
+   * Seconds since the sample was ingested — the blend clock, and only that.
+   *
+   * Deliberately separate from `sinceSample`. Blending is about easing the
+   * rendered position from the previous prediction onto the new one, which
+   * starts when the sample *arrives*; driving it from the prediction age
+   * instead means a sample that was already several seconds old skips the
+   * entire blend window and lands as the teleport the window exists to prevent.
+   */
+  sinceIngest: number;
   /** Seconds since this entity last appeared in any provider snapshot. */
   sinceSeen: number;
   /** Seconds since the last track breadcrumb was laid. */
@@ -145,7 +202,56 @@ interface TrafficEntity {
 }
 
 const BLEND_SECONDS = 4;
+/** Beyond this the contact is removed: prediction has stopped meaning anything. */
 const STALE_SECONDS = 60;
+/**
+ * Outage after which a contact starts visibly losing confidence, seconds.
+ *
+ * Between the provider interval and here the aircraft is dead-reckoned at full
+ * confidence, because that is exactly what dead reckoning is for. Past it the
+ * prediction is increasingly a guess, and the renderer is told so rather than
+ * being left to present a stale extrapolation as fact.
+ */
+const FADE_AFTER_SECONDS = 25;
+/**
+ * Largest provider sample age prediction will act on, seconds.
+ *
+ * A clock skew of minutes — the provider's or the browser's — would otherwise
+ * fling a contact hundreds of kilometres along its track on the frame it
+ * arrived. Bounded, a bad clock costs a small position error instead.
+ */
+const MAX_SAMPLE_AGE = 30;
+
+/**
+ * Fill a fresh sample's missing kinematics from the last one that had them.
+ *
+ * The distinction being preserved is between "the aircraft reports zero" and
+ * "the provider does not currently know". A surveillance feed drops velocity
+ * and track for a sample or two routinely, and treating the gap as a stop
+ * freezes an airliner in mid-air until the next snapshot — which is precisely
+ * the frozen-aeroplane defect this exists to prevent. A genuine reported zero
+ * still stops the aircraft, because that is a measurement.
+ */
+function carryKinematics(
+  sample: TrafficStateVector,
+  previous: TrafficStateVector
+): TrafficStateVector {
+  if (sample.velocityReported && sample.headingReported && sample.verticalRateReported) {
+    return sample;
+  }
+  return {
+    ...sample,
+    groundSpeedMps: sample.velocityReported ? sample.groundSpeedMps : previous.groundSpeedMps,
+    velocityReported: sample.velocityReported || previous.velocityReported,
+    headingDeg: sample.headingReported ? sample.headingDeg : previous.headingDeg,
+    headingReported: sample.headingReported || previous.headingReported,
+    // Vertical rate is the noisiest field in the feed and the one whose stale
+    // value does the most damage — a carried-forward climb rate flies the
+    // aircraft steadily into orbit. Held level instead when it is missing.
+    verticalRateMps: sample.verticalRateReported ? sample.verticalRateMps : 0,
+    verticalRateReported: sample.verticalRateReported
+  };
+}
 
 export interface TrafficSystemOptions {
   /** Base seconds between provider polls; the provider floor still applies. */
@@ -202,6 +308,7 @@ export class TrafficSystem {
 
     for (const [id, entity] of this.entities) {
       entity.sinceSample += dt;
+      entity.sinceIngest += dt;
       entity.sinceSeen += dt;
       if (entity.sinceSeen > STALE_SECONDS) {
         this.entities.delete(id);
@@ -211,7 +318,7 @@ export class TrafficSystem {
       const predicted = deadReckon(entity.sample, entity.sinceSample);
       // Ease from the pre-update prediction onto the new track. smoothstep so
       // the correction has no velocity discontinuity at either end.
-      const raw = Math.min(1, entity.sinceSample / BLEND_SECONDS);
+      const raw = Math.min(1, entity.sinceIngest / BLEND_SECONDS);
       const blend = raw * raw * (3 - 2 * raw);
       const view = entity.view;
       view.latitudeDeg = entity.blendFromLat + (predicted.latitudeDeg - entity.blendFromLat) * blend;
@@ -222,6 +329,11 @@ export class TrafficSystem {
       view.onGround = entity.sample.onGround;
       view.verticalRateMps = entity.sample.verticalRateMps;
       view.altitudeReported = entity.sample.altitudeReported;
+      view.sampleAgeSeconds = entity.sinceSample;
+      // FRESH → PREDICTED → FADING → removed. Nothing here freezes: a contact
+      // keeps flying its last known solution and simply loses confidence as the
+      // outage grows, until `STALE_SECONDS` retires it above.
+      view.confidence = 1 - smoothstep(entity.sinceSeen, FADE_AFTER_SECONDS, STALE_SECONDS);
 
       // Attitude from the flight path. The turn rate is smoothed across frames
       // rather than taken from one pair of samples: reported track is quantised
@@ -264,10 +376,30 @@ export class TrafficSystem {
     return target;
   }
 
-  /** Ingest a provider snapshot; exposed for tests to drive deterministically. */
-  ingest(samples: TrafficStateVector[], centerLatDeg: number, centerLonDeg: number): void {
-    for (const sample of samples) {
-      const existing = this.entities.get(sample.id);
+  /**
+   * Ingest a provider snapshot; exposed for tests to drive deterministically.
+   *
+   * @param nowSeconds Real epoch seconds at ingest. Each sample's own provider
+   *   timestamp is subtracted from this so prediction starts from how old the
+   *   observation actually is, not from when the browser happened to receive
+   *   it. Defaults to the wall clock.
+   */
+  ingest(
+    samples: TrafficStateVector[],
+    centerLatDeg: number,
+    centerLonDeg: number,
+    nowSeconds: number = Date.now() / 1000
+  ): void {
+    for (const raw of samples) {
+      const existing = this.entities.get(raw.id);
+      const sample = existing ? carryKinematics(raw, existing.sample) : raw;
+      // How stale the observation already is. Bounded defensively: a provider
+      // clock that is minutes out — or ahead — must not launch an aircraft
+      // across the map or drag it backwards.
+      const age = Number.isFinite(sample.timestamp)
+        ? Math.min(MAX_SAMPLE_AGE, Math.max(0, nowSeconds - sample.timestamp))
+        : 0;
+
       if (existing) {
         // The rendered position becomes the blend origin, so the correction to
         // the fresh sample is a glide rather than a jump.
@@ -275,16 +407,23 @@ export class TrafficSystem {
         existing.blendFromLon = existing.view.longitudeDeg;
         existing.blendFromAlt = existing.view.altitudeMeters;
         existing.sample = sample;
-        existing.sinceSample = 0;
+        existing.sinceSample = age;
+        existing.sinceIngest = 0;
         existing.sinceSeen = 0;
         existing.view.callsign = sample.callsign || existing.view.callsign;
       } else {
+        // A brand-new airborne contact with no usable motion solution is not
+        // rendered at all rather than being nailed to one spot: a frozen
+        // aeroplane is a worse lie than an absent one, and the next snapshot is
+        // seconds away.
+        if (!sample.onGround && !sample.velocityReported) continue;
         this.entities.set(sample.id, {
           sample,
           blendFromLat: sample.latitudeDeg,
           blendFromLon: sample.longitudeDeg,
           blendFromAlt: sample.altitudeMeters,
-          sinceSample: 0,
+          sinceSample: age,
+          sinceIngest: 0,
           sinceSeen: 0,
           sinceTrack: 0,
           headingRate: new HeadingRateTracker(),
@@ -302,6 +441,8 @@ export class TrafficSystem {
             pitchRad: 0,
             bankRad: 0,
             suppressed: false,
+            confidence: 1,
+            sampleAgeSeconds: age,
             track: [[sample.latitudeDeg, sample.longitudeDeg]]
           }
         });

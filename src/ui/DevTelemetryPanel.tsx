@@ -115,6 +115,15 @@ export function DevTelemetryPanel(): JSX.Element | null {
               value={`${telemetry.turnIntensity.toFixed(2)} / ${degrees(telemetry.turnBankTarget)}`}
             />
             <Row
+              label="steer req / act (°/s)"
+              value={`${((telemetry.steeringDemand * 180) / Math.PI).toFixed(1)} / ${((telemetry.trackRate * 180) / Math.PI).toFixed(1)}`}
+            />
+            <Row
+              label="nose hdg / track"
+              value={`${degrees(telemetry.noseHeading)} / ${degrees(telemetry.trackHeading)}`}
+            />
+            <Row label="path angle" value={degrees(telemetry.flightPathAngle)} />
+            <Row
               label="break / extra G"
               value={`${telemetry.breakDemand.toFixed(2)} / ${telemetry.commandedExtraLoad.toFixed(2)}`}
             />
@@ -125,6 +134,10 @@ export function DevTelemetryPanel(): JSX.Element | null {
             <Row
               label="throttle ceiling"
               value={telemetry.throttleLimit >= 0.999 ? "—" : telemetry.throttleLimit.toFixed(2)}
+            />
+            <Row
+              label="lever / engine / AB hold"
+              value={`${telemetry.pilotThrottle.toFixed(2)} / ${telemetry.throttle.toFixed(2)} ${telemetry.suppressAfterburner ? "·AB↓" : ""}`}
             />
             <Row
               label="roll rate cmd / act"
@@ -205,6 +218,17 @@ export function DevTelemetryPanel(): JSX.Element | null {
               label="recovery / session"
               value={`${telemetry.recovery.toFixed(2)} / #${telemetry.sessionId}`}
             />
+            <Row
+              label="cam look y/p"
+              value={`${degrees(telemetry.cameraLookYaw)} / ${degrees(telemetry.cameraLookPitch)}`}
+            />
+            {/*
+              The row that proves the camera has no flight authority: the angle
+              between the physics quaternion and the drawn quaternion. It reads
+              0.000° while the look angles above run — if it ever does not, the
+              camera has found a way to touch the aircraft and that is a bug.
+            */}
+            <Row label="cam→aircraft authority" value={degrees(telemetry.cameraPoseMatch)} />
             <Row label="camera lag" value={`${telemetry.cameraLagDegrees.toFixed(1)}°`} />
             <Row
               label="cam dist / fov"
@@ -224,6 +248,26 @@ export function DevTelemetryPanel(): JSX.Element | null {
             />
             <Row label="plume" value={`${telemetry.plumeLength.toFixed(1)} m`} />
             <Row label="soot / heat" value={`${telemetry.smokeParticles} / ${telemetry.heatIntensity.toFixed(2)}`} />
+            {telemetry.traffic ? (
+              <>
+                <Row
+                  label="traffic nearest"
+                  value={`${telemetry.traffic.callsign || telemetry.traffic.id}${telemetry.traffic.onGround ? " ·gnd" : ""}`}
+                />
+                <Row
+                  label="traffic age / conf"
+                  value={`${telemetry.traffic.sampleAge.toFixed(1)} s / ${telemetry.traffic.confidence.toFixed(2)}`}
+                />
+                <Row
+                  label="traffic spd / hdg"
+                  value={`${telemetry.traffic.speed.toFixed(0)} m/s / ${telemetry.traffic.heading.toFixed(0)}°`}
+                />
+                <Row
+                  label="traffic pos"
+                  value={`${telemetry.traffic.latitude.toFixed(4)} ${telemetry.traffic.longitude.toFixed(4)} ${Math.round(telemetry.traffic.altitude)} m`}
+                />
+              </>
+            ) : null}
             <Row label="fps" value={String(hud.fps)} />
           </div>
         ) : (

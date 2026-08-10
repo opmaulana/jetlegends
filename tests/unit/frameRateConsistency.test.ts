@@ -75,9 +75,9 @@ function run(input: Partial<FlightInput>, seconds: number, fps: number): Outcome
   }
   forward.set(0, 0, 1).applyQuaternion(state.orientation);
   up.set(0, 1, 0).applyQuaternion(state.orientation);
-  right.set(1, 0, 0).applyQuaternion(state.orientation);
+  right.set(-1, 0, 0).applyQuaternion(state.orientation);
   return {
-    heading: Math.atan2(forward.x, forward.z),
+    heading: Math.atan2(-forward.x, forward.z),
     bank: Math.atan2(-right.y, up.y),
     altitude: state.position.y,
     airspeed: state.airspeed,

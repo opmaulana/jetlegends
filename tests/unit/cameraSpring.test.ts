@@ -29,7 +29,7 @@ function makeAircraft(): Aircraft & { setAttitude(bank: number, pitch: number): 
     setAttitude(bank: number, pitch: number) {
       orientation
         .setFromAxisAngle(new THREE.Vector3(1, 0, 0), -pitch)
-        .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -bank));
+        .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), bank));
       stub.forwardVector.set(0, 0, 1).applyQuaternion(orientation);
       stub.rightVector.set(1, 0, 0).applyQuaternion(orientation);
       stub.upVector.set(0, 1, 0).applyQuaternion(orientation);

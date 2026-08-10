@@ -3,9 +3,10 @@ import {
   ecefToENU,
   ecefToGeodetic,
   enuToECEF,
+  enuToRenderLocal,
   geodeticToECEF,
+  renderLocalToEnu,
   type ECEFCoord,
-  type ENUCoord,
   type GeodeticCoord
 } from "../world/GeoCoordinates";
 
@@ -17,7 +18,7 @@ export type RebaseCallback = (
 
 /**
  * Rotation which expresses a vector from the old render-local ENU frame in the
- * new render-local ENU frame. Render coordinates are X=east, Y=up, Z=north.
+ * new render-local ENU frame. Render coordinates are X=west, Y=up, Z=north; see `enuToRenderLocal`.
  *
  * A floating-origin move is not only a translation: on a globe the tangent
  * frame rotates as latitude/longitude change. Keeping velocity and attitude in
@@ -29,6 +30,10 @@ export function renderFrameRotation(
   newOriginECEF: ECEFCoord,
   target = new THREE.Quaternion()
 ): THREE.Quaternion {
+  // Columns are the render axes expressed in ECEF: X/west, Y/up, Z/north. The
+  // relative rotation this returns would be a proper rotation either way — two
+  // reflections cancel — but the frame it is expressed *in* has to match the one
+  // everything else uses, or a rebase quietly rotates the world.
   const basis = (ecef: ECEFCoord) => {
     const geo = ecefToGeodetic(ecef);
     const lat = THREE.MathUtils.degToRad(geo.latitude);
@@ -38,9 +43,8 @@ export function renderFrameRotation(
     const sinLon = Math.sin(lon);
     const cosLon = Math.cos(lon);
 
-    // Columns are local render X/east, Y/up and Z/north expressed in ECEF.
     return new THREE.Matrix4().makeBasis(
-      new THREE.Vector3(-sinLon, cosLon, 0),
+      new THREE.Vector3(sinLon, -cosLon, 0),
       new THREE.Vector3(cosLat * cosLon, cosLat * sinLon, sinLat),
       new THREE.Vector3(-sinLat * cosLon, -sinLat * sinLon, cosLat)
     );
@@ -60,9 +64,8 @@ export function rebaseRenderPosition(
   target = new THREE.Vector3()
 ): THREE.Vector3 {
   const oldRef = ecefToGeodetic(oldOriginECEF);
-  const ecef = enuToECEF({ east: point.x, up: point.y, north: point.z }, oldRef);
-  const next = ecefToENU(ecef, ecefToGeodetic(newOriginECEF));
-  return target.set(next.east, next.up, next.north);
+  const ecef = enuToECEF(renderLocalToEnu(point), oldRef);
+  return enuToRenderLocal(ecefToENU(ecef, ecefToGeodetic(newOriginECEF)), target);
 }
 
 /**
@@ -143,8 +146,7 @@ export class FloatingOrigin {
    * Update observer from local ENU position relative to current render origin.
    */
   setObserverRenderLocal(localPos: THREE.Vector3): boolean {
-    const enu: ENUCoord = { east: localPos.x, north: localPos.z, up: localPos.y };
-    this.observerECEF = enuToECEF(enu, this.refGeodetic);
+    this.observerECEF = enuToECEF(renderLocalToEnu(localPos), this.refGeodetic);
     return this.checkRebase();
   }
 
@@ -167,8 +169,10 @@ export class FloatingOrigin {
     const newOriginECEF = targetECEF ? { ...targetECEF } : { ...this.observerECEF };
 
     // Calculate displacement vector of NEW origin relative to OLD origin ENU frame
-    const deltaENUCoord = ecefToENU(newOriginECEF, this.refGeodetic);
-    const deltaENU = new THREE.Vector3(deltaENUCoord.east, deltaENUCoord.up, deltaENUCoord.north);
+    const deltaENU = enuToRenderLocal(
+      ecefToENU(newOriginECEF, this.refGeodetic),
+      new THREE.Vector3()
+    );
 
     const oldOriginECEF = { ...this.originECEF };
     this.originECEF = newOriginECEF;
@@ -182,14 +186,12 @@ export class FloatingOrigin {
 
   /** Convert global ECEF position to current render-local ENU Vector3 */
   ecefToRenderLocal(ecef: ECEFCoord, target = new THREE.Vector3()): THREE.Vector3 {
-    const enu = ecefToENU(ecef, this.refGeodetic);
-    return target.set(enu.east, enu.up, enu.north);
+    return enuToRenderLocal(ecefToENU(ecef, this.refGeodetic), target);
   }
 
   /** Convert current render-local ENU Vector3 to global ECEF position */
   renderLocalToECEF(localPos: THREE.Vector3): ECEFCoord {
-    const enu: ENUCoord = { east: localPos.x, north: localPos.z, up: localPos.y };
-    return enuToECEF(enu, this.refGeodetic);
+    return enuToECEF(renderLocalToEnu(localPos), this.refGeodetic);
   }
 
   /** Convert global Geodetic position to current render-local ENU Vector3 */

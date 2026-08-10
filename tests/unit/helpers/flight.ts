@@ -114,7 +114,7 @@ export function airborne(speedKt: number, altitude = 3000, bank = 0): FlightStat
   state.throttle = 1;
   if (bank !== 0) {
     state.orientation.multiply(
-      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -bank)
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), bank)
     );
   }
   state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(speedKt / KNOTS);
@@ -143,7 +143,7 @@ const scratchForward = new THREE.Vector3();
 /** Bank angle about the longitudinal axis, radians, positive right-wing-down. */
 export function bankOf(state: FlightState): number {
   scratchUp.set(0, 1, 0).applyQuaternion(state.orientation);
-  scratchRight.set(1, 0, 0).applyQuaternion(state.orientation);
+  scratchRight.set(-1, 0, 0).applyQuaternion(state.orientation);
   return Math.atan2(-scratchRight.y, scratchUp.y);
 }
 
@@ -154,7 +154,7 @@ export function bankDegrees(state: FlightState): number {
 /** Compass heading, radians, from the nose vector. */
 export function headingOf(state: FlightState): number {
   scratchForward.set(0, 0, 1).applyQuaternion(state.orientation);
-  return Math.atan2(scratchForward.x, scratchForward.z);
+  return Math.atan2(-scratchForward.x, scratchForward.z);
 }
 
 /** Signed shortest angular difference, radians — for accumulating a turn. */

@@ -89,11 +89,12 @@ describe("FloatingOrigin Manager", () => {
     const newOrigin = geodeticToECEF({ latitude: 0, longitude: 90, altitude: 1000 });
     const rotation = renderFrameRotation(oldOrigin, newOrigin);
 
-    // Old-frame east points toward +ECEF Y. At longitude 90 that is local up.
-    const east = new THREE.Vector3(1, 0, 0).applyQuaternion(rotation);
-    expect(east.x).toBeCloseTo(0, 5);
-    expect(east.y).toBeCloseTo(1, 5);
-    expect(east.z).toBeCloseTo(0, 5);
+    // Render +X is *west* — see `enuToRenderLocal` — so it points toward −ECEF Y
+    // at longitude 0, which at longitude 90 is local down.
+    const west = new THREE.Vector3(1, 0, 0).applyQuaternion(rotation);
+    expect(west.x).toBeCloseTo(0, 5);
+    expect(west.y).toBeCloseTo(-1, 5);
+    expect(west.z).toBeCloseTo(0, 5);
   });
 
   it("preserves a point's global location across an exact frame change", () => {

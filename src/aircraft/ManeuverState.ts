@@ -3,7 +3,7 @@ import { BODY_FORWARD, BODY_RIGHT, BODY_UP, type FlightState } from "./FlightDyn
 import type { ControlTelemetry } from "./FlyByWire";
 import type { EffectorState } from "./control/EffectorDynamics";
 import { surfaceEffectiveness, type SurfaceEffectiveness } from "./control/ControlAllocator";
-import { airframeFor } from "./AeroModel";
+import { airframeFor, type AirframeModel } from "./AeroModel";
 import type { AircraftSpec } from "./AircraftData";
 
 /**
@@ -364,7 +364,7 @@ export class ManeuverObserver {
     this.right.copy(BODY_RIGHT).applyQuaternion(state.orientation);
 
     // ── Attitude ─────────────────────────────────────────────────────────
-    snapshot.heading = Math.atan2(this.forward.x, this.forward.z);
+    snapshot.heading = Math.atan2(-this.forward.x, this.forward.z);
     snapshot.pitchAttitude = Math.asin(THREE.MathUtils.clamp(this.forward.y, -1, 1));
     snapshot.bank = Math.atan2(-this.right.y, this.up.y);
     snapshot.upright = this.up.y > 0;
@@ -408,8 +408,8 @@ export class ManeuverObserver {
 
     // ── Rotation, in the pilot's sense ───────────────────────────────────
     snapshot.pitchRate = -state.angularVelocity.x;
-    snapshot.rollRate = -state.angularVelocity.z;
-    snapshot.yawRate = state.angularVelocity.y;
+    snapshot.rollRate = state.angularVelocity.z;
+    snapshot.yawRate = -state.angularVelocity.y;
     snapshot.rateMagnitude = state.angularVelocity.length();
 
     // ── Load and energy ──────────────────────────────────────────────────
@@ -488,8 +488,26 @@ export class ManeuverObserver {
             ? "realistic"
             : "assisted";
 
-    this.classifyDeparture(state, airframe.stallAlpha, dt, snapshot);
+    this.classifyDeparture(state, airframe, dt, snapshot);
     return snapshot;
+  }
+
+  /**
+   * Refresh the session fields after the manoeuvre authority has been decided.
+   *
+   * The snapshot is *measured truth* and must be built after the physics step;
+   * the session claim depends on measurements in that same snapshot, so it can
+   * only be decided afterwards. Reading `StuntDetector.scoring` while building
+   * the snapshot therefore reported the previous frame's session — which meant
+   * the first frame of every manoeuvre was recorded as unclaimed, and the frame
+   * after the last one as still open. Writing the two fields back here keeps
+   * one canonical snapshot per frame without introducing a circular dependency
+   * between the observer and the detector.
+   */
+  applySession(active: boolean, sessionId: number): Readonly<ManeuverStateSnapshot> {
+    this.snapshot.context.active = active;
+    this.snapshot.context.sessionId = sessionId;
+    return this.snapshot;
   }
 
   /**
@@ -511,10 +529,11 @@ export class ManeuverObserver {
    */
   private classifyDeparture(
     state: FlightState,
-    stallAlpha: number,
+    airframe: AirframeModel,
     dt: number,
     snapshot: ManeuverStateSnapshot
   ): void {
+    const stallAlpha = airframe.stallAlpha;
     if (state.landed) {
       this.departureSeverity = 0;
       this.spinSeverity = 0;
@@ -549,10 +568,22 @@ export class ManeuverObserver {
     const descending = THREE.MathUtils.smoothstep(-state.velocity.y, 15, 60);
     // Low forward energy. A spin happens at the bottom of the envelope; a fast,
     // energetic rotation is a rolling manoeuvre, however violent.
+    //
+    // Scaled from *this* airframe's stall speed rather than from an absolute
+    // 90 m/s. The literal was tuned for the F-22 and quietly encoded it: on a
+    // heavier, slower aeroplane 90 m/s is below the stall, so the classifier
+    // would have refused to call a spin at any speed it could actually spin at,
+    // and on a lighter one it would have called ordinary slow flight a spin.
+    // A spin lives between about the stall and roughly manoeuvring speed, and
+    // both of those are properties of the wing.
+    // The old literals — 90 m/s and 260 m/s — are exactly 2.3 and 6.6 times
+    // this airframe's stall speed, so the band is preserved for the F-22 and
+    // now moves with the wing for everything else.
+    const stallSpeed = Math.max(20, airframe.stallSpeed);
     const lowEnergy = 1 - THREE.MathUtils.smoothstep(
       state.airspeed,
-      Math.max(60, stallAlpha * 0 + 90),
-      260
+      stallSpeed * 2.3,
+      stallSpeed * 6.6
     );
     const spinTarget = separated * yawDominant * descending * Math.max(lowEnergy, 0.25);
 

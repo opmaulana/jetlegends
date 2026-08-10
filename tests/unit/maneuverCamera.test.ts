@@ -17,10 +17,18 @@ import { ManeuverCameraDirector } from "../../src/game/ManeuverCameraDirector";
 
 const DT = 1 / 60;
 
+/**
+ * Hold a snapshot until the framing has arrived at it.
+ *
+ * The default is generous because the director eases over *seconds* on purpose
+ * — see `blend`. A shot that re-frames in a few tenths chases a Direct-law
+ * aircraft's swinging state and reads as unstable, so the framing is
+ * deliberately slower than the flying it is describing.
+ */
 function settle(
   director: ManeuverCameraDirector,
   snapshot: ManeuverStateSnapshot,
-  seconds = 3
+  seconds = 9
 ): void {
   for (let i = 0; i < Math.round(seconds / DT); i += 1) director.update(snapshot, DT);
 }
@@ -147,7 +155,7 @@ describe("ManeuverCameraDirector", () => {
     spinning.separation = 1;
     spinning.rateMagnitude = 4;
     spinning.rollRate = 2;
-    settle(director, spinning, 4);
+    settle(director, spinning, 9);
     const peak = director.state.worldStabilisation;
     expect(peak).toBeGreaterThan(0.6);
 
@@ -157,8 +165,10 @@ describe("ManeuverCameraDirector", () => {
     director.update(recovered, DT);
     expect(before - director.state.worldStabilisation).toBeLessThan(0.05);
 
-    // And it does get all the way home, given a second or two.
-    settle(director, recovered, 4);
+    // And it does get all the way home — in its own time, which is now several
+    // seconds rather than one. Arriving slowly is the feature; the assertion is
+    // that it arrives at all.
+    settle(director, recovered, 12);
     expect(director.state.worldStabilisation).toBeLessThan(0.06);
   });
 

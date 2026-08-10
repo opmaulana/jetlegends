@@ -96,28 +96,48 @@ describe("rudder", () => {
    * A rudder is a rudder. It yaws, it slips, and the heading drifts as a
    * consequence of the slip rather than as a commanded turn.
    */
-  function sweep(input: Partial<FlightInput>, seconds: number): { swept: number; beta: number } {
+  function sweep(
+    input: Partial<FlightInput>,
+    seconds: number
+  ): { swept: number; tracked: number; beta: number } {
     const state = cruising();
     const dynamics = new FlightDynamics();
     const headingOf = (): number => {
       const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
-      return Math.atan2(forward.x, forward.z);
+      return Math.atan2(-forward.x, forward.z);
     };
+    // Where the aircraft is actually *going*, which is a different question and
+    // the one that decides whether a control turns the aeroplane. Nose heading
+    // alone cannot answer it: a bootful of rudder swings the nose a long way
+    // while the aircraft carries on down its original track, sideways.
+    const trackOf = (): number => Math.atan2(-state.velocity.x, state.velocity.z);
 
     let previous = headingOf();
+    let previousTrack = trackOf();
     let totalSwept = 0;
+    let totalTracked = 0;
     let peakBeta = 0;
+    const wrap = (value: number): number => {
+      let delta = value;
+      if (delta > Math.PI) delta -= Math.PI * 2;
+      if (delta < -Math.PI) delta += Math.PI * 2;
+      return delta;
+    };
     for (let i = 0; i < Math.round(60 * seconds); i += 1) {
       dynamics.update(state, spec, { ...neutral, ...input }, config, NO_WIND, 0, DT);
       const now = headingOf();
-      let step = now - previous;
-      if (step > Math.PI) step -= Math.PI * 2;
-      if (step < -Math.PI) step += Math.PI * 2;
-      totalSwept += step;
+      totalSwept += wrap(now - previous);
       previous = now;
+      const nowTrack = trackOf();
+      totalTracked += wrap(nowTrack - previousTrack);
+      previousTrack = nowTrack;
       peakBeta = Math.max(peakBeta, Math.abs(state.beta));
     }
-    return { swept: (totalSwept * 180) / Math.PI, beta: (peakBeta * 180) / Math.PI };
+    return {
+      swept: (totalSwept * 180) / Math.PI,
+      tracked: (totalTracked * 180) / Math.PI,
+      beta: (peakBeta * 180) / Math.PI
+    };
   }
 
   it("yaws and slips rather than commanding a turn", () => {
@@ -132,8 +152,15 @@ describe("rudder", () => {
     const commanded = sweep({ turn: 1, throttle: 1 }, 6);
 
     // The whole point of splitting A/D from Q/E: the turn command has to be the
-    // better way to turn, or the player learns to skid everywhere.
-    expect(Math.abs(commanded.swept)).toBeGreaterThan(Math.abs(pedal.swept) * 2);
+    // better way to *go somewhere*, or the player learns to skid everywhere.
+    //
+    // Judged on track, not on nose heading. Full pedal at speed swings the nose
+    // a long way round — that is what a skid is — while the aircraft keeps
+    // flying very nearly where it was already pointed. Comparing fuselage
+    // headings therefore scores the rudder for the one thing it is not doing,
+    // and would quietly demand that A/D be made a maximum-performance break in
+    // order to beat it.
+    expect(Math.abs(commanded.tracked)).toBeGreaterThan(Math.abs(pedal.tracked) * 1.3);
     // And it does it in balance, which the rudder deliberately does not.
     expect(commanded.beta).toBeLessThan(pedal.beta);
   });

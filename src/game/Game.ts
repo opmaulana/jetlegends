@@ -3,6 +3,7 @@ import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
 import { StuntDetector } from "../aircraft/StuntDetector";
+import { createScreenPoint, ndcToPercent, projectDirection } from "./ScreenProjection";
 import { ManeuverObserver, type ManeuverSource } from "../aircraft/ManeuverState";
 import { ManeuverCameraDirector } from "./ManeuverCameraDirector";
 import { gearLayoutFor, gearRestHeight } from "../aircraft/GearGeometry";
@@ -66,6 +67,7 @@ import { HangarPresentation } from "./HangarPresentation";
 import {
   effectiveControlLaw,
   useGameStore,
+  type DevTelemetry,
   type GameSettings,
   type ZenTarget
 } from "./store";
@@ -280,6 +282,23 @@ export class Game {
   private readonly maneuverCamera = new ManeuverCameraDirector();
   /** Scratch for the camera's velocity-direction feed; no per-frame allocation. */
   private readonly velocityDirection = new THREE.Vector3();
+  /** Where the velocity vector lands on screen, for the flight path marker. */
+  private readonly flightPathPoint = createScreenPoint();
+  /**
+   * Measured rotation of the ground track, rad/s, lightly smoothed.
+   *
+   * The other half of the steering telemetry pair: `steeringDemand` is what A/D
+   * asked the flight path to do, and this is what the flight path actually did.
+   */
+  private trackRate = 0;
+  private lastTrackHeading: number | null = null;
+  /** Reused HUD fragment, so the per-frame publish allocates one small object. */
+  private readonly hudFlightPath = {
+    fpmLeft: 50,
+    fpmTop: 50,
+    fpmVisible: false,
+    fpmDivergence: 0
+  };
   private supersonicLatched = false;
   private shockwaveCooldown = 0;
   private airport: AirportBuilder;
@@ -1485,6 +1504,7 @@ export class Game {
     state.landed = true;
     state.gearDown = true;
     state.throttle = 0.0;
+    state.pilotThrottle = 0.0;
     state.afterburnerLevel = 0.0;
     state.velocity.set(0, 0, 0);
     state.airspeed = 0;
@@ -1520,6 +1540,7 @@ export class Game {
     state.landed = false;
     state.gearDown = false;
     state.throttle = 0.75;
+    state.pilotThrottle = 0.75;
     const cruise = this.player.spec.takeoffSpeed * 1.6;
     state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(cruise);
 
@@ -1709,6 +1730,7 @@ export class Game {
     this.player.state.gearDown = false;
     this.player.state.crashed = false;
     this.player.state.throttle = 0.85;
+    this.player.state.pilotThrottle = 0.85;
 
     this.world.resetTerrain();
     this.contrails.reset();
@@ -1895,8 +1917,11 @@ export class Game {
     }
     this.hudTimer += dt;
     if (this.hudTimer >= HUD_UPDATE_INTERVAL) {
+      // Pass the real elapsed interval, not the nominal one: the track-rate
+      // derivative inside is per-second, and a slow frame stretching the
+      // publish gap must not read as the flight path turning slower.
+      this.publishHud(this.hudTimer);
       this.hudTimer = 0;
-      this.publishHud();
     }
 
     // Cesium draws first, underneath: it owns the world and the sky. The
@@ -1999,6 +2024,18 @@ export class Game {
     this.cameraController.look(controls.lookX, controls.lookY);
     this.cameraController.zoomBy(controls.zoom);
     if (!zenActive && controls.resetRequest) this.launchFlight();
+
+    // The touch stick's horizontal axis follows the active law: trajectory
+    // steering in Assisted, roll in Realistic (and under a held Shift, whose
+    // law is Direct in all but name). Same visual stick, different control law
+    // underneath — which is the entire difference between the three mobile
+    // control systems. Decided here because the law is the Game's knowledge,
+    // not the input layer's.
+    this.input.setTouchStickMode(
+      effectiveControlLaw(this.settings) === "assisted" && !controls.directLaw
+        ? "trajectory"
+        : "attitude"
+    );
 
     let input: FlightInput;
     if (zenActive && this.zenTarget) {
@@ -2107,8 +2144,10 @@ export class Game {
     // Zen is a presentation-quality ride. Real weather remains visible, but
     // gusts do not force the autopilot into continuous corrective oscillation.
     const flightWindSpeed = zenActive ? 0 : weather.windSpeed;
+    // A meteorological direction is geographic, so its east component lands on
+    // −X in the render frame. See `enuToRenderLocal`.
     this.wind.set(
-      Math.cos(weather.windDirection) * flightWindSpeed,
+      -Math.cos(weather.windDirection) * flightWindSpeed,
       0,
       Math.sin(weather.windDirection) * flightWindSpeed
     );
@@ -2162,7 +2201,13 @@ export class Game {
     const stallBuffet = THREE.MathUtils.lerp(2.2, 0.6, maneuverBlend);
     const buffet = weather.turbulence
       * (this.player.state.stalled ? stallBuffet : 0.6);
-    if (!zenActive && buffet > 0.05) this.cameraController.addShake(buffet * dt * 1.6);
+    // Turbulence is not shown by shaking the camera. It was worth a continuous
+    // impulse every frame the weather was rough, which is the same sustained
+    // positional noise the manoeuvre buffet was, and it is the other half of what
+    // read as the image juddering. The aircraft still gets pushed around by the
+    // wind — that is in the flight model, where it belongs and where the player
+    // feels it through the controls.
+    void buffet;
     this.cameraController.setManeuverBlend(zenActive ? 0 : maneuverBlend);
 
     // ── Manoeuvre authority ──────────────────────────────────────────────────
@@ -2206,14 +2251,42 @@ export class Game {
       dt
     );
 
-    // A manoeuvre session opens when somebody claims one. Shift is the player's
-    // claim, and a genuine Tactical Break is the other — a break turn is a real
-    // manoeuvre and requiring Shift to score one would make the whole of the
-    // aircraft's protected repertoire worthless.
+    // ── Who claimed this manoeuvre ───────────────────────────────────────────
+    // Three ways in, and the third is new.
+    //
+    // Shift is the player's explicit claim, and a genuine Tactical Break is the
+    // second. Requiring one of those two meant a physically completed roll,
+    // loop, inverted pass or high-g turn — flown properly, in Realistic, with
+    // nothing but the pilot's own hands — could not be recognised at all. That
+    // made Direct Law the *definition* of aerobatics rather than the hardest
+    // way to do them, and left two-thirds of the aircraft's repertoire worth
+    // nothing.
+    //
+    // So the third claim is the aircraft itself: measured, deliberate
+    // manoeuvring, taken from the snapshot rather than from any key. Ordinary
+    // flight and turbulence cannot reach it — it wants real rotation, real
+    // load, real bank or a real departure — and the regime multiplier still
+    // pays a Direct-law manoeuvre far more than an assisted one. The detector
+    // continues to observe; nothing here creates a manoeuvre.
+    const manoeuvring =
+      snapshot.rateMagnitude > 1.1
+      || snapshot.loadFactor > 3.5
+      || Math.abs(snapshot.bank) > 1.2
+      || !snapshot.upright
+      || snapshot.departureSeverity > 0.3;
     this.stunts.setAuthority(
-      input.directLaw || telemetry.breakDemand > 0.2,
+      input.directLaw || telemetry.breakDemand > 0.2 || manoeuvring,
       maneuverSource,
       snapshot
+    );
+    // The claim was decided *from* the snapshot, so the snapshot's own record of
+    // it can only be written afterwards. Refreshing it here is what keeps the
+    // detector, the camera and the telemetry panel reading one canonical answer
+    // for the frame instead of the detector seeing this frame and everyone else
+    // seeing the last one.
+    this.maneuverObserver.applySession(
+      this.stunts.scoring,
+      this.stunts.maneuverAuthority.sessionId
     );
 
     const stunt = this.stunts.update(snapshot, dt);
@@ -2362,6 +2435,43 @@ export class Game {
   }
 
   /**
+   * The nearest live contact, flattened for the development panel.
+   *
+   * Enough to tell in one glance why an aeroplane is not moving: whether the
+   * feed reported a speed for it, how old the observation is, and whether the
+   * system still has confidence in the prediction.
+   */
+  private nearestTrafficTelemetry(): DevTelemetry["traffic"] {
+    if (!this.settings.liveTraffic) return null;
+    const observer = this.origin.currentObserverGeodetic;
+    const cosLat = Math.max(0.05, Math.cos((observer.latitude * Math.PI) / 180));
+    let nearest: TrafficEntityView | null = null;
+    let nearestSq = Infinity;
+    for (const entity of this.traffic.collect(this.trafficViews)) {
+      const distanceSq =
+        (entity.latitudeDeg - observer.latitude) ** 2
+        + ((entity.longitudeDeg - observer.longitude) * cosLat) ** 2;
+      if (distanceSq < nearestSq) {
+        nearestSq = distanceSq;
+        nearest = entity;
+      }
+    }
+    if (!nearest) return null;
+    return {
+      id: nearest.id,
+      callsign: nearest.callsign,
+      sampleAge: nearest.sampleAgeSeconds,
+      confidence: nearest.confidence,
+      speed: nearest.groundSpeedMps,
+      heading: nearest.headingDeg,
+      latitude: nearest.latitudeDeg,
+      longitude: nearest.longitudeDeg,
+      altitude: nearest.altitudeMeters,
+      onGround: nearest.onGround
+    };
+  }
+
+  /**
    * Push the whole control chain — raw input, filtered stick, fly-by-wire
    * demand, surface command, aircraft response, camera lag — into the store for
    * the development panel.
@@ -2399,6 +2509,8 @@ export class Game {
       breakDemand: control.breakDemand,
       speedBrake: control.speedBrake,
       throttleLimit: control.throttleLimit,
+      pilotThrottle: state.pilotThrottle,
+      suppressAfterburner: control.suppressAfterburner,
       energySurplus: control.energySurplus,
       commandedExtraLoad: control.commandedExtraLoad,
       rollRateCommand: control.rollRateCommand,
@@ -2435,6 +2547,11 @@ export class Game {
       speedTrend: maneuver.speedTrend,
       altitudeTrend: maneuver.altitudeTrend,
       flightPathDivergence: maneuver.flightPathDivergence,
+      steeringDemand: control.steeringDemand,
+      trackRate: this.trackRate,
+      noseHeading: maneuver.heading,
+      trackHeading: Math.atan2(-state.velocity.x, state.velocity.z),
+      flightPathAngle: maneuver.flightPathAngle,
       regime: maneuver.context.regime,
       maneuverSource: maneuver.context.source,
       departureState: maneuver.departure,
@@ -2444,6 +2561,11 @@ export class Game {
       tumbleSeverity: maneuver.tumbleSeverity,
       recovery: maneuver.recovery,
       sessionId: this.stunts.maneuverAuthority.sessionId,
+      cameraLookYaw: this.cameraController.lookAngles.yaw,
+      cameraLookPitch: this.cameraController.lookAngles.pitch,
+      // Zero by construction, and printed precisely because it is: it is the
+      // live proof that no amount of camera movement has touched the aircraft.
+      cameraPoseMatch: this.player.group.quaternion.angleTo(state.orientation),
       cameraLagDegrees: this.cameraController.lagDegrees,
       cameraDistanceScale: camera.distanceScale,
       cameraFovOffset: camera.fovOffset,
@@ -2455,7 +2577,8 @@ export class Game {
       afterburner: state.afterburnerLevel,
       plumeLength: this.exhaust.plumeLength,
       smokeParticles: this.exhaust.activeSmokeParticles,
-      heatIntensity: this.exhaust.heatIntensity
+      heatIntensity: this.exhaust.heatIntensity,
+      traffic: this.nearestTrafficTelemetry()
     });
   }
 
@@ -2550,7 +2673,9 @@ export class Game {
     this.audio.playSonicBoom(intensity);
     // Zen remains optically stabilized; manual flight gets one intentional,
     // short pressure impulse rather than continuous random shake.
-    if (!stableRide) this.cameraController.addShake(0.09 * intensity);
+    // A shock wave is a discrete event, so it may jolt — but gently, and it is
+    // the only continuous-ish source left.
+    if (!stableRide) this.cameraController.addShake(0.03 * intensity);
   }
 
   /**
@@ -2799,7 +2924,7 @@ export class Game {
     });
   }
 
-  private publishHud(): void {
+  private publishHud(dt: number): void {
     const store = useGameStore.getState();
     const state = this.player.state;
     const toDegrees = 180 / Math.PI;
@@ -2832,7 +2957,50 @@ export class Game {
       return `${d}°${m}'${s}" ${dir}`;
     };
 
+    // ── Measured track rate, for the steering telemetry ──────────────────────
+    const stateVelocity = this.player.state.velocity;
+    if (stateVelocity.x * stateVelocity.x + stateVelocity.z * stateVelocity.z > 4) {
+      const trackHeading = Math.atan2(-stateVelocity.x, stateVelocity.z);
+      if (this.lastTrackHeading !== null && dt > 0) {
+        let delta = trackHeading - this.lastTrackHeading;
+        if (delta > Math.PI) delta -= Math.PI * 2;
+        else if (delta < -Math.PI) delta += Math.PI * 2;
+        // Smoothed on ~0.3 s so the panel reads a trend, not frame noise.
+        this.trackRate += (delta / dt - this.trackRate) * Math.min(1, dt / 0.3);
+      }
+      this.lastTrackHeading = trackHeading;
+    } else {
+      this.trackRate = 0;
+      this.lastTrackHeading = null;
+    }
+
+    // ── Flight path marker ───────────────────────────────────────────────────
+    // Where the aircraft is *going*, projected into the view from the
+    // authoritative velocity vector. The camera is used only as a projection —
+    // it decides where the marker lands on screen and nothing else. Nothing
+    // here reads the camera's look angles, and nothing here can move the
+    // aircraft. See `ScreenProjection`.
+    const velocity = this.player.state.velocity;
+    if (velocity.lengthSq() > 4) {
+      projectDirection(velocity, this.sceneManager.camera, this.flightPathPoint);
+      const placement = ndcToPercent(this.flightPathPoint);
+      this.hudFlightPath.fpmLeft = placement.left;
+      this.hudFlightPath.fpmTop = placement.top;
+      // Off the edge of the frame it is not information, it is a symbol stuck
+      // to the bezel. The angle test also covers "behind the camera", where the
+      // projection is mathematically valid and completely wrong to draw.
+      this.hudFlightPath.fpmVisible = this.flightPathPoint.visible
+        && Math.abs(this.flightPathPoint.x) < 0.97
+        && Math.abs(this.flightPathPoint.y) < 0.97;
+      this.hudFlightPath.fpmDivergence =
+        this.maneuverObserver.state.flightPathDivergence * toDegrees;
+    } else {
+      this.hudFlightPath.fpmVisible = false;
+      this.hudFlightPath.fpmDivergence = 0;
+    }
+
     store.updateHud({
+      ...this.hudFlightPath,
       // A parked jet reads zero even in a headwind. Once the pilot releases the
       // virtual chocks with throttle, the normal aerodynamic airspeed returns.
       speed: parked ? 0 : state.airspeed,

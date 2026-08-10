@@ -55,12 +55,26 @@ function timeToAccelerate(fromKt: number, toKt: number, afterburner: boolean): n
   return Number.POSITIVE_INFINITY;
 }
 
-/** Seconds to climb from 1000 ft to `targetFeet` at full reheat. */
+/**
+ * Seconds to climb from 1000 ft to `targetFeet` at full reheat.
+ *
+ * Flown the way the control law asks to be flown: pull until the flight path
+ * reaches the climb angle wanted, then *release*. In the assisted law a held
+ * pull is a sustained request to keep bending the trajectory upward — which,
+ * with room underneath, is a loop rather than a climb — and centred stick holds
+ * whatever path the aircraft has been left on. So "climb to 30 000 ft" is pull,
+ * release, and let the flight-path hold do the rest; holding the key for two
+ * minutes measures how fast the aircraft loops, not how fast it climbs.
+ */
 function timeToAltitude(targetFeet: number): number {
   const state = airborne(250, 1000 / FEET);
   const dynamics = new FlightDynamics();
   const input = { ...neutral, throttle: 1, afterburner: true, pitch: 0.55 };
+  const CLIMB_ANGLE = 0.61; // ~35°, a fighter departure profile.
   for (let i = 0; i < 60 * 600; i += 1) {
+    const speed = Math.max(1, state.velocity.length());
+    const pathAngle = Math.asin(Math.max(-1, Math.min(1, state.velocity.y / speed)));
+    input.pitch = pathAngle >= CLIMB_ANGLE ? 0 : 0.55;
     dynamics.update(state, spec, input, config, NO_WIND, 0, DT);
     if (state.position.y * FEET >= targetFeet) return i * DT;
   }

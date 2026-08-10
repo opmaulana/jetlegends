@@ -9,7 +9,8 @@ import {
 import {
   resolveKeyboardAttitude,
   resolveKeyboardThrottle,
-  resolveWheelCameraInput
+  resolveWheelCameraInput,
+  retainAfterburnerLatch
 } from "../../src/game/InputManager";
 
 describe("camera input", () => {
@@ -130,8 +131,12 @@ describe("camera input", () => {
 
     expect(camera.position.z).toBeCloseTo(40 - 20 * CHASE_DISTANCE_SPANS);
     expect(camera.position.y).toBeCloseTo(3 + 20 * CHASE_HEIGHT_SPANS);
-    expect(camera.position.distanceTo(aircraft.position)).toBeGreaterThan(25);
-    expect(camera.position.distanceTo(aircraft.position)).toBeLessThan(28);
+    // Derived from the constants rather than hard-coded, so a deliberate change
+    // to the standoff does not read as a broken test — while still holding the
+    // property that matters: close behind the tail, not several wingspans away.
+    const expected = Math.hypot(20 * CHASE_DISTANCE_SPANS, 20 * CHASE_HEIGHT_SPANS);
+    expect(camera.position.distanceTo(aircraft.position)).toBeCloseTo(expected, 3);
+    expect(camera.position.distanceTo(aircraft.position)).toBeLessThan(20 * 2);
   });
 
   it("suppresses random buffet displacement during a stabilized Zen ride", () => {
@@ -208,5 +213,35 @@ describe("the pointer never reaches the flight controls", () => {
     // the structural version of the guarantee.
     expect(resolveKeyboardAttitude(new Set())).toEqual({ pitch: 0, roll: 0, yaw: 0, turn: 0 });
     expect(resolveKeyboardThrottle(new Set())).toBe(0);
+  });
+});
+
+describe("the throttle key always works", () => {
+  /**
+   * The bug this pins: reheat latches on a key press and adds a standing +1 to
+   * the throttle demand, while S contributes −1. They cancelled exactly, so a
+   * single press of Space at any point in a flight made S silently stop working
+   * for the rest of it — with nothing on the HUD to say why.
+   */
+  it("drops a latched burner the moment the throttle is commanded closed", () => {
+    // S held: the lever is coming back, so the burner comes out of the detent.
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set(["KeyS"])))).toBe(false);
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set(["Minus"])))).toBe(false);
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set(["PageDown"])))).toBe(false);
+  });
+
+  it("leaves it alone while the throttle is opening or steady", () => {
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set()))).toBe(true);
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set(["KeyW"])))).toBe(true);
+  });
+
+  it("holding both keys is not a throttle-down command", () => {
+    // W and S together cancel to zero, which is "no demand" rather than
+    // "closing" — the burner should survive it.
+    expect(retainAfterburnerLatch(true, resolveKeyboardThrottle(new Set(["KeyW", "KeyS"])))).toBe(true);
+  });
+
+  it("never lights the burner on its own", () => {
+    expect(retainAfterburnerLatch(false, resolveKeyboardThrottle(new Set(["KeyW"])))).toBe(false);
   });
 });

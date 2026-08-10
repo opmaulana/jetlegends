@@ -54,7 +54,7 @@ function airborne(speed: number, altitude = 5000, bank = 0): FlightState {
   state.throttle = 0.9;
   if (bank !== 0) {
     state.orientation.multiply(
-      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -bank)
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), bank)
     );
   }
   state.velocity.set(0, 0, 1).applyQuaternion(state.orientation).multiplyScalar(speed);
@@ -136,13 +136,13 @@ const forward = new THREE.Vector3();
 
 function bankOf(state: FlightState): number {
   up.set(0, 1, 0).applyQuaternion(state.orientation);
-  right.set(1, 0, 0).applyQuaternion(state.orientation);
+  right.set(-1, 0, 0).applyQuaternion(state.orientation);
   return Math.atan2(-right.y, up.y);
 }
 
 function headingOf(state: FlightState): number {
   forward.set(0, 0, 1).applyQuaternion(state.orientation);
-  return Math.atan2(forward.x, forward.z);
+  return Math.atan2(-forward.x, forward.z);
 }
 
 function angleDelta(from: number, to: number): number {
@@ -162,10 +162,17 @@ describe("A/D fighter steering", () => {
     // The four things a player looks for, in the order they notice them.
     expect(degrees(sample.peakBank)).toBeGreaterThan(35);
     expect(sample.peakLoad).toBeGreaterThan(1.5);
-    expect(sample.headingChange).toBeGreaterThan(0.9);
     // The complaint this control exists to fix: bank without heading change.
-    // A quarter turn is the floor for "the nose is clearly steering".
-    expect(degrees(sample.headingChange)).toBeGreaterThan(50);
+    //
+    // The floor used to be a quarter turn in eight seconds, which A/D cleared
+    // by flying a 6.6 g maximum-performance break — from the one control a
+    // first-time player reaches for. That is the wrong product: this is the
+    // *navigation* control, and it is now held to a navigation-grade load (see
+    // `LawGains.steeringLoad`). What still has to be true is that the nose
+    // genuinely comes round, unmistakably and continuously, rather than the
+    // aircraft banking and flying straight ahead on its side. B is what buys
+    // the performance envelope back.
+    expect(degrees(sample.headingChange)).toBeGreaterThan(15);
 
     // Coordinated: the ball stays roughly centred rather than the nose sliding
     // out of the turn.
@@ -177,29 +184,43 @@ describe("A/D fighter steering", () => {
     expect(Math.abs(sample.altitudeChange)).toBeLessThan(1200);
   });
 
-  it("out-turns every other way of turning the aeroplane", () => {
-    // The ordering that makes the control scheme make sense, and the one that
-    // was silently inverted before: the pitch law capped the level-turn
-    // compensation at 4 g, so A/D rolled to 78° of bank, refused to pull the
-    // 4.8 g that bank needs, and *mushed* — 7°/s of heading while full rudder
-    // skidded round at 8°/s and a manual roll-and-pull managed 9°/s. The easy
-    // way to turn was the worst way to turn.
+  it("is navigation, and B is what makes it combat", () => {
+    // The ordering that makes the control scheme make sense.
+    //
+    // It has now been wrong twice, in opposite directions. First the pitch law
+    // capped the level-turn compensation at 4 g, so A/D rolled to 78° of bank,
+    // refused to pull the g that bank needs and *mushed* — the easy way to turn
+    // was the worst way to turn. Fixing that overshot: A/D became a 6.6 g
+    // maximum-performance break that out-turned every manual technique, which
+    // made the navigation control the best combat control in the aircraft and
+    // left nothing for the pilot's own hands to be better at.
+    //
+    // The ordering that is actually wanted: A/D is a firm, coordinated,
+    // *navigation* turn; a committed hand-flown bank-and-pull beats it, because
+    // the pilot chose to spend the aeroplane; and B beats them both, because
+    // that is what B is for.
     const commanded = fly(airborne(250), { turn: 1 }, 6);
     const manual = fly(airborne(250), { roll: 1, pitch: 0.5 }, 6);
     const pedal = fly(airborne(250), { yaw: 1 }, 6);
     const broken = fly(airborne(250), { turn: 1, brake: true }, 6);
 
-    // A/D beats a hand-flown bank-and-pull …
+    // It is unmistakably a turn …
+    expect(degrees(Math.abs(commanded.headingChange))).toBeGreaterThan(12);
+    // … it comfortably beats the rudder, which is not a turn control at all …
+    // Measured on nose heading here, which flatters the rudder: a skid swings
+    // the fuselage a long way without taking the aircraft anywhere. Even so,
+    // the control whose job is turning has to be ahead. `climbAndTurn` makes the
+    // same comparison on track, where the margin is wider and more meaningful.
     expect(Math.abs(commanded.headingChange)).toBeGreaterThan(
-      Math.abs(manual.headingChange)
+      Math.abs(pedal.headingChange) * 1.4
     );
-    // … comfortably beats the rudder, which is not a turn control at all …
-    expect(Math.abs(commanded.headingChange)).toBeGreaterThan(
-      Math.abs(pedal.headingChange) * 3
-    );
-    // … and is itself beaten by the Break, which spends energy to do it.
-    expect(Math.abs(broken.headingChange)).toBeGreaterThan(
+    // … a committed manual turn beats it …
+    expect(Math.abs(manual.headingChange)).toBeGreaterThan(
       Math.abs(commanded.headingChange)
+    );
+    // … and the Break beats that, spending energy to do it.
+    expect(Math.abs(broken.headingChange)).toBeGreaterThan(
+      Math.abs(commanded.headingChange) * 1.5
     );
 
     // And it gets there in balance. A skid is not a turn.
@@ -209,11 +230,18 @@ describe("A/D fighter steering", () => {
   it("actually pulls the load factor the commanded bank requires", () => {
     // The specific defect: bank without g is a bank, not a turn. A level turn at
     // bank φ needs n = 1/cos φ, and the aircraft has to genuinely produce it.
+    // That relation has to hold at whatever bank the director asked for, which
+    // is now a navigation bank rather than a maximum-performance one.
     const sample = fly(airborne(300), { turn: 1 }, 6);
     const required = 1 / Math.cos(Math.min(1.4, Math.abs(sample.peakBank)));
     expect(sample.peakLoad).toBeGreaterThan(required * 0.8);
-    // Which at this speed means a genuinely hard turn, not a 4 g ceiling.
-    expect(sample.peakLoad).toBeGreaterThan(5);
+
+    // And under B, where the performance envelope is unlocked, it is a
+    // genuinely hard turn.
+    const broken = fly(airborne(300), { turn: 1, brake: true }, 6);
+    const brokenRequired = 1 / Math.cos(Math.min(1.4, Math.abs(broken.peakBank)));
+    expect(broken.peakLoad).toBeGreaterThan(brokenRequired * 0.8);
+    expect(broken.peakLoad).toBeGreaterThan(5);
   });
 
   it("keeps a Break short of the vertical", () => {
@@ -230,7 +258,7 @@ describe("A/D fighter steering", () => {
 
     expect(leftTurn.peakBank).toBeLessThan(0);
     expect(leftTurn.headingChange).toBeLessThan(0);
-    expect(Math.abs(leftTurn.headingChange)).toBeGreaterThan(0.9);
+    expect(degrees(Math.abs(leftTurn.headingChange))).toBeGreaterThan(15);
     // Symmetric to within the asymmetries the airframe genuinely has.
     expect(Math.abs(leftTurn.headingChange + rightTurn.headingChange)).toBeLessThan(
       0.25 * Math.abs(rightTurn.headingChange)
@@ -256,6 +284,7 @@ describe("A/D fighter steering", () => {
       1,
       { ...base, airspeed: 60, dynamicPressure: 0.5 * 1.0 * 60 * 60 },
       airframe,
+      0.12,
       8.5,
       { ...command }
     );
@@ -263,6 +292,7 @@ describe("A/D fighter steering", () => {
       1,
       { ...base, airspeed: 140, dynamicPressure: 0.5 * 1.0 * 140 * 140 },
       airframe,
+      0.12,
       8.5,
       { ...command }
     );
@@ -270,6 +300,7 @@ describe("A/D fighter steering", () => {
       1,
       { ...base, airspeed: 400, dynamicPressure: 0.5 * 1.0 * 400 * 400 },
       airframe,
+      0.12,
       8.5,
       { ...command }
     );
@@ -294,11 +325,12 @@ describe("A/D fighter steering", () => {
       onGround: false
     };
 
-    const attached = turnDirector(1, { ...sense, alpha: 0.06 }, airframe, 8.5, { ...command });
+    const attached = turnDirector(1, { ...sense, alpha: 0.06 }, airframe, 0.12, 8.5, { ...command });
     const departed = turnDirector(
       1,
       { ...sense, alpha: airframe.stallAlpha * 1.3 },
       airframe,
+      0.12,
       8.5,
       { ...command }
     );
@@ -322,6 +354,7 @@ describe("A/D fighter steering", () => {
         onGround: true
       },
       airframe,
+      0.12,
       8.5,
       createTurnCommand()
     );
@@ -405,9 +438,9 @@ describe("B — Tactical Break", () => {
     // The corner for this airframe — where the wing can just make the g limit —
     // sits near 140 m/s, and the schedule is written against that rather than
     // against a speed picked by hand.
-    const fast = speedBrakeSchedule(demand, sense(420), airframe, 8.5, true);
-    const corner = speedBrakeSchedule(demand, sense(150), airframe, 8.5, true);
-    const slow = speedBrakeSchedule(demand, sense(105), airframe, 8.5, true);
+    const fast = speedBrakeSchedule(demand, sense(420), airframe, 8.5, 1);
+    const corner = speedBrakeSchedule(demand, sense(150), airframe, 8.5, 1);
+    const slow = speedBrakeSchedule(demand, sense(105), airframe, 8.5, 1);
 
     expect(fast.speedBrake).toBeGreaterThan(0.6);
     expect(corner.speedBrake).toBeLessThan(fast.speedBrake);
@@ -433,9 +466,9 @@ describe("B — Tactical Break", () => {
 
     // Managed, this is exactly the state the schedule protects: slow, deep
     // alpha, nothing to spare.
-    expect(speedBrakeSchedule(demand, sense, airframe, 8.5, true).speedBrake).toBeLessThan(0.1);
+    expect(speedBrakeSchedule(demand, sense, airframe, 8.5, 1).speedBrake).toBeLessThan(0.1);
     // Shift + B is a manual dump and the consequences are the pilot's.
-    expect(speedBrakeSchedule(demand, sense, airframe, 8.5, false).speedBrake).toBe(1);
+    expect(speedBrakeSchedule(demand, sense, airframe, 8.5, 0).speedBrake).toBe(1);
   });
 
   it("actually slows the aircraft down whatever the throttle is doing", () => {
@@ -500,7 +533,7 @@ describe("B — Tactical Break", () => {
       slow,
       airframe,
       8.5,
-      true
+      1
     );
     // Managed, and therefore retracted — there is no surplus at 120 m/s.
     expect(onPedals.speedBrake).toBeLessThan(0.3);
@@ -512,7 +545,7 @@ describe("B — Tactical Break", () => {
       slow,
       airframe,
       8.5,
-      true
+      1
     );
     expect(idle.speedBrake).toBe(1);
   });
@@ -536,7 +569,7 @@ describe("B — Tactical Break", () => {
       sense,
       airframe,
       8.5,
-      true
+      1
     );
     expect(idle.speedBrake).toBe(1);
   });

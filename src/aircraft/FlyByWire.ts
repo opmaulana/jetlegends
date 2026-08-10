@@ -234,6 +234,14 @@ export interface ControlTelemetry {
   // ── Fighter steering and Tactical Break ───────────────────────────────────
   /** 0..1 how much of the aircraft the A/D turn director is asking for. */
   turnIntensity: number;
+  /**
+   * Flight-path turn rate A/D is requesting, rad/s, signed.
+   *
+   * The steering contract stated as a number: compare it with the measured
+   * rotation of the velocity vector and the two should agree wherever the
+   * aircraft has the energy to comply. Zero with the key released.
+   */
+  steeringDemand: number;
   /** Bank the turn director is commanding, radians. Zero when disengaged. */
   turnBankTarget: number;
   /** 0..1 measured Break demand — B *plus* a manoeuvre, not B on its own. */
@@ -278,6 +286,38 @@ interface LawGains {
   pushDemand: number;
   /** Positive load-factor limit. */
   gLimit: number;
+  /**
+   * Flight-path turn rate a full A/D deflection asks for, rad/s.
+   *
+   * The primary statement of what the steering control *means*: hold D and the
+   * trajectory bends right at this rate, at any speed the aircraft can support
+   * it. `TurnDirector` works out the bank that delivers it.
+   */
+  steeringRate: number;
+  /**
+   * Load factor the A/D steering director is allowed to spend, g.
+   *
+   * A ceiling on `steeringRate`, not the thing that sets it. Separate from
+   * `gLimit`, and much smaller, because steering and manoeuvring are different
+   * requests: `gLimit` is what the airframe will survive, this is what the
+   * *navigation* control is willing to ask for. With the two conflated, plain D
+   * at cruise commanded 83° of bank and 6.6 g — a maximum-performance fighter
+   * turn, from the one control a first-time player reaches for, out-turning
+   * almost every manually flown technique.
+   *
+   * B lifts it back to the airframe's real capability; see `TacticalBreak`.
+   */
+  steeringLoad: number;
+  /**
+   * How much of the A/D channel survives into Direct Law, 0..1.
+   *
+   * Not zero, deliberately. A/D is an accessibility channel — binary keys are a
+   * poor stand-in for an analogue stick — and a key that works in two laws and
+   * dies silently in the third is a worse control scheme than one that is
+   * merely less helpful. What Direct removes is the *protection* around it, not
+   * the control itself: see `FlyByWire.directSteering`.
+   */
+  directSteering: number;
   /** Negative load-factor limit. */
   gLimitNegative: number;
   /** Alpha ceiling, as a fraction of the wing's stall angle. */
@@ -299,6 +339,22 @@ const ASSISTED: LawGains = {
   pullDemand: 8,
   pushDemand: 3.2,
   gLimit: 8.5,
+  // ~9°/s: a full circle in about forty seconds.
+  //
+  // For scale, an F-22 at its corner speed (~180 m/s) pulling 9 g turns at
+  // about 28°/s — a 360 in thirteen seconds — and sustains perhaps 20°/s. So
+  // this is deliberately about a third of the aeroplane: brisk enough that
+  // holding D visibly reverses your direction, well short of what the airframe
+  // will actually do.
+  //
+  // It has been raised twice. 4°/s took 96 seconds to come round and 7°/s took
+  // 58, and both read as the control being broken rather than gentle — the turn
+  // sustained perfectly well, it just never arrived. Bank was never the limit:
+  // it already sat at 70°. Turn rate is `g·tan φ / V`, so at the 400 m/s this
+  // aircraft accelerates to, even 70° of bank is only worth about 4°/s.
+  steeringRate: 0.16,
+  steeringLoad: 5,
+  directSteering: 0.55,
   gLimitNegative: -2.6,
   alphaProtection: 0.9,
   coordination: 1,
@@ -318,6 +374,14 @@ const REALISTIC: LawGains = {
   pullDemand: 11,
   pushDemand: 4.5,
   gLimit: 9.5,
+  // Realistic spends more of the aeroplane on the same key — ~17°/s, a full
+  // circle in about twenty seconds, near what an F-22 genuinely sustains — and
+  // charges for it in altitude, speed and alpha, because none of the assisted
+  // law's flight-path help is standing behind it. B is still quicker than
+  // either, and still the only thing that reaches the airframe's actual limit.
+  steeringRate: 0.28,
+  steeringLoad: 8,
+  directSteering: 0.55,
   gLimitNegative: -3.4,
   alphaProtection: 1.06,
   coordination: 0.55,
@@ -414,9 +478,41 @@ const SPEED_BRAKE_RATE = 1.3;
  * not put a step into the bank error and therefore into the aileron command.
  */
 const TURN_REFERENCE_RATE = 2.6;
+/**
+ * Height above terrain below which the assisted attitude limits apply, m.
+ *
+ * Full strength on the deck and gone by four times this, so a beginner cannot
+ * hold a key into the ground while a loop remains something the assisted law
+ * will happily fly once there is room for one. See `pitchCommand`.
+ */
+const LOOP_FLOOR_AGL = 300;
+/**
+ * Bank the Direct steering channel aims for at full A/D, radians (~43°).
+ *
+ * A fixed angle, not one derived from the load factor available — that
+ * derivation is the protected law's promise that the aircraft *can* deliver the
+ * turn, and Direct makes no such promise. Slow, or deep in alpha, this simply
+ * will not be achieved, and that is the point.
+ *
+ * Deliberately shallower than either protected law's steering, and paired with
+ * a small pull, so that Shift + D always achieves *less* than D. Anything else
+ * would make Shift a performance bonus attached to a key — which is exactly the
+ * "Shift + D selects a manoeuvre" design this architecture exists to rule out.
+ */
+const DIRECT_STEER_BANK = 0.75;
+/**
+ * Share of full rudder that a full A/D deflection commands while taxiing.
+ *
+ * Short of the pedals on purpose. The nosewheel is geared down from the rudder
+ * on a real aircraft, and a taxi turn should be a deliberate arc rather than a
+ * pivot on the spot — the pedals remain there for the tight one.
+ */
+const TAXI_STEER_AUTHORITY = 0.65;
 
 /** Augmentation stood down — at a standstill, where its loops mean nothing. */
 const ZERO_SAS: Readonly<SasOutput> = { pitch: 0, roll: 0, yaw: 0 };
+/** The Direct steering channel, disengaged. */
+const ZERO_STEER = { roll: 0, pitch: 0 } as const;
 
 /**
  * How much of the augmentation is switched in at a given airspeed.
@@ -509,6 +605,7 @@ export class FlyByWire {
     effectors: createEffectorState(),
     thrustVectorShare: 0,
     turnIntensity: 0,
+    steeringDemand: 0,
     turnBankTarget: 0,
     breakDemand: 0,
     speedBrake: 0,
@@ -553,6 +650,8 @@ export class FlyByWire {
   /** Reused per frame so the control path allocates nothing while flying. */
   private readonly demandScratch: ControlDemand = { pitch: 0, roll: 0, yaw: 0 };
   private readonly directDemandScratch: ControlDemand = { pitch: 0, roll: 0, yaw: 0 };
+  /** Direct Law's A/D channel; see `directSteering`. */
+  private readonly directSteer = { roll: 0, pitch: 0 };
 
   /**
    * The inner stabilising loop, running underneath whichever law owns the stick.
@@ -585,6 +684,7 @@ export class FlyByWire {
     this.state.directBlend = 0;
     this.state.thrustVectorShare = 0;
     this.state.turnIntensity = 0;
+    this.state.steeringDemand = 0;
     this.state.turnBankTarget = 0;
     this.state.breakDemand = 0;
     this.state.speedBrake = 0;
@@ -707,14 +807,28 @@ export class FlyByWire {
     // Both run *before* the control laws and produce nothing but demands the
     // laws below then fly. Neither touches an orientation, a heading or a rate.
     //
-    // Both are also faded out by the Direct blend, and that is the substance of
-    // the difference between B and Shift+B: the Break is protected avionics
-    // spending the airframe's capability on the pilot's behalf, and Direct Law
-    // is the pilot being handed the aeroplane. They cannot both be in charge, so
+    // Both are faded out by the Direct blend, and that is the substance of the
+    // difference between B and Shift+B: the Break is protected avionics spending
+    // the airframe's capability on the pilot's behalf, and Direct Law is the
+    // pilot being handed the aeroplane. They cannot both be in charge, so
     // holding Shift progressively takes the directors away — including their
     // speed-brake scheduling, which reverts to a manual full-boards dump.
+    //
+    // The A/D *channel* survives that handover even though the director does
+    // not; `directSteering` below is what it becomes. See `LawGains.directSteering`.
     const directorAuthority = 1 - blend;
     this.runDirectors(input, sense, airframe, gains, directorAuthority);
+
+    // Direct Law's own version of A/D: an unprotected roll-and-pull toward a
+    // fixed bank, added to the manoeuvre law's demands rather than to the normal
+    // law's, because at full blend the normal law's output is discarded
+    // entirely. Without this the key that steers the aircraft in two laws goes
+    // silently dead in the third.
+    if (blend > 0.001) {
+      const steer = this.directSteering(input, sense, gains, blend);
+      direct.roll = THREE.MathUtils.clamp(direct.roll + steer.roll, -1, 1);
+      direct.pitch = THREE.MathUtils.clamp(direct.pitch + steer.pitch, -1, 1);
+    }
 
     const roll = this.rollCommand(input, sense, airframe, gains, dt);
     const pitch = this.pitchCommand(input, sense, airframe, gains, authority, dt);
@@ -786,6 +900,9 @@ export class FlyByWire {
     this.allocateToSurfaces(demand, sense, airframe, controls, dt);
 
     this.state.turnIntensity = this.turn.intensity;
+    this.state.steeringDemand = THREE.MathUtils.clamp(input.turn, -1, 1)
+      * gainsForLaw(baseLaw).steeringRate
+      * (1 - blend);
     this.state.turnBankTarget = this.turn.bankTarget;
     this.state.breakDemand = this.breakOutput.demand;
     this.state.speedBrake = this.speedBrake;
@@ -889,11 +1006,16 @@ export class FlyByWire {
     senseScratch.altitudeAGL = sense.altitudeAGL;
     senseScratch.mach = sense.mach;
 
+    // The director spends `steeringLoad`, not the airframe's structural limit.
+    // Steering and manoeuvring are different requests, and conflating them is
+    // what made plain D a maximum-performance break turn. B lifts this back to
+    // the real envelope — see `tacticalBreak`.
     turnDirector(
       input.turn * authority,
       senseScratch,
       airframe,
-      gains.gLimit,
+      gains.steeringRate,
+      Math.min(gains.steeringLoad, gains.gLimit),
       this.turn
     );
 
@@ -909,10 +1031,15 @@ export class FlyByWire {
       senseScratch,
       airframe,
       gains.gLimit,
-      // "Managed" is the protected schedule. Under Direct Law there is no
-      // schedule: B is a manual full-boards dump and the consequences are the
-      // pilot's, which is exactly what Shift + B is for.
-      authority > 0.5,
+      // How much of the protected schedule is still in charge, 0..1. Continuous
+      // rather than a threshold: this used to be `authority > 0.5`, so halfway
+      // through the Shift crossfade the board scheduling, the throttle ceiling
+      // and the burner suppression all changed state on one frame — a step in
+      // drag and thrust, mid-manoeuvre, that the pilot had no way to account
+      // for. Under full Direct Law there is no schedule at all: B is a manual
+      // full-boards dump and the consequences are the pilot's, which is exactly
+      // what Shift + B is for.
+      authority,
       this.turn,
       this.breakOutput
     );
@@ -920,6 +1047,61 @@ export class FlyByWire {
     // Direct Law does not leave a standing g command behind.
     this.turn.extraLoad *= authority;
     this.breakOutput.demand *= authority;
+  }
+
+  /**
+   * A/D under Direct Law: the same request, with the protections gone.
+   *
+   * The protected director answers "how much turn is physically on offer, and
+   * what bank does that imply?" — a promise that the aircraft can deliver what
+   * was asked. Direct Law makes no promises, so this makes none either. It rolls
+   * toward a *fixed* bank and adds a pull, straight into the manoeuvre law's
+   * demands, and what comes of that depends entirely on the state the aircraft
+   * is in: fast and clean it is a hard, slightly over-G'd turn; slow it barely
+   * banks; deep in alpha it can help the aircraft depart, which under Direct Law
+   * is the pilot's business.
+   *
+   * The manual axes win. Any real roll deflection takes the channel away
+   * completely, so `Shift + → + ↑` is the pilot flying and nothing is quietly
+   * added underneath them.
+   */
+  private directSteering(
+    input: FlyByWireInput,
+    sense: FlyByWireSense,
+    gains: LawGains,
+    blend: number
+  ): { roll: number; pitch: number } {
+    const stick = THREE.MathUtils.clamp(input.turn, -1, 1);
+    const magnitude = Math.abs(stick);
+    if (magnitude <= STICK_DEADBAND || sense.onGround) return ZERO_STEER;
+
+    const manual = THREE.MathUtils.clamp(Math.abs(input.roll) / 0.25, 0, 1);
+    const share = (1 - manual) * gains.directSteering * blend;
+    if (share <= 0.001) return ZERO_STEER;
+
+    const target = Math.sign(stick) * DIRECT_STEER_BANK * magnitude;
+    // A plain proportional roll with rate damping. No braking curve, no bank
+    // limit, no washout — if the aircraft overshoots the bank, it overshoots.
+    this.directSteer.roll = THREE.MathUtils.clamp(
+      ((target - sense.bank) * 1.6 - sense.rollRate * 0.3) * share,
+      -1,
+      1
+    );
+    // And the pull that turns a bank into a turn, faded in with the bank itself
+    // so the aircraft rolls before it hauls. Damped on pitch rate and nothing
+    // else: without that, a standing elevator command on an unprotected law is
+    // a pitch-up runaway — it reached 17 g and 47° of alpha before departing,
+    // which is not "a real lateral manoeuvre", it is the channel flying the
+    // aeroplane into the ground. The damping settles it at a rate; it does not
+    // consult alpha, load factor or the flight path, so over-G and departure
+    // both remain entirely reachable.
+    const pull = 0.09 * magnitude * THREE.MathUtils.smoothstep(Math.abs(sense.bank), 0.1, 0.6);
+    this.directSteer.pitch = THREE.MathUtils.clamp(
+      (pull - sense.pitchRate * 0.8) * share,
+      -1,
+      1
+    );
+    return this.directSteer;
   }
 
   /**
@@ -1069,16 +1251,53 @@ export class FlyByWire {
         rateCommand = Math.sign(rateCommand) * capped;
       }
     } else {
-      // Stick centred: hold the bank the pilot left behind.
+      // ── Stick centred: hold the bank the pilot left behind ─────────────────
+      //
+      // …except where "bank" has stopped being a meaningful thing to hold.
+      //
+      // Bank is an Euler angle, and it degenerates twice. Pointed at the
+      // vertical it is numerically ill-conditioned — a fuselage standing on end
+      // has no wings-level to seek, and the measured value swings through
+      // ±180° on numerical noise. Over the top of a loop it is a perfectly
+      // well-defined 180°, and seeking zero from there is the law rolling the
+      // aircraft *out* of the manoeuvre the pilot is in the middle of flying.
+      //
+      // Both showed up as the same symptom: hold ↑ from level and the aeroplane
+      // pitched up to the vertical, went inverted, and then wandered off in a
+      // near-ballistic climb with the wings sawing back and forth, having never
+      // come over the top. It looked like a pitch limit. It was the roll loop.
+      //
+      // So the bank *reference* is faded out in both cases, and the loop keeps
+      // its rate-damping term. The aircraft then simply holds whatever attitude
+      // it has been left in — which is what a bank hold is for anyway — instead
+      // of hunting an angle that either does not exist or is not wanted.
+      const vertical = 1 - THREE.MathUtils.smoothstep(
+        Math.abs(sense.pitchAttitude),
+        1.15,
+        1.45
+      );
+      const looping = 1 - THREE.MathUtils.smoothstep(Math.abs(input.pitch), 0.3, 0.75);
+      const holdAuthority = vertical * looping;
+      if (holdAuthority < 0.999) {
+        // Adopt the measured bank in proportion, so there is nothing to snap
+        // back to when the aircraft returns to ordinary flight.
+        this.bankReference = THREE.MathUtils.lerp(bank, this.bankReference, holdAuthority);
+      }
+
       if (input.envelopeProtection && Math.abs(this.bankReference) > gains.bankHold) {
         // Only *steep* banks roll out, and only to the edge of the hold band.
         // Snapping to wings-level on every release means the aircraft cannot be
         // left in a turn at all, and you have to hold the stick for the whole
         // circle.
         const edge = Math.sign(this.bankReference) * gains.bankHold;
-        this.bankReference = approach(this.bankReference, edge, BANK_WASHOUT, dt);
+        this.bankReference = approach(
+          this.bankReference,
+          edge,
+          BANK_WASHOUT * holdAuthority,
+          dt
+        );
       }
-      if (input.envelopeProtection) {
+      if (input.envelopeProtection && holdAuthority > 0.999) {
         this.bankReference = THREE.MathUtils.clamp(
           this.bankReference,
           -gains.bankLimit,
@@ -1086,7 +1305,7 @@ export class FlyByWire {
         );
       }
       rateCommand = THREE.MathUtils.clamp(
-        (this.bankReference - bank) * BANK_TRACK_GAIN,
+        (this.bankReference - bank) * BANK_TRACK_GAIN * holdAuthority,
         -gains.maxRollRate,
         gains.maxRollRate
       );
@@ -1095,9 +1314,14 @@ export class FlyByWire {
     // Past the hard limit — arrived at through a departure, a gust or direct
     // law — add a gentle roll back toward it. This is a tendency, not a snap,
     // and it is part of the protection rather than something imposed on a pilot
-    // who has deliberately turned the protection off.
+    // who has deliberately turned the protection off. It is faded out near the
+    // vertical and during a sustained pull for the same reason the bank hold is:
+    // there is no over-bank to correct when the aircraft is on its nose or
+    // halfway round a loop.
     const excess = Math.abs(bank) - gains.bankLimit;
-    if (input.envelopeProtection && excess > 0) {
+    const rollBackAllowed = Math.abs(input.pitch) < 0.3
+      && Math.abs(sense.pitchAttitude) < 1.15;
+    if (input.envelopeProtection && excess > 0 && rollBackAllowed) {
       // Faded out while a deliberate roll is unlocked, so the roll-back tendency
       // does not fight the very rotation the held key is asking for.
       rateCommand -= (1 - aerobatic) * Math.sign(bank) * Math.min(excess * 1.6, 1.2);
@@ -1208,25 +1432,39 @@ export class FlyByWire {
       -gains.gLimitNegative
     );
 
-    // Pitch attitude protection. Alpha and g protection alone do not stop a
-    // held back-stick from flying a loop — the aircraft is comfortably inside
-    // its envelope the whole way round — and a first-time player holding W into
-    // a loop at low level is exactly the "runaway from a long keypress" this
-    // exists to prevent. Like every other protection here it is a continuous
-    // fade rather than a switch, and it only ever removes authority in the
-    // direction the nose is already going, so recovery from any attitude stays
-    // fully available. Realistic and Direct do not have it, so a loop remains a
-    // manoeuvre rather than a bug.
-    const limited = input.envelopeProtection;
+    // ── Pitch attitude protection is a *terrain* protection ──────────────────
+    // Alpha and g protection alone do not stop a held back-stick from flying a
+    // loop — the aircraft is comfortably inside its envelope the whole way
+    // round — and a first-time player holding ↑ into a loop off the runway is
+    // the "runaway from a long keypress" this exists to prevent.
+    //
+    // It used to apply everywhere, and that was wrong. At altitude it made the
+    // assisted law's vertical axis *stop working*: holding ↑ walked the nose up
+    // to about 62° and then stalled there permanently, load factor decaying to
+    // half a g, with no way to continue over the top. That is not protection,
+    // it is a wall — and it contradicted the one thing the vertical axis is for,
+    // which is bending the flight path continuously in whichever direction the
+    // pilot is asking for, loop included.
+    //
+    // So the limit is scheduled on height above terrain instead of applied as a
+    // universal attitude clamp. Low down it is exactly as before and a held key
+    // cannot fly a beginner into the ground; a few hundred metres up it is gone,
+    // and Assisted will fly a complete loop when the aircraft has the energy for
+    // one. Alpha and g protection still apply throughout, which is what keeps
+    // the loop a *protected* loop rather than a departure.
+    const groundBound = Number.isFinite(sense.altitudeAGL)
+      ? 1 - THREE.MathUtils.smoothstep(sense.altitudeAGL, LOOP_FLOOR_AGL, LOOP_FLOOR_AGL * 4)
+      : 0;
+    const limited = input.envelopeProtection && groundBound > 0.001;
     const pitchUpUsed = limited && Number.isFinite(gains.pitchLimitUp)
-      ? THREE.MathUtils.smoothstep(
+      ? groundBound * THREE.MathUtils.smoothstep(
         sense.pitchAttitude,
         gains.pitchLimitUp * 0.62,
         gains.pitchLimitUp
       )
       : 0;
     const pitchDownUsed = limited && Number.isFinite(gains.pitchLimitDown)
-      ? THREE.MathUtils.smoothstep(
+      ? groundBound * THREE.MathUtils.smoothstep(
         -sense.pitchAttitude,
         gains.pitchLimitDown * 0.62,
         gains.pitchLimitDown
@@ -1265,7 +1503,18 @@ export class FlyByWire {
     // properly downstream by `noseUpAllowed`, which fades the authority out
     // continuously as alpha and g run out. A fixed number here could only ever
     // be wrong at one speed.
-    const cosBank = Math.max(0.1, Math.cos(sense.bank));
+    // Faded out toward the vertical, where bank is ill-conditioned: on the way
+    // over the top `cos φ` swings through zero and the 1/cos φ turn
+    // compensation becomes an enormous demand for a "level turn" the aircraft
+    // is nowhere near flying. Near the vertical the level-turn hold is simply
+    // not a thing that exists, so it is faded to a plain 1 g reference and the
+    // pilot's own pull owns the axis.
+    const levelTurn = 1 - THREE.MathUtils.smoothstep(
+      Math.abs(sense.pitchAttitude),
+      1.15,
+      1.45
+    );
+    const cosBank = Math.max(0.1, THREE.MathUtils.lerp(1, Math.cos(sense.bank), levelTurn));
     const pathHold = Math.cos(THREE.MathUtils.clamp(sense.pitchAttitude, -1.45, 1.45));
     const holdG = Math.min(pathHold / cosBank, gains.gLimit);
     // A level turn is not a zero-pitch-rate condition: the nose has to track
@@ -1274,7 +1523,7 @@ export class FlyByWire {
     // correctly-flown turn as *over*-pulling and quietly lets the nose drop —
     // roughly 150 m of altitude in fifteen seconds at 45°. Adding the pitch rate
     // the turn genuinely requires makes the compensation exact at any bank.
-    const turnPitchRate = Math.min(
+    const turnPitchRate = levelTurn * Math.min(
       2.5,
       (CSTAR_CROSSOVER * Math.abs(Math.sin(sense.bank) * Math.tan(THREE.MathUtils.clamp(sense.bank, -1.4, 1.4))))
       / Math.max(60, sense.airspeed)
@@ -1379,12 +1628,23 @@ export class FlyByWire {
     aileron: number
   ): number {
     if (sense.onGround) {
-      // On the runway the same axis is nose-wheel/rudder steering. Keep a yaw
-      // damper behind the pilot's command so a crosswind cannot start a ground
-      // loop while the controls are centred; this damps rotation, it does not
-      // point the nose into the wind or apply wind as a direct ground force.
+      // ── Taxiing ─────────────────────────────────────────────────────────────
+      // On the ground A/D is what it looks like: nosewheel steering. Airborne it
+      // asks for a coordinated turn, which is meaningless with the weight on the
+      // wheels — there is no lift vector to roll — so `TurnDirector` stands down
+      // and the demand arrives here instead, where the aircraft actually steers.
+      //
+      // A player who has just learned that A/D turns the aeroplane should not
+      // have to discover that it does nothing until the wheels leave the ground.
+      // Q/E remain the same axis, so both work and they simply add.
+      //
+      // Scaled below full pedal: the nosewheel is geared down from the rudder on
+      // a real aircraft, and a taxi turn wants to be deliberate rather than a
+      // pivot. The damper stays behind both, so a crosswind cannot start a
+      // ground loop while the controls are centred.
+      const steer = THREE.MathUtils.clamp(input.yaw + input.turn * TAXI_STEER_AUTHORITY, -1, 1);
       return THREE.MathUtils.clamp(
-        input.yaw + sense.groundHeadingError * 2.6 - sense.yawRate * 2.2,
+        steer + sense.groundHeadingError * 2.6 - sense.yawRate * 2.2,
         -1,
         1
       );
@@ -1421,9 +1681,16 @@ export class FlyByWire {
     // where the rudder genuinely matters — slow, high alpha, post-stall nose
     // pointing, spin entry and recovery — and makes it a firm slip rather than a
     // flat skid at the top of the envelope.
+    // The high-q end was still too generous. Measured on *track* rather than on
+    // nose heading, six seconds of full pedal at cruise curved the flight path
+    // about as far as a full navigation turn on A/D did — so the rudder was
+    // still a competitive way of getting somewhere, which is the exact lesson
+    // splitting Q/E from A/D exists to prevent. A sustained bootful of rudder at
+    // 300 m/s should feel like fighting the aeroplane, not like an alternative
+    // turn control.
     const pedalAuthority = THREE.MathUtils.lerp(
       0.75,
-      0.22,
+      0.13,
       dynamicPressureRatio(sense.airspeed, airframe)
     );
     const pilotRudder = pedalMagnitude > STICK_DEADBAND

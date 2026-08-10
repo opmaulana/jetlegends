@@ -76,7 +76,12 @@ const MAX_LOOK_ELEVATION = 1.48;
 const ZOOM_MIN = 0.72;
 const ZOOM_MAX = 2.8;
 /** Close default framing: just aft of the tail, not several wingspans away. */
-export const CHASE_DISTANCE_SPANS = 1.28;
+// A little further out than framing alone would ask for. Standing off buys
+// angular headroom: the same metres of airframe movement subtend a smaller angle
+// at the eye, so a manoeuvre that would have thrown a tight shot around merely
+// moves the jet within this one. Distance is the cheapest shake mitigation there
+// is, and the only one that costs nothing but a slightly smaller aeroplane.
+export const CHASE_DISTANCE_SPANS = 1.62;
 export const CHASE_HEIGHT_SPANS = 0.32;
 
 /**
@@ -87,13 +92,18 @@ export const CHASE_HEIGHT_SPANS = 0.32;
  */
 const FRAME_TRACK_RATE = 9.0;
 /**
- * Hard ceiling on how far the camera frame may lag, radians (~18°).
+ * Hard ceiling on how far the camera frame may lag, radians (~31°).
  *
  * Without it a sustained high roll rate walks the lag up without bound and the
  * aircraft ends up sideways in frame. With it the camera has a defined worst
  * case, which is what keeps terrain-proximity flying readable.
+ *
+ * Deliberately generous — it is a backstop, not a working limit. A clamp that
+ * engages in normal flying is a hard correction on every frame it engages, so
+ * the useful setting is one the aeroplane reaches only in genuinely extreme
+ * rotation, where being briefly off-axis in frame is honest information.
  */
-export const MAX_FRAME_LAG = 0.32;
+export const MAX_FRAME_LAG = 0.55;
 /** Share of the aircraft's roll the camera adopts. */
 const HORIZON_ROLL_BLEND = 0.32;
 /** Natural frequency of the position spring, rad/s. */
@@ -233,6 +243,18 @@ export class CameraController {
   /** Degrees the camera frame is currently behind the airframe. */
   get lagDegrees(): number {
     return (this.frameLag * 180) / Math.PI;
+  }
+
+  /**
+   * The accumulated free-look offset, radians.
+   *
+   * Read-only, and read by the development telemetry panel only. Exposed so a
+   * human can watch these run while the aircraft's own pose sits still — the
+   * one thing that makes "the camera is not flying the aeroplane" checkable
+   * from inside the running game rather than only from a test.
+   */
+  get lookAngles(): { yaw: number; pitch: number } {
+    return { yaw: this.lookYaw, pitch: this.lookPitch };
   }
 
   cycle(): CameraMode {
@@ -416,12 +438,18 @@ export class CameraController {
     this.camera.position.sub(this.shakeOffset);
     this.shakeOffset.set(0, 0, 0);
     this.shake = stableRide ? 0 : Math.max(0, this.shake - dt * 1.6);
-    // Buffet the director derived from measured separation and load. A floor
-    // rather than an addition, so it cannot compound with the weather's own
-    // turbulence into something violent.
-    if (!stableRide && this.mode !== "Cockpit") {
-      this.shake = Math.max(this.shake, this.maneuverCamera.buffet * 0.45);
-    }
+    // ── No continuous buffet ────────────────────────────────────────────────
+    // The manoeuvre director used to hold a shake floor derived from measured
+    // separation and load, so a high-alpha pass or a hard turn shook the camera
+    // for as long as it lasted. That is a *sustained* positional noise source
+    // sitting on top of a shot that is already working hard to track a rotating
+    // aeroplane, and together they are what reads as the render juddering.
+    //
+    // Airframe buffet is information, but the camera is the wrong instrument for
+    // it — the HUD's alpha readout and the FPM diverging from the nose both say
+    // it without degrading the image. Impulses from discrete *events* (a hard
+    // arrival) still shake, because a one-off jolt is not a tracking artefact.
+    void stableRide;
 
     const state = aircraft.state as Aircraft["state"] | undefined;
     const speed = state?.airspeed ?? 0;
@@ -432,7 +460,12 @@ export class CameraController {
     // Both are deliberately small. A camera that pumps its field of view every
     // time the throttle moves reads as arcade; a few degrees of stretch that
     // arrives with reheat and leaves with it reads as speed.
-    const speedStretch = THREE.MathUtils.smoothstep(speed, 180, 620) * 6 + reheat * 2.5;
+    // Speed only — *not* reheat. Throttle is a control input, and a camera that
+    // answers a control input is a camera the player can shake on purpose: S, B
+    // and Space all changed the spool state, which pumped the field of view and
+    // the standoff together. Speed is a state the aeroplane arrives at, and it
+    // changes slowly enough to read as speed rather than as the shot moving.
+    const speedStretch = THREE.MathUtils.smoothstep(speed, 180, 620) * 6;
     const baseFov = this.mode === "Cockpit" ? 74 : this.mode === "Cinematic" ? 70 : 60;
     // The cockpit is welded to the airframe and is deliberately excluded from
     // every cinematic term: pointing the pilot's own view away from the nose
@@ -449,10 +482,15 @@ export class CameraController {
 
     // Under load the camera settles back into the shot, the way a chase aircraft
     // does when the aeroplane it is filming pulls away from it.
+    // Load only, at about a third of what it was, and sprung far more slowly.
+    // The reheat term meant every throttle press moved the camera; the old rate
+    // meant a speed-brake deceleration or a rudder-induced load change arrived
+    // in a quarter of a second, which is exactly fast enough to read as a jolt.
     const inertiaTarget = stableRide
       ? 0
-      : THREE.MathUtils.clamp((Math.abs(loadFactor) - 1) * 0.055 + reheat * 0.1, -0.2, 0.55);
-    this.inertiaSpring.step(inertiaTarget, 4.5, dt);
+      : THREE.MathUtils.clamp((Math.abs(loadFactor) - 1) * 0.02, -0.08, 0.2);
+    this.inertiaSpring.step(inertiaTarget, 1.1, dt);
+    void reheat;
 
     if (zenCinematic) {
       // Zen is a presentation: the camera is never welded static behind the
@@ -623,20 +661,41 @@ export class CameraController {
     // in particular: the shot has to go *soft* precisely when the airframe is
     // rotating hardest, or a 400°/s rolling pull is transmitted whole to the
     // viewer and the world spins instead of the aeroplane.
-    const positionBoost = 1 + aggressiveness * 0.75;
-    const attitudeEase = (1 - aggressiveness * 0.45) * (1 - maneuverStabilise * 0.62);
+    // ── The shot does not chase harder when the flying gets harder ──────────
+    // This used to tighten the position spring by up to 75 % with load and
+    // angular rate, on the reasoning that the jet must not outrun the frame. It
+    // is the wrong instinct and it is most of what read as "the camera shakes":
+    // a stiffer spring transmits more of the airframe's motion, so precisely
+    // when the aeroplane is rotating hardest the camera was tracking it most
+    // rigidly and passing every twitch straight to the viewer.
+    //
+    // The offset is smoothed between two bounded offsets, so the aircraft cannot
+    // leave the frame by construction and nothing has to yank it back. A hard
+    // manoeuvre is now allowed to swing the jet across the frame — and briefly
+    // out of it, at Direct-law rates — which is what a real chase aircraft looks
+    // like and is far more readable than a shot that judders trying to prevent it.
+    const positionBoost = 1;
+    // Constant. Easing the attitude tracking *with* the manoeuvre sounds right —
+    // go softer when the aircraft rotates harder — but it makes the tracking
+    // rate itself a function of the airframe's motion, so rudder or a hard pull
+    // changed how the camera followed while it was following. A fixed, soft rate
+    // is both calmer and predictable.
+    const attitudeEase = 1 - maneuverStabilise * 0.35;
+    void aggressiveness;
     const maneuver = this.maneuverCamera;
     const baseTrackRate = cinematic ? FRAME_TRACK_RATE * 0.7 : FRAME_TRACK_RATE;
     this.trackFrame(
       aircraft,
       dt,
       baseTrackRate * attitudeEase * maneuver.trackRateScale,
-      // Let the frame trail further behind the airframe while manoeuvring. The
-      // lag clamp exists so the camera can never be *lost*, but at Direct-Law
-      // rates the aircraft crosses the normal allowance every few frames, and a
-      // clamp that fires every frame is a hard correction every frame — judder
-      // on top of the rotation it was meant to contain.
-      MAX_FRAME_LAG * (1 + maneuverStabilise * 1.5) * maneuver.lagScale
+      // A *constant* lag allowance, generous enough that the clamp effectively
+      // never fires. It used to widen with the manoeuvre — which did keep the
+      // clamp quiet, but made the allowance itself a moving target: the frame
+      // was permitted to trail further exactly while the aircraft was rotating
+      // hardest, and then had that permission withdrawn as the rate fell, so it
+      // swung back. A fixed ceiling the aeroplane rarely reaches is both calmer
+      // and simpler to reason about.
+      MAX_FRAME_LAG * maneuver.lagScale
     );
 
     // The direction the chase offset is built from. At `worldStabilisation` = 0
@@ -655,7 +714,7 @@ export class CameraController {
       * size
       * this.zoom
       * maneuver.distanceScale;
-    const distance = this.distanceSpring.step(1 + this.inertiaSpring.position * 0.28, 4, dt)
+    const distance = this.distanceSpring.step(1 + this.inertiaSpring.position * 0.28, 1.2, dt)
       * baseDistance;
     const height = (cinematic ? 0.58 : CHASE_HEIGHT_SPANS) * size;
     // Cinematic sits slightly off the centreline for a three-quarter view, but
@@ -813,13 +872,11 @@ export class CameraController {
       const lookRate = stableRide ? (cinematic ? 4.5 : 10) : (cinematic ? 6 : 14);
       this.smoothedLook.lerp(this.lookTarget, approachFactor(lookRate * positionBoost, dt));
     }
-    if (!cinematic && !freeLookActive) {
-      this.tmp.subVectors(this.smoothedLook, this.lookTarget);
-      const maxLookLag = 0.35 * size;
-      if (this.tmp.lengthSq() > maxLookLag * maxLookLag) {
-        this.smoothedLook.copy(this.lookTarget).add(this.tmp.setLength(maxLookLag));
-      }
-    }
+    // No lag clamp on the aim point. It existed to stop the look target trailing
+    // too far during a fast rotation, but a clamp that engages every frame *is* a
+    // hard correction every frame — judder layered on top of the rotation it was
+    // meant to contain. The spring above is critically damped and bounded, so
+    // the trail is finite on its own and it settles instead of being snatched.
     this.camera.lookAt(this.smoothedLook);
   }
 

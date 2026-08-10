@@ -39,12 +39,12 @@ export function coachingFor(hud: {
   // Terrain closing fast, nose down: the one situation where a beginner runs
   // out of altitude before they realise it.
   if (hud.radarAltitude < 250 && hud.verticalSpeed < -18) {
-    return { id: "terrain", text: "Terrain — pull up with W", tone: "danger" };
+    return { id: "terrain", text: "Terrain — pull up with ↑", tone: "danger" };
   }
   if (Math.abs(hud.roll) > 62) {
     return {
       id: "roll",
-      text: hud.roll > 0 ? "Steep bank — roll left with A" : "Steep bank — roll right with D",
+      text: hud.roll > 0 ? "Steep bank — roll left with ←" : "Steep bank — roll right with →",
       tone: "warm"
     };
   }

@@ -18,16 +18,33 @@ import {
   createWheelStates,
   solveSuspension
 } from "./GearSuspension";
-import { WGS84_A } from "../world/GeoCoordinates";
+import { headingToRenderYaw, WGS84_A } from "../world/GeoCoordinates";
 
 /**
- * Body axes used throughout this model. The aircraft meshes are authored with
- * the nose down +Z, so:
- *   forward = +Z, up = +Y, right = +X
+ * Body axes used throughout this model.
+ *
+ * ```
+ *   forward = +Z    up = +Y    right = −X
+ * ```
+ *
+ * The meshes are authored nose-down-+Z, so forward is +Z and no model
+ * correction is needed. Right is **−X**, which is the deliberate part: a body
+ * frame with right at +X satisfies `right × up = forward`, and physically
+ * `right × up` points *backwards* — so that frame is left-handed and the
+ * aircraft renders as a mirror image of itself.
+ *
+ * It used to be +X, and it cancelled against an equally mirrored world frame,
+ * which is why the flight model was geographically correct throughout. See
+ * `enuToRenderLocal` for what did not cancel, and `renderFrameHandedness.test`
+ * for the invariants both frames now hold.
+ *
+ * A left-right symmetric airframe is unchanged visually by this, but anything
+ * that names a side — the ailerons, the main gear, differential braking — now
+ * has its right-hand item at −X.
  */
 export const BODY_FORWARD = new THREE.Vector3(0, 0, 1);
 export const BODY_UP = new THREE.Vector3(0, 1, 0);
-export const BODY_RIGHT = new THREE.Vector3(1, 0, 0);
+export const BODY_RIGHT = new THREE.Vector3(-1, 0, 0);
 
 /** Earth Gravitational Parameter GM (m^3/s^2) */
 const EARTH_GM = 3.986004418e14;
@@ -91,7 +108,25 @@ export interface FlightState {
   velocity: THREE.Vector3;
   /** Body-frame angular velocity: x = pitch rate, y = yaw rate, z = roll rate. */
   angularVelocity: THREE.Vector3;
+  /**
+   * Where the engine actually is, 0..1 — the *effective* throttle.
+   *
+   * This is what makes thrust, burns fuel and drives the exhaust. It is the
+   * lower of the pilot's lever and whatever ceiling the energy manager is
+   * currently imposing, so it can fall while B is held and come back on its own
+   * when B is released.
+   */
   throttle: number;
+  /**
+   * Where the pilot left the lever, 0..1.
+   *
+   * Moved only by W/S (and the burner's own full-power request). Nothing else
+   * in the aircraft may write it — that separation is the whole point. The
+   * Tactical Break's energy manager limits the *engine*; it does not reach into
+   * the cockpit and pull the throttle back, so releasing B returns the power the
+   * pilot selected without them having to touch a key.
+   */
+  pilotThrottle: number;
   boost: boolean;
   gearDown: boolean;
   landed: boolean;
@@ -155,10 +190,15 @@ export interface FlightState {
 export function createFlightState(spec: AircraftSpec, position: THREE.Vector3, heading: number): FlightState {
   return {
     position: position.clone(),
-    orientation: new THREE.Quaternion().setFromAxisAngle(BODY_UP, heading),
+    // `heading` is a compass bearing; the render frame's yaw runs the other way.
+    orientation: new THREE.Quaternion().setFromAxisAngle(
+      BODY_UP,
+      headingToRenderYaw(heading)
+    ),
     velocity: new THREE.Vector3(),
     angularVelocity: new THREE.Vector3(),
     throttle: 0,
+    pilotThrottle: 0,
     boost: false,
     gearDown: true,
     landed: true,
@@ -234,6 +274,8 @@ export class FlightDynamics {
    * decision and becomes an accident.
    */
   private runwayRotation = 0;
+  /** False until the pilot's throttle lever has been seated from the state. */
+  private throttleLeverSeated = false;
 
   private readonly clock = new FixedStepClock();
   private readonly fbw = new FlyByWire();
@@ -263,6 +305,7 @@ export class FlightDynamics {
     this.fbw.reset();
     this.groundHeadingReference = null;
     this.runwayRotation = 0;
+    this.throttleLeverSeated = false;
     this.groundTrackLocked = false;
     for (const wheel of this.wheels) {
       wheel.compression = 0;
@@ -334,6 +377,10 @@ export class FlightDynamics {
     const attitudeCommanded = Math.abs(input.pitch) > 0.025
       || Math.abs(input.roll) > 0.025
       || Math.abs(input.yaw) > 0.025
+      // A/D is nosewheel steering on the ground, so it counts as a command.
+      // Without this the track lock pins position and attitude to the captured
+      // centreline and the aircraft simply refuses to turn while taxiing.
+      || Math.abs(input.turn ?? 0) > 0.025
       || Math.abs(input.pitchTrim) > 0.025
       || this.runwayRotation > 0.02;
     if (!state.landed || attitudeCommanded) {
@@ -352,7 +399,11 @@ export class FlightDynamics {
     const groundHeading = Math.atan2(this.forward.x, this.forward.z);
     if (!state.landed) {
       this.groundHeadingReference = null;
-    } else if (this.groundHeadingReference === null || Math.abs(input.yaw) > 0.05) {
+    } else if (
+      this.groundHeadingReference === null
+      || Math.abs(input.yaw) > 0.05
+      || Math.abs(input.turn ?? 0) > 0.05
+    ) {
       // Capture the runway heading at spawn. If the pilot deliberately steers,
       // move the reference with them so releasing the pedals holds the newly
       // selected taxi direction rather than returning to the original runway.
@@ -405,6 +456,39 @@ export class FlightDynamics {
       state.velocity.z = this.groundTrackDirection.z * forwardSpeed;
       state.angularVelocity.set(0, 0, 0);
       state.orientation.copy(this.groundAttitude);
+    }
+
+    // ── The undercarriage holds the wings level ──────────────────────────────
+    // A tricycle gear on the ground cannot roll: three wheels on a surface
+    // define a plane, and the aircraft sits in it. Steering therefore has to
+    // look like a car turning on its nosewheel — heading changes, attitude does
+    // not — and A/D banking the aeroplane while it taxis is simply wrong.
+    //
+    // It became reachable when A/D was given to the nosewheel: the ground-track
+    // lock above pins attitude outright, and a steering command has to release
+    // that lock in order to go anywhere, which also released the roll axis to
+    // whatever the rudder's aerodynamic side-force was doing.
+    //
+    // So roll is levelled directly while the wheels are carrying the aircraft.
+    // Heading comes from the physics and is untouched; only bank is removed, and
+    // only while the pilot is not commanding an attitude. Rotation for takeoff,
+    // the landing flare and a wing-low crosswind touchdown all still own the
+    // aircraft, because each of them commands pitch or roll.
+    const wheelsCarrying = state.landed
+      && state.gearDown
+      && !state.crashed
+      && Math.abs(input.roll) <= 0.025
+      && Math.abs(input.pitch) <= 0.05
+      && this.runwayRotation <= 0.02;
+    if (wheelsCarrying && !this.groundTrackLocked) {
+      this.forward.copy(BODY_FORWARD).applyQuaternion(state.orientation);
+      const heading = Math.atan2(this.forward.x, this.forward.z);
+      // Rebuilt as a pure yaw: wings level, nose on the horizon, pointing
+      // wherever the nosewheel has taken it.
+      state.orientation.setFromAxisAngle(BODY_UP, heading);
+      // And the rates that would take it out of that plane again.
+      state.angularVelocity.x = 0;
+      state.angularVelocity.z = 0;
     }
 
     if (parkingChocks) {
@@ -515,8 +599,8 @@ export class FlightDynamics {
         alpha: state.alpha,
         // Converted into the pilot's sense; see FlyByWireSense.
         pitchRate: -state.angularVelocity.x,
-        rollRate: -state.angularVelocity.z,
-        yawRate: state.angularVelocity.y,
+        rollRate: state.angularVelocity.z,
+        yawRate: -state.angularVelocity.y,
         loadFactor: state.gForce,
         beta: state.beta,
         bank,
@@ -780,8 +864,9 @@ export class FlightDynamics {
       const fix = findRunway(state.position.x, state.position.z);
       if (fix?.onRunway) {
         // Which end of the runway are we rolling toward?
-        const axisX = Math.sin(fix.heading);
-        const axisZ = Math.cos(fix.heading);
+        const yaw = headingToRenderYaw(fix.heading);
+        const axisX = Math.sin(yaw);
+        const axisZ = Math.cos(yaw);
         const alongVelocity = state.velocity.x * axisX + state.velocity.z * axisZ;
         const remaining = alongVelocity >= 0
           ? fix.runwayLength - fix.alongRunway
@@ -807,7 +892,23 @@ export class FlightDynamics {
     config: FlightConfig,
     dt: number
   ): void {
-    state.throttle = THREE.MathUtils.clamp(state.throttle + input.throttle * 0.5 * dt, 0, 1);
+    // ── The lever belongs to the pilot ───────────────────────────────────────
+    // W/S move this and nothing else does. A state constructed elsewhere — a
+    // spawn, a saved flight, a test — may set only `throttle`, so the lever is
+    // seated from the engine exactly *once* per controller, on the first step
+    // after a reset. Doing it continuously instead makes the lever ratchet: the
+    // engine lags the lever by design, so "the lever may not sit below the
+    // engine" quietly means "the lever may not be closed faster than the engine
+    // spools down", and the throttle can never be brought back to idle at all.
+    if (!this.throttleLeverSeated) {
+      this.throttleLeverSeated = true;
+      if (!(state.pilotThrottle >= state.throttle)) state.pilotThrottle = state.throttle;
+    }
+    state.pilotThrottle = THREE.MathUtils.clamp(
+      state.pilotThrottle + input.throttle * 0.5 * dt,
+      0,
+      1
+    );
 
     // ── The energy manager's throttle ceiling ────────────────────────────────
     // A speed brake is only a speed brake if the engine lets it be one: with
@@ -817,16 +918,24 @@ export class FlightDynamics {
     // at all. Closing the throttle and opening the boards is one decision, so
     // the manager makes it as one. See `TacticalBreak`.
     //
-    // Applied as a ceiling that eases in, never as a command: it can only take
-    // power away, the pilot's lever position is untouched underneath it, and
-    // the moment the schedule retracts the boards the ceiling lifts with them.
-    const ceiling = this.fbw.telemetry.throttleLimit;
-    if (ceiling < 1) {
-      state.throttle = Math.min(
-        state.throttle,
-        THREE.MathUtils.lerp(state.throttle, ceiling, 1 - Math.exp(-3.5 * dt))
-      );
-    }
+    // A ceiling, never a command. The effective throttle is the *lower* of the
+    // lever and the ceiling, which has two consequences that matter: the manager
+    // can only ever take power away, and the moment the schedule retracts the
+    // boards the ceiling lifts and the engine returns to what the pilot
+    // selected — with no further input from them. Previously the ceiling was
+    // written back into `state.throttle`, which *was* the lever, so a break
+    // silently pulled the throttle back and left it there; the player then had
+    // to notice and press W again to get their own setting back.
+    const ceiling = THREE.MathUtils.clamp(this.fbw.telemetry.throttleLimit, 0, 1);
+    const commanded = Math.min(state.pilotThrottle, ceiling);
+    // The engine still has to spool: a step in the command is not a step in the
+    // thrust, in either direction.
+    state.throttle = THREE.MathUtils.clamp(
+      state.throttle + (commanded - state.throttle) * (1 - Math.exp(-3.5 * dt)),
+      0,
+      1
+    );
+    if (Math.abs(state.throttle - commanded) < 0.002) state.throttle = commanded;
 
     // The burner needs the engine near military power and fuel in the tanks.
     // Military power alone is *not* reheat: an F-22 supercruises past Mach 1.4

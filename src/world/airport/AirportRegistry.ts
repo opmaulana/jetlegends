@@ -1,6 +1,11 @@
 import * as THREE from "three";
 import { rebaseRenderPosition } from "../../game/FloatingOrigin";
-import type { ECEFCoord, GeodeticCoord } from "../GeoCoordinates";
+import {
+  headingToRenderYaw,
+  renderYawToHeading,
+  type ECEFCoord,
+  type GeodeticCoord
+} from "../GeoCoordinates";
 
 export interface RealAirportSite {
   id: string;
@@ -255,7 +260,12 @@ export function runwayGeometryFromThresholds(
     x: (le.x + he.x) * 0.5,
     z: (le.z + he.z) * 0.5,
     length: spanned,
-    heading: Math.atan2(deltaX, deltaZ)
+    // A *compass* heading, like the fallback above it. The thresholds are
+    // render-local, where +X is west, so the east component is −deltaX. Left as
+    // `atan2(deltaX, deltaZ)` this returned a render-frame yaw while the
+    // fallback returned a compass bearing — two different angles out of one
+    // function, and the spawn was whichever branch happened to run.
+    heading: Math.atan2(-deltaX, deltaZ)
   };
 }
 
@@ -300,15 +310,18 @@ export function clearAirports(): void {
 export function rebaseAirports(oldOrigin: ECEFCoord, newOrigin: ECEFCoord): void {
   for (const site of registeredSites) {
     const oldSite = new THREE.Vector3(site.x, site.elevation, site.z);
+    // Compass headings become render-frame yaw before they lay out geometry.
+    const siteYaw = headingToRenderYaw(site.heading);
     const oldHeadingPoint = new THREE.Vector3(
-      site.x + Math.sin(site.heading) * 1000,
+      site.x + Math.sin(siteYaw) * 1000,
       site.elevation,
-      site.z + Math.cos(site.heading) * 1000
+      site.z + Math.cos(siteYaw) * 1000
     );
 
     const transformedRunways = siteRunways(site).map((runway) => {
-      const sin = Math.sin(runway.heading);
-      const cos = Math.cos(runway.heading);
+      const runwayYaw = headingToRenderYaw(runway.heading);
+      const sin = Math.sin(runwayYaw);
+      const cos = Math.cos(runwayYaw);
       const centreX = site.x + runway.x;
       const centreZ = site.z + runway.z;
       const halfLength = runway.length * 0.5;
@@ -338,7 +351,9 @@ export function rebaseAirports(oldOrigin: ECEFCoord, newOrigin: ECEFCoord): void
     site.x = nextSite.x;
     site.z = nextSite.z;
     site.elevation = nextSite.y;
-    site.heading = Math.atan2(nextHeadingPoint.x - nextSite.x, nextHeadingPoint.z - nextSite.z);
+    site.heading = renderYawToHeading(
+      Math.atan2(nextHeadingPoint.x - nextSite.x, nextHeadingPoint.z - nextSite.z)
+    );
 
     if (site.runways?.length) {
       for (const { runway, le, he } of transformedRunways) {

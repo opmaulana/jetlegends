@@ -273,18 +273,57 @@ describe("pitch: blended load-factor command", () => {
     // The nose is already moving within the first half-second.
     expect((quickest * 180) / Math.PI).toBeGreaterThan(6);
 
-    let loops = 0;
-    let previousUp = new THREE.Vector3(0, 1, 0).applyQuaternion(state.orientation).y;
+    // …and it keeps answering. A held pull is a sustained request to bend the
+    // flight path upward, and with room underneath the aircraft that is a loop.
+    //
+    // This assertion used to be `loops === 0`, enforced by a hard pitch-attitude
+    // limit that applied everywhere. It did stop the runaway — by stopping the
+    // axis: at altitude the nose walked up to about 62° and stuck there
+    // permanently, load factor decaying toward half a g, with no way to
+    // continue over the top. A vertical axis that cannot pass the vertical is
+    // not a protected axis, it is a broken one, and it made a loop unreachable
+    // in the law most players never leave. The protection is now scheduled on
+    // height above terrain, which is the thing it was actually protecting
+    // against — see `FlyByWire.pitchCommand`.
+    let inverted = false;
     fly(state, { pitch: 1 }, 20, dynamics, {
       config: assisted,
       onStep: (s) => {
         const up = new THREE.Vector3(0, 1, 0).applyQuaternion(s.orientation).y;
-        if (previousUp > 0 && up <= 0) loops += 1;
-        previousUp = up;
+        if (up < 0) inverted = true;
       }
     });
-    // Twenty seconds of held back-stick must not tumble the aircraft.
-    expect(loops).toBe(0);
+    expect(inverted).toBe(true);
+    // Still under control at the end of it: over the top and coming round, not
+    // departed, tumbling or stalled into the sea.
+    expect(state.airspeed).toBeGreaterThan(60);
+    expect(Number.isFinite(state.position.y)).toBe(true);
+  });
+
+  it("still refuses to fly a beginner into the ground on a held pull", () => {
+    // The other half of the same protection. Low down there is no room for a
+    // loop, and a first-time player leaning on ↑ off the runway must not be
+    // taken over the top into the terrain.
+    const state = cruising(220, 260);
+    const dynamics = new FlightDynamics();
+    let steepest = 0;
+    let invertedLow = false;
+    fly(state, { pitch: 1 }, 12, dynamics, {
+      config: assisted,
+      groundHeight: 0,
+      onStep: (s) => {
+        const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(s.orientation);
+        steepest = Math.max(steepest, Math.asin(Math.max(-1, Math.min(1, forward.y))));
+        const upright = new THREE.Vector3(0, 1, 0).applyQuaternion(s.orientation).y > 0;
+        if (!upright && s.position.y < 1_000) invertedLow = true;
+      }
+    });
+    // It climbs hard, and it does not take the player over the top while there
+    // is no room underneath them to come back down. Once the aircraft has
+    // genuinely climbed away the protection lets go, which is the point — the
+    // limit is about the ground, not about the geometry.
+    expect(invertedLow).toBe(false);
+    expect((steepest * 180) / Math.PI).toBeGreaterThan(30);
   });
 
   it("settles rather than kicking the nose down on release", () => {

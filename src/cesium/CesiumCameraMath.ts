@@ -5,9 +5,11 @@ import type { GeodeticCoord } from "../world/GeoCoordinates";
  *
  * The two engines describe the same viewpoint in different frames:
  *
- * - Three.js renders in *render-local ENU* metres — X east, Y up, Z north —
+ * - Three.js renders in *render-local* metres — X **west**, Y up, Z north —
  *   relative to `FloatingOrigin`'s current geodetic reference, which hops every
- *   few kilometres to keep 32-bit vertex precision usable.
+ *   few kilometres to keep 32-bit vertex precision usable. The westward X is
+ *   what makes that frame right-handed, and therefore what makes this
+ *   conversion a rotation rather than a reflection; see `enuToRenderLocal`.
  * - Cesium's camera lives in WGS84 ECEF (its `FIXED` frame), in double
  *   precision, with no origin shifting at all.
  *
@@ -28,9 +30,9 @@ export interface Vector3Like {
   z: number;
 }
 
-/** A camera pose expressed in render-local ENU metres. */
+/** A camera pose expressed in render-local metres. */
 export interface RenderLocalCameraState {
-  /** Camera position, render-local ENU metres (X east, Y up, Z north). */
+  /** Camera position, render-local metres (X west, Y up, Z north). */
   position: Vector3Like;
   /** Unit forward vector (Three's -Z), render-local. */
   forward: Vector3Like;
@@ -61,9 +63,9 @@ export interface EnuBasis {
  * Local east/north/up unit vectors at a geodetic point, expressed in ECEF.
  *
  * These are the same three axes `getECEFToENUMatrix` uses, but kept as explicit
- * named vectors rather than a matrix: the render frame orders its axes
- * (east, up, north) while the geodetic convention is (east, north, up), and
- * silently transposing a matrix across that mismatch is how sign errors get in.
+ * named vectors rather than a matrix: the render frame orders and *signs* its
+ * axes differently from the geodetic convention (east, north, up), and silently
+ * transposing a matrix across that mismatch is how sign errors get in.
  */
 export function enuBasisECEF(refGeo: GeodeticCoord): EnuBasis {
   const lat = (refGeo.latitude * Math.PI) / 180;
@@ -88,11 +90,14 @@ export function enuBasisECEF(refGeo: GeodeticCoord): EnuBasis {
  */
 export function enuDirectionToECEF(vector: Vector3Like, refGeo: GeodeticCoord): Vector3Like {
   const basis = enuBasisECEF(refGeo);
-  // Render-local axis order is (X east, Y up, Z north).
+  // Render-local axes are (X west, Y up, Z north), so X contributes *minus*
+  // east. That single sign is what makes this map a rotation: with X as east the
+  // determinant is −1, and a reflection handed to Cesium's camera produces a
+  // globe that is the exact horizontal mirror of what Three draws over it.
   return {
-    x: vector.x * basis.east.x + vector.z * basis.north.x + vector.y * basis.up.x,
-    y: vector.x * basis.east.y + vector.z * basis.north.y + vector.y * basis.up.y,
-    z: vector.x * basis.east.z + vector.z * basis.north.z + vector.y * basis.up.z
+    x: -vector.x * basis.east.x + vector.z * basis.north.x + vector.y * basis.up.x,
+    y: -vector.x * basis.east.y + vector.z * basis.north.y + vector.y * basis.up.y,
+    z: -vector.x * basis.east.z + vector.z * basis.north.z + vector.y * basis.up.z
   };
 }
 

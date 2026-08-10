@@ -21,7 +21,7 @@ import { coachingFor, type Hint } from "./flightCoaching";
 
 const KEYS: Array<[string, string]> = [
   ["W / S", "Throttle"],
-  ["A / D", "Rudder"],
+  ["A / D", "Steer left / right"],
   ["↑↓", "Pitch"],
   ["←→", "Roll"],
   ["Space", "Afterburner"]

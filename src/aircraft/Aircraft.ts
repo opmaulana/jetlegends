@@ -265,6 +265,7 @@ export class Aircraft {
   /** Pose a deterministic engine state for dev-only visual captures. */
   previewAfterburner(level = 1): void {
     this.state.throttle = 1;
+    this.state.pilotThrottle = 1;
     this.state.boost = level > 0;
     this.state.afterburnerLevel = THREE.MathUtils.clamp(level, 0, 1);
     this.syncVisual(0);
@@ -272,7 +273,8 @@ export class Aircraft {
 
   /** Compass heading in radians, 0 = north. */
   get heading(): number {
-    return Math.atan2(this.forward.x, this.forward.z);
+    // X is west, so the east component is −x. See `enuToRenderLocal`.
+    return Math.atan2(-this.forward.x, this.forward.z);
   }
 
   /** Nose elevation above the horizon, radians. */
@@ -311,8 +313,10 @@ export class Aircraft {
 
     this.setSurface("elevatorL", -this.surfaceDeflection.x * 0.5);
     this.setSurface("elevatorR", -this.surfaceDeflection.x * 0.5);
-    this.setSurface("aileronL", this.surfaceDeflection.z * 0.45);
-    this.setSurface("aileronR", -this.surfaceDeflection.z * 0.45);
+    // "L"/"R" name the mesh's sides, and the mesh's +X side is now the *left*
+    // wing — see BODY_RIGHT. Swapped, so a right roll still drops the right one.
+    this.setSurface("aileronL", -this.surfaceDeflection.z * 0.45);
+    this.setSurface("aileronR", this.surfaceDeflection.z * 0.45);
     this.setRudder("rudder", this.surfaceDeflection.y * 0.4);
 
     // Gear retracts into the fuselage rather than just vanishing.

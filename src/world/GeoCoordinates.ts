@@ -36,6 +36,73 @@ export interface ENUCoord {
   up: number;
 }
 
+/**
+ * The render frame, and why its X axis points **west**.
+ *
+ * ```
+ *   RENDER-LOCAL   X = west   Y = up   Z = north
+ *   BODY           X = left   Y = up   Z = forward
+ * ```
+ *
+ * Both look wrong at first glance and both are deliberate. The obvious
+ * labelling — X east, Y up, Z north — cannot be used, because it is
+ * **left-handed**: geographically `East × Up = −North`, while Three's algebra
+ * insists `X × Y = Z`. A left-handed frame renders as a mirror image of itself,
+ * and for a long time this codebase had two of them — one for the world and one
+ * for the airframe — which cancelled, so the flight model was geographically
+ * correct and nobody noticed.
+ *
+ * What did not cancel was the composite. Cesium draws the globe from true ECEF
+ * through `CesiumCameraMath`, and a reflection cannot be expressed as a camera
+ * rotation, so the two renderers produced horizontal mirror images of each
+ * other. On screen that is an aircraft which appears to swing away from the
+ * runway it is parked on, the further the camera is dragged around it — the
+ * disagreement is invisible from dead astern and maximal at ninety degrees.
+ *
+ * Flipping one axis in each frame makes both right-handed and leaves their
+ * composition — which is what the flight model actually sees — untouched:
+ *
+ * ```
+ *   West × Up   = North   ✓   (render frame)
+ *   left × up   = back    ✓   (body frame)
+ * ```
+ *
+ * Identity orientation is still "facing north with the right wing east", a
+ * right bank is still a right turn, and 090 is still east. See
+ * `renderFrameHandedness.test.ts`, which pins all of that down.
+ *
+ * Convert through `enuToRenderLocal` / `renderLocalToEnu` rather than writing
+ * the sign by hand. Every place that reads a raw `.x` as "east" is a bug
+ * waiting to happen, and these two functions are where the convention lives.
+ */
+export function enuToRenderLocal(enu: ENUCoord, target: THREE.Vector3): THREE.Vector3 {
+  return target.set(-enu.east, enu.up, enu.north);
+}
+
+/** Render-local metres back into east/north/up. See `enuToRenderLocal`. */
+export function renderLocalToEnu(local: { x: number; y: number; z: number }): ENUCoord {
+  return { east: -local.x, north: local.z, up: local.y };
+}
+
+/**
+ * A compass heading (clockwise from true north) as a render-frame yaw, and back.
+ *
+ * The two are negatives of each other, and that is not an arbitrary sign: a
+ * compass heading runs *clockwise* seen from above, while a positive rotation
+ * about the render frame's up axis is counter-clockwise. Every place a
+ * geographic bearing meets the render frame — a spawn heading, a runway
+ * heading, a wind direction, the HUD readout — needs this conversion, and
+ * naming it is what stops the two kinds of angle being silently mixed.
+ */
+export function headingToRenderYaw(headingRadians: number): number {
+  return -headingRadians;
+}
+
+/** Render-frame yaw back to a compass heading. See `headingToRenderYaw`. */
+export function renderYawToHeading(yawRadians: number): number {
+  return -yawRadians;
+}
+
 /** Radius of curvature in the prime vertical */
 export function getPrimeVerticalRadius(latRad: number): number {
   const sinLat = Math.sin(latRad);

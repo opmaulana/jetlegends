@@ -115,7 +115,7 @@ export interface TurnDirectorCommand {
  * A/D is the control a first-time player reaches for. The reserve is what makes
  * it a hard turn rather than a hard turn that occasionally spins.
  */
-const LIFT_USED = 0.82;
+export const LIFT_USED = 0.82;
 
 /**
  * Absolute ceiling on the commanded bank, radians (~84°).
@@ -166,17 +166,53 @@ export function availableLoadFactor(
 }
 
 /**
+ * The bank a level turn at load factor `n` requires, radians.
+ *
+ * `cos φ = 1/n`, held short of the vertical so a vanishing `cos φ` cannot ask
+ * the pitch law for an arbitrarily large load. Shared with the Tactical Break,
+ * which uses it to work out what the *performance* envelope would allow.
+ */
+export function levelTurnBank(loadFactor: number): number {
+  return Math.min(
+    MAX_LEVEL_BANK,
+    Math.acos(THREE.MathUtils.clamp(1 / Math.max(1, loadFactor), 0, 1))
+  );
+}
+
+/**
  * Translate steering intent into something the flight control laws can fly.
  *
+ * ## What full stick actually asks for
+ *
+ * A *turn rate*, not a bank angle. That distinction is the whole difference
+ * between a steering control and a manoeuvring one, and getting it wrong is
+ * visible in flight.
+ *
+ * Asking for a bank angle makes the turn rate fall as `g·tan φ / V` with speed:
+ * the same key that swings the nose round at 250 m/s barely bends the flight
+ * path at 450 m/s, and — measured on *track* rather than on nose heading — a
+ * bootful of rudder out-curves it, which teaches the player to fly the
+ * aeroplane sideways. Asking for a rate instead means the director banks
+ * further as the aircraft speeds up, exactly as a pilot would, and the control
+ * means the same thing everywhere in the envelope.
+ *
+ * The load-factor derivation is still what bounds it. `rateBank` is what the
+ * pilot asked for; `levelTurnBank(usable)` is what the wing and the law's own
+ * steering ceiling will allow, and the smaller wins. So at the bottom of the
+ * envelope the requested rate is simply not available and the turn is gentle,
+ * which is correct and needs no special case.
+ *
  * @param command -1 (left) .. 1 (right), the shaped A/D demand.
- * @param structuralLimit The law's own positive g limit, so Assisted and
- *   Realistic turn as hard as each of them is willing to.
+ * @param maxTurnRate Flight-path turn rate a full deflection requests, rad/s.
+ * @param structuralLimit Ceiling on the load factor the director may spend, so
+ *   Assisted steers and Realistic manoeuvres. B lifts it; see `TacticalBreak`.
  * @param out Reused between frames; the control path allocates nothing.
  */
 export function turnDirector(
   command: number,
   sense: TurnDirectorSense,
   airframe: AirframeModel,
+  maxTurnRate: number,
   structuralLimit: number,
   out: TurnDirectorCommand
 ): TurnDirectorCommand {
@@ -214,14 +250,19 @@ export function turnDirector(
   );
   const authority = 1 - separated;
 
-  // ── Bank from load factor ────────────────────────────────────────────────
-  // cos φ = 1/n. Interpolated from 1 g (wings level) up to the usable load, so
-  // half stick is genuinely half a turn rather than half a bank angle.
-  const targetLoad = THREE.MathUtils.lerp(1, Math.max(1, usable), magnitude * authority);
-  const bankMagnitude = Math.min(
-    MAX_LEVEL_BANK,
-    Math.acos(THREE.MathUtils.clamp(1 / Math.max(1, targetLoad), 0, 1))
-  );
+  // ── Bank from the requested turn rate, bounded by the load available ─────
+  // A coordinated level turn at bank φ curves the flight path at g·tan φ / V,
+  // so the bank that delivers a requested rate is `atan(ω·V/g)`. Half stick is
+  // then genuinely half a turn rate, at any speed — which is what makes the
+  // control mean one thing across the envelope.
+  const intent = magnitude * authority;
+  const speed = Math.max(40, sense.airspeed);
+  const rateBank = Math.atan((intent * Math.max(0, maxTurnRate) * speed) / 9.81);
+  // …and what the aeroplane will actually allow. `cos φ = 1/n`, interpolated
+  // from wings-level so a light touch is a light turn even where the ceiling is
+  // the thing that binds.
+  const capBank = levelTurnBank(THREE.MathUtils.lerp(1, Math.max(1, usable), intent));
+  const bankMagnitude = Math.min(rateBank, capBank);
 
   // ── Roll rate to get there ───────────────────────────────────────────────
   // Fast enough to feel like a fighter rolling into a turn, and scheduled on
@@ -235,7 +276,7 @@ export function turnDirector(
   out.bankTarget = Math.sign(stick) * bankMagnitude;
   out.rollRate = rollRate;
   out.extraLoad = 0;
-  out.intensity = magnitude * authority;
+  out.intensity = intent;
   // A commanded turn is a coordinated turn: hold the ball centred harder than
   // ordinary flight does, because the entire premise of A/D is that the nose
   // follows the turn rather than sliding out of it. The pilot's own rudder

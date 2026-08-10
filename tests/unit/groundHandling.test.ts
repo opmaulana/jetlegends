@@ -169,7 +169,7 @@ describe("takeoff", () => {
     }
 
     const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
-    const headingError = Math.abs(Math.atan2(forward.x, forward.z));
+    const headingError = Math.abs(Math.atan2(-forward.x, forward.z));
     expect(Math.abs(state.position.x)).toBeLessThan(5);
     expect(headingError).toBeLessThan(THREE.MathUtils.degToRad(8));
     expect(state.position.z).toBeGreaterThan(-1000);
@@ -202,7 +202,7 @@ describe("takeoff", () => {
     expect(state.position.x).toBe(startingX);
     expect(state.velocity.x).toBe(0);
     expect(state.orientation.angleTo(startingAttitude)).toBeLessThan(1e-8);
-    expect(Math.abs(Math.atan2(forward.x, forward.z))).toBeLessThan(1e-8);
+    expect(Math.abs(Math.atan2(-forward.x, forward.z))).toBeLessThan(1e-8);
     expect(state.crashed).toBe(false);
   });
 
@@ -301,5 +301,70 @@ describe("landing", () => {
     const dynamics = new FlightDynamics();
     step(state, {}, 20, dynamics, { ...manual, crashesEnabled: false });
     expect(state.crashed).toBe(false);
+  });
+});
+
+/**
+ * Taxiing is driving, not flying.
+ *
+ * A tricycle undercarriage on a surface defines a plane and the aircraft sits in
+ * it — three wheels down means the wings are level, whatever the controls are
+ * asking for. So A/D on the ground has to look like a car turning: the heading
+ * changes and the attitude does not.
+ */
+describe("taxiing", () => {
+  const forward = new THREE.Vector3();
+  const up = new THREE.Vector3();
+  const right = new THREE.Vector3();
+
+  const bankDegrees = (state: FlightState): number => {
+    up.set(0, 1, 0).applyQuaternion(state.orientation);
+    right.set(-1, 0, 0).applyQuaternion(state.orientation);
+    return (Math.atan2(-right.y, up.y) * 180) / Math.PI;
+  };
+
+  const headingDegrees = (state: FlightState): number => {
+    forward.set(0, 0, 1).applyQuaternion(state.orientation);
+    let degrees = (Math.atan2(-forward.x, forward.z) * 180) / Math.PI;
+    while (degrees > 180) degrees -= 360;
+    while (degrees < -180) degrees += 360;
+    return degrees;
+  };
+
+  it("steers on A/D without banking the aircraft", () => {
+    const state = onRunway();
+    const dynamics = new FlightDynamics();
+
+    let worstBank = 0;
+    for (let i = 0; i < Math.round(6 / DT); i += 1) {
+      step(state, { throttle: 0.35, turn: 1 }, DT, dynamics);
+      worstBank = Math.max(worstBank, Math.abs(bankDegrees(state)));
+    }
+
+    // It went somewhere …
+    expect(Math.abs(headingDegrees(state))).toBeGreaterThan(3);
+    // … on the wheels, wings level the whole way.
+    expect(worstBank).toBeLessThan(1);
+    expect(state.landed).toBe(true);
+  });
+
+  it("mirrors on A", () => {
+    const rightTurn = onRunway();
+    const leftTurn = onRunway();
+    step(rightTurn, { throttle: 0.35, turn: 1 }, 6, new FlightDynamics());
+    step(leftTurn, { throttle: 0.35, turn: -1 }, 6, new FlightDynamics());
+
+    expect(headingDegrees(rightTurn)).toBeGreaterThan(3);
+    expect(headingDegrees(leftTurn)).toBeLessThan(-3);
+  });
+
+  it("still lets the pilot raise the nose for rotation", () => {
+    // The levelling must not fight the takeoff: a pitch command owns the
+    // aircraft again.
+    const state = onRunway();
+    const dynamics = new FlightDynamics();
+    step(state, { throttle: 1 }, 16, dynamics);
+    step(state, { throttle: 1, pitch: 1 }, 8, dynamics);
+    expect(state.landed).toBe(false);
   });
 });

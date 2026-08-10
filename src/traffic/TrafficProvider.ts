@@ -30,8 +30,29 @@ export interface TrafficStateVector {
   headingDeg: number;
   groundSpeedMps: number;
   verticalRateMps: number;
+  /**
+   * Whether the feed actually carried kinematics for this aircraft.
+   *
+   * "Reported zero" and "not reported" are completely different statements and
+   * have to stay different all the way to the prediction. Surveillance feeds
+   * routinely drop velocity and track for a sample or two, and collapsing that
+   * into a literal zero pins an airliner motionless in the sky until the next
+   * snapshot arrives — the single most obviously broken thing live traffic can
+   * do. A parked aeroplane genuinely reporting 0 kt must still be parked; an
+   * airliner whose velocity field is missing must carry on flying.
+   */
+  velocityReported: boolean;
+  headingReported: boolean;
+  verticalRateReported: boolean;
   onGround: boolean;
-  /** Provider timestamp of the sample, epoch seconds. */
+  /**
+   * Provider timestamp of the sample, epoch seconds.
+   *
+   * The moment the *provider* observed this state, not the moment the browser
+   * received it. By the time an OpenSky snapshot arrives it is routinely
+   * several seconds old, and prediction that starts from ingest renders the
+   * whole sky lagging by that much. See `TrafficSystem`.
+   */
   timestamp: number;
 }
 
@@ -56,8 +77,8 @@ export interface TrafficProvider {
  * index 0 icao24 · 1 callsign · 2 origin country · 5 lon · 6 lat ·
  * 7 baro altitude · 8 on ground · 9 velocity · 10 true track ·
  * 11 vertical rate · 13 geometric altitude. Rows without a position are
- * dropped; rows without kinematics get conservative zeros so the entity still
- * renders where it was reported.
+ * dropped; rows without kinematics are marked as such rather than being given
+ * zeros — see `velocityReported`.
  */
 export function parseOpenSkyStates(body: unknown, fallbackTime: number): TrafficStateVector[] {
   if (typeof body !== "object" || body === null) return [];
@@ -76,6 +97,9 @@ export function parseOpenSkyStates(body: unknown, fallbackTime: number): Traffic
     if (!id || lon === null || lat === null) continue;
     const geoAltitude = typeof row[13] === "number" ? row[13] : null;
     const baroAltitude = typeof row[7] === "number" ? row[7] : null;
+    const velocity = typeof row[9] === "number" ? row[9] : null;
+    const track = typeof row[10] === "number" ? row[10] : null;
+    const verticalRate = typeof row[11] === "number" ? row[11] : null;
     vectors.push({
       id,
       callsign: typeof row[1] === "string" ? row[1].trim() : "",
@@ -83,9 +107,12 @@ export function parseOpenSkyStates(body: unknown, fallbackTime: number): Traffic
       longitudeDeg: lon,
       altitudeMeters: geoAltitude ?? baroAltitude ?? 0,
       altitudeReported: geoAltitude !== null || baroAltitude !== null,
-      headingDeg: typeof row[10] === "number" ? row[10] : 0,
-      groundSpeedMps: typeof row[9] === "number" ? row[9] : 0,
-      verticalRateMps: typeof row[11] === "number" ? row[11] : 0,
+      headingDeg: track ?? 0,
+      headingReported: track !== null,
+      groundSpeedMps: velocity ?? 0,
+      velocityReported: velocity !== null,
+      verticalRateMps: verticalRate ?? 0,
+      verticalRateReported: verticalRate !== null,
       onGround: row[8] === true,
       timestamp: time
     });

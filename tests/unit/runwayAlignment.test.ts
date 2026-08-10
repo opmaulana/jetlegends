@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { runwayGeometryFromThresholds } from "../../src/world/airport/AirportRegistry";
+import { planRunwayDeparture } from "../../src/world/airport/RunwayDeparturePlanner";
 import {
   ecefToENU,
   geodeticToECEF,
+  headingToRenderYaw,
   type GeodeticCoord
 } from "../../src/world/GeoCoordinates";
 
@@ -35,13 +37,15 @@ function loadCatalog(): CatalogAirport[] {
 /** Render-local ENU (X east, Y up, Z north), matching FloatingOrigin. */
 function toRenderLocal(geo: GeodeticCoord, origin: GeodeticCoord) {
   const enu = ecefToENU(geodeticToECEF(geo), origin);
-  return { x: enu.east, z: enu.north };
+  // Render-local +X is west; see `enuToRenderLocal`.
+  return { x: -enu.east, z: enu.north };
 }
 
 /**
  * Rebuild the two ends of the slab exactly as AirportBuilder draws it: a plane
- * of `length` along local +Z, centred at (x, z), yawed by `heading` about +Y.
- * Three's Y-rotation sends +Z to (sin a, 0, cos a).
+ * of `length` along local +Z, centred at (x, z), yawed about +Y. Three's
+ * Y-rotation sends +Z to (sin a, 0, cos a), and `heading` is a compass bearing,
+ * so it becomes a render yaw first.
  */
 function slabEndpoints(geometry: {
   x: number;
@@ -50,8 +54,9 @@ function slabEndpoints(geometry: {
   heading: number;
 }) {
   const half = geometry.length / 2;
-  const alongX = Math.sin(geometry.heading);
-  const alongZ = Math.cos(geometry.heading);
+  const yaw = headingToRenderYaw(geometry.heading);
+  const alongX = Math.sin(yaw);
+  const alongZ = Math.cos(yaw);
   return {
     le: { x: geometry.x - alongX * half, z: geometry.z - alongZ * half },
     he: { x: geometry.x + alongX * half, z: geometry.z + alongZ * half }
@@ -159,5 +164,60 @@ describe("runwayGeometryFromThresholds", () => {
     expect(geometry.heading).toBe(heading);
     expect(geometry.x).toBe(10);
     expect(geometry.z).toBe(10);
+  });
+});
+
+/**
+ * The departure point has to be *on the runway*, pointing down it.
+ *
+ * This regressed twice during the render-frame migration, in two different
+ * places, and both times the symptom was the same: the aircraft spawned
+ * somewhere across the airfield facing an arbitrary direction. Runway headings
+ * are compass bearings and the geometry they lay out is in render space — and
+ * every place that forgets the conversion between the two produces exactly this.
+ */
+describe("the runway departure point", () => {
+  const along = (headingRadians: number) => {
+    const yaw = headingToRenderYaw(headingRadians);
+    return { x: Math.sin(yaw), z: Math.cos(yaw) };
+  };
+
+  it("puts the aircraft on the centreline, at a threshold, facing down the strip", () => {
+    // A runway laid out from its own geometry, exactly as the registry builds it.
+    for (const headingDegrees of [0, 45, 90, 130, 180, 250, 310]) {
+      const heading = (headingDegrees * Math.PI) / 180;
+      const length = 3_000;
+      const axis = along(heading);
+      const site = {
+        id: "TEST",
+        x: 0,
+        z: 0,
+        length,
+        width: 45,
+        heading,
+        elevation: 0,
+        surface: "asphalt",
+        lighted: true
+      } as unknown as Parameters<typeof planRunwayDeparture>[0][number];
+
+      const plan = planRunwayDeparture([site], () => 0);
+
+      // Distance from the runway centre, along its own axis and across it.
+      const alongDistance = plan.startX * axis.x + plan.startZ * axis.z;
+      const crossDistance = plan.startX * axis.z - plan.startZ * axis.x;
+
+      // On the centreline …
+      expect(Math.abs(crossDistance)).toBeLessThan(1);
+      // … at one end, not in the middle and not off the end …
+      expect(Math.abs(alongDistance)).toBeGreaterThan(length * 0.3);
+      expect(Math.abs(alongDistance)).toBeLessThan(length * 0.55);
+
+      // … and pointing along the strip, toward the far end rather than off it.
+      const departure = along(plan.heading);
+      const alignment = departure.x * axis.x + departure.z * axis.z;
+      expect(Math.abs(alignment)).toBeCloseTo(1, 6);
+      // Facing away from the threshold it starts at: the whole runway ahead.
+      expect(Math.sign(alignment)).toBe(-Math.sign(alongDistance));
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { headingToRenderYaw } from "../GeoCoordinates";
 import type { AirportRunwaySite } from "./AirportRegistry";
 
 export interface RunwayDeparturePlan {
@@ -28,8 +29,12 @@ export function planRunwayDeparture(
 
   let best: (RunwayDeparturePlan & { score: number }) | null = null;
   for (const runway of runways) {
-    const axisX = Math.sin(runway.heading);
-    const axisZ = Math.cos(runway.heading);
+    // `runway.heading` is a compass bearing; the axis it projects along is in
+    // render space, where +X is west. Without the conversion the axis comes out
+    // mirrored and the "threshold" lands somewhere across the airfield.
+    const yaw = headingToRenderYaw(runway.heading);
+    const axisX = Math.sin(yaw);
+    const axisZ = Math.cos(yaw);
     const half = runway.length / 2;
     const leX = runway.x - axisX * half;
     const leZ = runway.z - axisZ * half;

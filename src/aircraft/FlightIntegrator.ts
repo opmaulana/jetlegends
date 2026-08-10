@@ -160,17 +160,21 @@ export function accumulateAerodynamics(
   // Flow angles from the body-frame relative wind. The mesh faces +Z, so the
   // relative wind arrives along -Z in level flight.
   const alpha = Math.atan2(-bodyAir.y, Math.abs(bodyAir.z) + 1e-3);
-  const beta = Math.asin(THREE.MathUtils.clamp(bodyAir.x / airspeed, -1, 1));
+  // Sideslip is the component along the *right* wing, and right is −X.
+  const beta = Math.asin(THREE.MathUtils.clamp(-bodyAir.x / airspeed, -1, 1));
 
   // ── Axis conversion ───────────────────────────────────────────────────────
   // The coefficient set is written in the standard aerodynamic body frame
   // (x forward, y right, z down; p roll-right, q pitch-up, r yaw-right). The
-  // engine's meshes use x right, y up, z forward, which inverts two of those
-  // three senses:
+  // engine frame is x left, y up, z forward, which inverts one of those three
+  // senses:
   //
-  //   ω.x > 0 rotates +Y toward +Z  → nose DOWN, so q = -ω.x
-  //   ω.z > 0 rotates +X toward +Y  → right wing UP, so p = -ω.z
-  //   ω.y > 0 rotates +Z toward +X  → nose RIGHT, so r = +ω.y
+  //   ω.x > 0 rotates +Y toward +Z  → nose DOWN,       so q = -ω.x
+  //   ω.z > 0 rotates −X toward −Y  → right wing DOWN, so p = +ω.z
+  //   ω.y > 0 rotates +Z toward +X  → nose LEFT,       so r = -ω.y
+  //
+  // Both frames are now right-handed, so this mapping is a rotation. It was a
+  // reflection while the engine frame put the right wing at +X — see BODY_RIGHT.
   //
   // Mixing the two frames is not a cosmetic error. With the pitch sense
   // flipped, a negative `cmAlpha` — the derivative that makes an aeroplane
@@ -179,9 +183,9 @@ export function accumulateAerodynamics(
   // ballooned, speed collapsed and the wing dropped. Every one of those is a
   // symptom of this one sign.
   const twoV = 2 * Math.max(1, airspeed);
-  const p = (-angularVelocity.z * airframe.span) / twoV;
+  const p = (angularVelocity.z * airframe.span) / twoV;
   const q = (-angularVelocity.x * airframe.chord) / twoV;
-  const r = (angularVelocity.y * airframe.span) / twoV;
+  const r = (-angularVelocity.y * airframe.span) / twoV;
 
   const coefficients = aeroCoefficients(alpha, beta, p, q, r, mach, airframe, controls);
   const qS = dynamicPressure * airframe.wingArea;
@@ -193,23 +197,23 @@ export function accumulateAerodynamics(
   scratch.lift.set(0, 1, 0).projectOnPlane(scratch.drag);
   if (scratch.lift.lengthSq() < 1e-6) scratch.lift.set(0, 1, 0);
   scratch.lift.normalize();
-  // lift × drag, not drag × lift: with the mesh's +Z forward and +Y up this
-  // gives +X (right), so a negative `cyBeta` pushes the aircraft away from the
-  // sideslip as it should. Reversed, sideslip pushed *into* the slip and full
-  // rudder produced a steady slip with no turn at all instead of a flat turn.
-  scratch.side.crossVectors(scratch.lift, scratch.drag).normalize();
+  // drag × lift, not lift × drag: with +Z forward and +Y up this gives −X, which
+  // is where the right wing is, so a negative `cyBeta` pushes the aircraft away
+  // from the sideslip as it should. Reversed, sideslip pushed *into* the slip and
+  // full rudder produced a steady slip with no turn at all instead of a flat turn.
+  scratch.side.crossVectors(scratch.drag, scratch.lift).normalize();
 
   out.force
     .addScaledVector(scratch.lift.applyQuaternion(orientation), qS * coefficients.cl)
     .addScaledVector(scratch.drag.applyQuaternion(orientation), -qS * coefficients.cd)
     .addScaledVector(scratch.side.applyQuaternion(orientation), qS * coefficients.cy);
 
-  // Moments convert back through the same axis mapping: a nose-up aerodynamic
-  // moment is a negative torque about the engine's x axis, and a right-wing-down
-  // roll moment is a negative torque about its z axis.
+  // Moments convert back through the same axis mapping: nose-up is a negative
+  // torque about the engine's x axis, nose-right a negative torque about y, and
+  // right-wing-down a positive torque about z.
   out.torque.x -= qS * airframe.chord * coefficients.cpitch;
-  out.torque.y += qS * airframe.span * coefficients.cyaw;
-  out.torque.z -= qS * airframe.span * coefficients.croll;
+  out.torque.y -= qS * airframe.span * coefficients.cyaw;
+  out.torque.z += qS * airframe.span * coefficients.croll;
 
   return {
     alpha,

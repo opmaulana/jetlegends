@@ -257,7 +257,7 @@ function buildLesson(id: TrainingLessonId): LessonStep[] {
           check: (t) => t.rollDeg < -20 && t.rollDeg > -42,
           hold: 3,
           hint: (t) =>
-            t.rollDeg < -45 ? "Too steep — shallow it out." : "Roll left with A and hold."
+            t.rollDeg < -45 ? "Too steep — shallow it out." : "Roll left with ← and hold."
         },
         {
           text: "Roll back to wings level.",
@@ -270,7 +270,7 @@ function buildLesson(id: TrainingLessonId): LessonStep[] {
           check: (t) => t.rollDeg > 20 && t.rollDeg < 42,
           hold: 3,
           hint: (t) =>
-            t.rollDeg > 45 ? "Too steep — shallow it out." : "Roll right with D and hold."
+            t.rollDeg > 45 ? "Too steep — shallow it out." : "Roll right with → and hold."
         },
         {
           text: "Level off — wings level, nose on the horizon.",

@@ -1,6 +1,12 @@
 import * as THREE from "three";
 import type { AirframeModel } from "../AeroModel";
-import { availableLoadFactor, type TurnDirectorCommand, type TurnDirectorSense } from "./TurnDirector";
+import {
+  LIFT_USED,
+  availableLoadFactor,
+  levelTurnBank,
+  type TurnDirectorCommand,
+  type TurnDirectorSense
+} from "./TurnDirector";
 
 /**
  * B: "fly this aggressively, and manage my energy while you do it."
@@ -197,16 +203,24 @@ const THROTTLE_CUT = 0.85;
  * piece that has to be right for the Break to feel like energy management rather
  * than a drag switch.
  *
- * @param managed False while Direct Law owns the aircraft, where B is a manual
- *   full-boards energy dump and nothing schedules anything.
+ * @param managedAuthority 1 while the protected avionics own the aircraft, 0
+ *   while Direct Law does — where B is a manual full-boards energy dump and
+ *   nothing schedules anything. Everything between is the Shift crossfade, and
+ *   it has to be continuous: a threshold here puts a step in the drag and the
+ *   thrust halfway through a manoeuvre.
  */
 export function speedBrakeSchedule(
   demand: BreakDemand,
   sense: BreakSense,
   airframe: AirframeModel,
   structuralLimit: number,
-  managed: boolean
+  managedAuthority: number
 ): { speedBrake: number; energySurplus: number } {
+  const managed = THREE.MathUtils.clamp(
+    Number.isFinite(managedAuthority) ? managedAuthority : 0,
+    0,
+    1
+  );
   if (!demand.held || sense.onGround) return { speedBrake: 0, energySurplus: 0 };
 
   const available = availableLoadFactor(sense.dynamicPressure, airframe);
@@ -238,7 +252,7 @@ export function speedBrakeSchedule(
     Math.abs(demand.roll),
     Math.abs(demand.yaw)
   );
-  if (!managed || manoeuvring < 0.08) {
+  if (managed <= 0 || manoeuvring < 0.08) {
     return { speedBrake: 1, energySurplus };
   }
 
@@ -269,7 +283,12 @@ export function speedBrakeSchedule(
   const climbing = THREE.MathUtils.smoothstep(sense.verticalSpeed, 40, 160);
   brake *= 1 - 0.7 * climbing;
 
-  return { speedBrake: THREE.MathUtils.clamp(brake, 0, 1), energySurplus };
+  // Crossfade between the manual dump and the schedule rather than choosing
+  // one. At `managed` = 1 this is the schedule exactly; at 0 it is full boards.
+  return {
+    speedBrake: THREE.MathUtils.clamp(THREE.MathUtils.lerp(1, brake, managed), 0, 1),
+    energySurplus
+  };
 }
 
 /**
@@ -284,10 +303,15 @@ export function tacticalBreak(
   sense: BreakSense,
   airframe: AirframeModel,
   structuralLimit: number,
-  managed: boolean,
+  managedAuthority: number,
   turn: TurnDirectorCommand,
   out: BreakOutput
 ): BreakOutput {
+  const managed = THREE.MathUtils.clamp(
+    Number.isFinite(managedAuthority) ? managedAuthority : 0,
+    0,
+    1
+  );
   const schedule = speedBrakeSchedule(demand, sense, airframe, structuralLimit, managed);
   out.speedBrake = schedule.speedBrake;
   out.energySurplus = schedule.energySurplus;
@@ -303,15 +327,15 @@ export function tacticalBreak(
   //
   // Only ever a ceiling, and only ever airborne. On the ground B is the wheel
   // brakes and the throttle is entirely the pilot's business.
-  out.throttleLimit = managed && demand.held && !sense.onGround
-    ? 1 - THROTTLE_CUT * schedule.speedBrake
+  out.throttleLimit = demand.held && !sense.onGround
+    ? 1 - THROTTLE_CUT * schedule.speedBrake * managed
     : 1;
   // Reheat is a latch, so it survives everything unless something explicitly
   // stands it down. A speed-brake request with the burner still lit is not a
   // speed-brake request.
   out.suppressAfterburner = out.throttleLimit < 0.98;
 
-  if (!demand.held || !managed || sense.onGround) {
+  if (!demand.held || managed <= 0 || sense.onGround) {
     out.demand = 0;
     out.bankBoost = 0;
     out.extraLoad = 0;
@@ -352,7 +376,7 @@ export function tacticalBreak(
     3.0
   );
 
-  const authority = alphaMargin * terrainMargin * energyMargin;
+  const authority = alphaMargin * terrainMargin * energyMargin * managed;
   out.demand = strength * authority;
 
   // A pull buys positive load. A push with no lateral demand is a nose-down
@@ -373,12 +397,34 @@ export function tacticalBreak(
   // aircraft further on its wing before it pulls — then the extra load, which is
   // what actually tightens the turn beyond what a level one would be.
   if (turn.intensity > 0) {
+    // ── B unlocks the performance envelope ─────────────────────────────────
+    // Ordinary A/D is deliberately held to a navigation-grade load — see
+    // `LawGains.steeringLoad` — so the bank the director asked for is well
+    // short of what the aeroplane can do. B is the pilot saying "spend the
+    // aircraft", so the target is interpolated toward the bank the *real*
+    // envelope supports: whatever the wing can make at this dynamic pressure,
+    // or the structural limit, whichever runs out first.
+    //
+    // Interpolated by `out.demand`, which already carries every reason the
+    // break might not be available — deep alpha, low energy, close to the
+    // ground — so at the bottom of the envelope this changes nothing at all.
+    const performanceBank = levelTurnBank(
+      Math.min(
+        availableLoadFactor(sense.dynamicPressure, airframe) * LIFT_USED,
+        Math.max(1, structuralLimit)
+      )
+    );
+    const magnitude = THREE.MathUtils.lerp(
+      Math.abs(turn.bankTarget),
+      Math.max(Math.abs(turn.bankTarget), performanceBank * lateral),
+      out.demand
+    );
     // Held short of the vertical. At 90° of bank the lift vector is entirely
     // horizontal and a level turn is not a thing that exists, so a break allowed
     // to reach it is a break that quietly becomes a descending spiral. The extra
     // turn rate a break buys comes from `extraLoad`, not from standing the
     // aircraft on its wingtip.
-    const boosted = Math.min(Math.abs(turn.bankTarget) + out.bankBoost, MAX_BREAK_BANK);
+    const boosted = Math.min(magnitude + out.bankBoost, MAX_BREAK_BANK);
     turn.bankTarget = Math.sign(turn.bankTarget) * boosted;
     // Roll into a break faster than into a cruise turn. Still a rate on the
     // *reference*, so the aircraft's own roll capability continues to decide

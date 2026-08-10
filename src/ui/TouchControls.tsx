@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useGameStore } from "../game/store";
+import { UI_POINTER_ATTRIBUTE } from "../game/InputManager";
+import { shapeVirtualStick, type VirtualStickReading } from "../aircraft/VirtualStick";
 
 type TouchAction =
   | "throttleUp"
@@ -32,12 +34,36 @@ const BUTTONS: Array<[TouchAction, string]> = [
 /**
  * On-screen stick and buttons for touch devices. Rendered only when the browser
  * reports a coarse pointer, so it never appears on desktop.
+ *
+ * ## A stick, not four buttons wearing a circle
+ *
+ * The thumb's offset goes through `shapeVirtualStick`, which is the same
+ * radial deadzone, radial clamp and expo curve a physical stick would have. So
+ * direction comes from the vector angle and authority from the radius, both
+ * continuous — "37 % roll and 62 % pull" is as reachable as any cardinal push,
+ * and there is no eight-way quantisation anywhere in the path.
+ *
+ * ## Ownership
+ *
+ * The whole overlay is marked `data-jl-ui` and the stick takes a pointer
+ * capture on press. Between them, a thumb that starts on the stick is never
+ * offered to the camera, and a thumb that starts on open sky is never offered
+ * to the stick — see `PointerLookRouter`. That is what lets one finger fly
+ * while another looks around.
  */
 export function TouchControls(): JSX.Element | null {
   const phase = useGameStore((state) => state.phase);
   const [isTouch, setIsTouch] = useState(false);
   const stickRef = useRef<HTMLDivElement | null>(null);
   const [knob, setKnob] = useState({ x: 0, y: 0 });
+  // Reused between events so a dragging thumb allocates nothing per frame.
+  const readingRef = useRef<VirtualStickReading>({
+    x: 0,
+    y: 0,
+    magnitude: 0,
+    angle: 0,
+    active: false
+  });
 
   useEffect(() => {
     setIsTouch(window.matchMedia("(pointer: coarse)").matches);
@@ -50,15 +76,14 @@ export function TouchControls(): JSX.Element | null {
     if (!element) return;
     const bounds = element.getBoundingClientRect();
     const radius = bounds.width / 2;
-    let dx = (event.clientX - (bounds.left + radius)) / radius;
-    let dy = (event.clientY - (bounds.top + radius)) / radius;
-    const length = Math.hypot(dx, dy);
-    if (length > 1) {
-      dx /= length;
-      dy /= length;
-    }
-    setKnob({ x: dx * radius * 0.55, y: dy * radius * 0.55 });
-    emitStick(dx, dy);
+    const dx = (event.clientX - (bounds.left + radius)) / radius;
+    const dy = (event.clientY - (bounds.top + radius)) / radius;
+    const reading = shapeVirtualStick(dx, dy, undefined, readingRef.current);
+    // The knob is drawn from the *shaped* reading, so what the player sees is
+    // what the aircraft was told — a knob that tracks the raw thumb while the
+    // deadzone silently eats the command is a control that appears to lie.
+    setKnob({ x: reading.x * radius * 0.55, y: reading.y * radius * 0.55 });
+    emitStick(reading.x, reading.y);
   };
 
   const release = () => {
@@ -67,7 +92,7 @@ export function TouchControls(): JSX.Element | null {
   };
 
   return (
-    <div className="touch">
+    <div className="touch" {...{ [UI_POINTER_ATTRIBUTE]: "" }}>
       <div
         className="touch__stick"
         ref={stickRef}

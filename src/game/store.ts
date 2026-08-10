@@ -199,6 +199,31 @@ export interface HudSnapshot {
   windLabel: string;
   aircraftName: string;
   cameraMode: string;
+
+  // ── Flight path marker ────────────────────────────────────────────────────
+  /**
+   * Where the aircraft is actually going, projected into the view.
+   *
+   * Percentages of the viewport, so the marker scales with it and nothing has
+   * to observe a resize. Computed from the authoritative velocity vector and
+   * the render camera — never from where the camera is *looking*, and never
+   * faked at screen centre; a marker derived from the view would move when the
+   * player dragged the camera, which makes it a decoration that lies rather
+   * than an instrument. See `ScreenProjection`.
+   */
+  fpmLeft: number;
+  fpmTop: number;
+  /** False when the flight path is behind the camera, or the aircraft is stopped. */
+  fpmVisible: boolean;
+  /**
+   * Angle between the nose and the velocity vector, degrees.
+   *
+   * The number the marker exists to make visible: at low alpha it is nearly
+   * zero and the two symbols overlap, and in a high-alpha pass it is most of a
+   * right angle. Used by the HUD to label the marker only when the distinction
+   * is actually saying something.
+   */
+  fpmDivergence: number;
   /** Deepest terrain zoom being drawn, and the elevation source feeding it. */
   terrainZoom: number;
   terrainTiles: number;
@@ -269,6 +294,16 @@ export interface DevTelemetry {
   speedBrake: number;
   /** Ceiling the energy manager is putting on the throttle, 0..1. */
   throttleLimit: number;
+  /**
+   * Where the pilot's lever is, against where the engine actually is.
+   *
+   * The pair that makes the throttle-ownership split visible: `pilotThrottle`
+   * may not move while B is held, `throttle` may. If they ever diverge with the
+   * ceiling at 1, something other than W/S is writing the lever.
+   */
+  pilotThrottle: number;
+  /** True while the energy manager is standing the burner down. */
+  suppressAfterburner: boolean;
   /** 0..1 energy carried above what the airframe can convert into turn. */
   energySurplus: number;
   /** Load factor the directors are asking for above the level-turn hold, g. */
@@ -326,6 +361,23 @@ export interface DevTelemetry {
   altitudeTrend: number;
   /** Angle between the nose and the flight path, radians. */
   flightPathDivergence: number;
+
+  // ── Trajectory steering ───────────────────────────────────────────────────
+  /**
+   * What A/D asked the flight path to do, against what it is doing, rad/s.
+   *
+   * The pair that answers "is the steering control working?" without anyone
+   * having to interpret a bank angle. `steeringDemand` is the requested
+   * flight-path turn rate; `trackRate` is the measured rotation of the velocity
+   * vector. They should agree wherever the aircraft has the energy to comply.
+   */
+  steeringDemand: number;
+  trackRate: number;
+  /** Compass heading of the nose, and of the actual ground track, radians. */
+  noseHeading: number;
+  trackHeading: number;
+  /** Flight-path angle, radians — where the aircraft is going, not pointing. */
+  flightPathAngle: number;
   /** What the shared snapshot says the aircraft is doing. */
   regime: string;
   maneuverSource: string;
@@ -337,7 +389,21 @@ export interface DevTelemetry {
   recovery: number;
   sessionId: number;
 
-  // ── Camera, as the director derived it ────────────────────────────────────
+  // ── Camera ────────────────────────────────────────────────────────────────
+  /**
+   * Free-look angles, and proof that they are not flying the aeroplane.
+   *
+   * `cameraPoseMatch` is the angle between the aircraft's *physics* orientation
+   * and the quaternion the renderer is actually drawing it with. It is zero,
+   * always, by construction — `Aircraft.syncVisual` copies one to the other and
+   * nothing else writes either. It is printed anyway, next to the camera's own
+   * angles, because the defect it rules out is one a player can see and cannot
+   * otherwise diagnose: swing the view as far as you like and watch this stay
+   * at 0.000 while the camera angles run.
+   */
+  cameraLookYaw: number;
+  cameraLookPitch: number;
+  cameraPoseMatch: number;
   /** Degrees the chase camera's frame is currently lagging the airframe. */
   cameraLagDegrees: number;
   cameraDistanceScale: number;
@@ -352,6 +418,28 @@ export interface DevTelemetry {
   plumeLength: number;
   smokeParticles: number;
   heatIntensity: number;
+
+  // ── Nearest live traffic ──────────────────────────────────────────────────
+  /**
+   * Everything needed to diagnose a frozen aeroplane at a glance.
+   *
+   * `sampleAge` is how old the provider's observation is; `speed` and `heading`
+   * are what the feed reported; `confidence` says whether this is observed or
+   * extrapolated. A contact that is not moving is then immediately one of: no
+   * reported speed, a stale sample, or a genuine zero — rather than a mystery.
+   */
+  traffic: {
+    id: string;
+    callsign: string;
+    sampleAge: number;
+    confidence: number;
+    speed: number;
+    heading: number;
+    latitude: number;
+    longitude: number;
+    altitude: number;
+    onGround: boolean;
+  } | null;
 }
 
 export interface StuntToast {
@@ -460,6 +548,10 @@ const defaultHud: HudSnapshot = {
   windLabel: "000° / 0 kt",
   aircraftName: getAircraftById("f-22-raptor").displayName,
   cameraMode: "Chase",
+  fpmLeft: 50,
+  fpmTop: 50,
+  fpmVisible: false,
+  fpmDivergence: 0,
   latFormatted: "40°38'28.7\" N",
   lonFormatted: "73°46'41.2\" W",
   mach: 0,
@@ -688,20 +780,37 @@ export const useGameStore = create<GameState>()(
     {
       name: SAVE_KEY,
       // Bump whenever the persisted shape changes. Discard stale cached states.
-      version: 7,
+      // Version 8 exists to *re-run* the migration below, not to change the
+      // shape of anything. Version 7 could leave `flyByWire: false` persisted,
+      // which `effectiveControlLaw` reads as "permanently in the manoeuvre law"
+      // — every protection off and the DIRECT LAW chip lit, with nothing in the
+      // interface able to explain or undo it. Fixing the migration was not
+      // enough on its own: a store already at 7 never runs it again, so the
+      // aircraft stayed pinned. Bumping the version is what actually reaches
+      // the players who have it.
+      version: 8,
       migrate: (persisted, version): PersistedState => {
         const saved = (persisted ?? {}) as Partial<PersistedState>;
         // Older saves may contain a manual weather preset or an airborne-start
         // flag from before runway starts became the standard. Preserve normal
         // preferences and progress, while guaranteeing current live weather.
         //
-        // Version 6 replaced the `assist` boolean with a three-way control law.
-        // A save that had turned assist off wanted full manual control, so it
-        // maps to Direct rather than being silently re-protected.
+        // Version 6 replaced the `assist` boolean with a three-way control law,
+        // and a save that had turned assist off was migrated to Direct.
+        //
+        // That is no longer a place an aircraft may be left. Direct is
+        // *momentary* — held on Shift — and sitting in it means no trim, no
+        // protections and a divergent airframe, which reads as the game being
+        // broken rather than as a setting. A player who inherited it had the
+        // DIRECT LAW pill lit permanently, every protection off, and nothing in
+        // the interface that could explain or undo it. Realistic is what "I want
+        // to fly it myself" now means, so that is where such a save lands.
         const legacyAssist = (saved.settings as { assist?: boolean } | undefined)?.assist;
-        const migratedLaw: ControlLawMode = version < 6 && legacyAssist === false
-          ? "direct"
+        const preferredLaw: ControlLawMode = version < 6 && legacyAssist === false
+          ? "realistic"
           : saved.settings?.controlLaw ?? "assisted";
+        const migratedLaw: ControlLawMode =
+          preferredLaw === "direct" ? "realistic" : preferredLaw;
         return {
           settings: {
             ...defaultSettings,
@@ -712,9 +821,12 @@ export const useGameStore = create<GameState>()(
             // has neither field, and its stored `mouseFlight: true` is not a
             // preference anyone expressed — it was the old default, and it is
             // what made a trackpad steer the aeroplane. Both are reset.
-            flyByWire: version < 7
-              ? migratedLaw !== "direct"
-              : saved.settings?.flyByWire ?? true,
+            // The development pin, which `effectiveControlLaw` reads as "give me
+            // the manoeuvre law permanently". No UI sets it, so a stored `false`
+            // is always inherited rather than chosen — and inheriting it is what
+            // pinned Direct Law on. Saves are brought back to the protected
+            // default; the pin stays available to development builds.
+            flyByWire: true,
             mouseFlight: version < 7 ? false : saved.settings?.mouseFlight ?? false,
             startOnRunway: version < 4 ? true : saved.settings?.startOnRunway ?? true,
             weather: "auto"

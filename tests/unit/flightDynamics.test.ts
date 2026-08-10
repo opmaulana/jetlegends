@@ -232,7 +232,7 @@ describe("FlightDynamics", () => {
     const dynamics = new FlightDynamics();
     const headingOf = () => {
       const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(state.orientation);
-      return Math.atan2(forward.x, forward.z);
+      return Math.atan2(-forward.x, forward.z);
     };
 
     const start = headingOf();

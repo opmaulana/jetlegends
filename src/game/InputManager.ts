@@ -125,6 +125,136 @@ const empty: ControlState = {
 };
 
 /**
+ * Marks a subtree as belonging to the interface rather than to the world.
+ *
+ * Put it on any element a player is meant to press, drag or draw on. Ownership
+ * is inherited, so a panel carries its own sliders, knobs and labels with it and
+ * none of them has to opt in individually — which is exactly the sort of thing
+ * that gets forgotten and quietly reopens the bug.
+ */
+export const UI_POINTER_ATTRIBUTE = "data-jl-ui";
+
+/**
+ * Whether a press should be offered to the camera.
+ *
+ * Duck-typed on purpose: the rule is a decision about ancestry, and nothing
+ * about it needs a browser to evaluate. It is true only for a press that landed
+ * inside the world surface and *not* inside a marked interface subtree.
+ */
+export function pointerBelongsToWorld(target: unknown, surface: unknown): boolean {
+  if (!target || !surface) return false;
+  const root = surface as { contains?: (other: unknown) => boolean };
+  if (typeof root.contains !== "function" || !root.contains(target)) return false;
+  const node = target as { closest?: (selector: string) => unknown };
+  if (typeof node.closest !== "function") return false;
+  return node.closest(`[${UI_POINTER_ATTRIBUTE}]`) === null;
+}
+
+interface OwnedPointer {
+  x: number;
+  y: number;
+  /**
+   * True when this pointer reports its own travel and needs no pointer lock.
+   *
+   * Touch and pen do; a mouse only produces unbounded travel while the lock is
+   * held. The distinction matters because pointer lock does not exist on a
+   * phone, and dropping every pointer when the request fails would leave mobile
+   * unable to look around at all.
+   */
+  measured: boolean;
+}
+
+/**
+ * Who owns a press, and therefore who gets to move the view.
+ *
+ * The desktop version of this defect — one drag that both looked around and
+ * flew the aeroplane — was fixed by removing mouse flight outright. The same
+ * class of bug returns on a touchscreen unless ownership is explicit, because
+ * there the stick and the camera are fingers on the same glass. The rule this
+ * enforces is simply: whichever region a press *starts* in owns it until it
+ * lifts, and everything else receives nothing at all.
+ *
+ * Deltas, never levels. A drained accumulator is empty, so a view cannot keep
+ * panning after the hand has stopped.
+ */
+export class PointerLookRouter {
+  private readonly owned = new Map<number, OwnedPointer>();
+  private accumulatedX = 0;
+  private accumulatedY = 0;
+
+  /** Take ownership of a press that landed on the world. */
+  claim(pointerId: number, x: number, y: number, measured: boolean): void {
+    this.owned.set(pointerId, { x, y, measured });
+  }
+
+  owns(pointerId: number): boolean {
+    return this.owned.has(pointerId);
+  }
+
+  /** True while at least one owned pointer is still down. */
+  get looking(): boolean {
+    return this.owned.size > 0;
+  }
+
+  get ownedCount(): number {
+    return this.owned.size;
+  }
+
+  /**
+   * Report where an owned pointer now is. Unowned pointers are ignored
+   * entirely, however far they travel — that is the finger on the stick.
+   */
+  move(pointerId: number, x: number, y: number): void {
+    const pointer = this.owned.get(pointerId);
+    if (!pointer) return;
+    this.accumulatedX += x - pointer.x;
+    this.accumulatedY += y - pointer.y;
+    pointer.x = x;
+    pointer.y = y;
+  }
+
+  /** @returns True once the last owned pointer has lifted. */
+  release(pointerId: number): boolean {
+    if (!this.owned.delete(pointerId)) return this.owned.size === 0;
+    if (this.owned.size === 0) {
+      // Drop travel gathered on the release frame: the hand has stopped, so the
+      // view must stop with it rather than coasting.
+      this.accumulatedX = 0;
+      this.accumulatedY = 0;
+      return true;
+    }
+    return false;
+  }
+
+  /** Pointer lock was refused or lost — keep only what can still be tracked. */
+  dropUnmeasured(): void {
+    for (const [id, pointer] of this.owned) {
+      if (!pointer.measured) this.owned.delete(id);
+    }
+    if (this.owned.size === 0) {
+      this.accumulatedX = 0;
+      this.accumulatedY = 0;
+    }
+  }
+
+  /** Focus loss, pause, respawn: forget every press and every pixel of travel. */
+  clear(): void {
+    this.owned.clear();
+    this.accumulatedX = 0;
+    this.accumulatedY = 0;
+  }
+
+  /** Read the accumulated travel and zero it. */
+  drain(out: { x: number; y: number } = { x: 0, y: 0 }): { x: number; y: number } {
+    out.x = this.accumulatedX;
+    out.y = this.accumulatedY;
+    this.accumulatedX = 0;
+    this.accumulatedY = 0;
+    return out;
+  }
+}
+
+/**
  * Translate browser wheel events into camera gestures.
  *
  * Browsers expose both a physical mouse wheel and trackpad scrolling through
@@ -232,6 +362,27 @@ export function resolveKeyboardThrottle(keys: ReadonlySet<string>): number {
   return up + wUp - down - sDown;
 }
 
+/**
+ * Whether a latched reheat survives the current throttle command.
+ *
+ * On a real quadrant reheat sits *past* the top of the throttle travel: you
+ * cannot pull the lever back and stay in it. Modelling that fixes a bug players
+ * hit constantly and had no way to diagnose.
+ *
+ * Reheat latches on a key press, and lighting it adds a standing +1 to the
+ * throttle demand so that Space alone means "full power". S contributes −1.
+ * Those cancelled exactly, so once the burner had been lit — one press, at any
+ * point in the flight — the throttle key silently stopped working and the lever
+ * froze wherever it was. Nothing in the HUD said why, and the fix was the one
+ * thing nobody would guess: press Space again first.
+ *
+ * Only the keyboard latch needs this. A gamepad or touch burner button is held
+ * rather than latched, so releasing it is already the obvious way out.
+ */
+export function retainAfterburnerLatch(latched: boolean, keyboardThrottle: number): boolean {
+  return latched && keyboardThrottle >= 0;
+}
+
 /** Keys we swallow so the page never scrolls mid-flight. */
 const SWALLOWED = new Set([
   "ArrowUp",
@@ -266,8 +417,9 @@ const SWALLOWED = new Set([
  *   B                speed brake / wheel brakes · Tactical Break modifier
  *   X                pressure wave / air-pocket effect
  *   G / C / R / P    gear, camera, restart, pause
- *   Mouse free-look       click+hold LMB to steer; idle = nothing
- *   Two-finger scroll     orbit the camera horizontally / vertically
+ *   Mouse                 camera only — drag to look, wheel to zoom. The mouse
+ *                         never flies the aircraft: no pointer movement reaches
+ *                         pitch, roll, yaw, turn or trim
  *   Pinch / mouse wheel   camera distance
  *
  * Every axis is available at once, so the aircraft can be flown on all six
@@ -280,6 +432,23 @@ export class InputManager {
   private pitchTrim = 0;
   private touchPitch = 0;
   private touchRoll = 0;
+  /**
+   * What the touch stick's horizontal axis *means* right now.
+   *
+   * The same thumb, two different statements — and this is the critical
+   * difference between the three mobile control systems:
+   *
+   *  - `"trajectory"` (Assisted): stick X is horizontal trajectory curvature,
+   *    fed to the `turn` channel. Move the thumb where you want to go.
+   *  - `"attitude"` (Realistic / Direct): stick X is roll. The pilot banks and
+   *    pulls, exactly as an analogue fighter stick would.
+   *
+   * The vertical axis is pitch in both — in Assisted the control law interprets
+   * it as protected flight-path bending, in the manual laws as pitch/load — so
+   * only X reroutes. Set by the Game from the active control law; the input
+   * layer itself never decides what a law means.
+   */
+  private touchStickMode: "trajectory" | "attitude" = "trajectory";
   private readonly touchButtons = new Set<TouchAction>();
 
   /**
@@ -298,17 +467,26 @@ export class InputManager {
   private zoom = 0;
   private locked = false;
 
-  /** Mouse-flight virtual stick, held between frames while the mode is on. */
   /**
-   * True only while the primary button is held in mouse-flight mode.
+   * Which presses the camera owns.
    *
-   * The pointer flies the aircraft *while held* and orbits the camera the rest
-   * of the time. Without this, simply moving the trackpad to look around swung
-   * the nose with it — which is exactly what "the plane changes direction on a
-   * touchpad lookaround" was.
+   * A press that starts on a marked interface subtree — the touch stick, a
+   * slider, a drawing overlay — is never offered here, so it can never move the
+   * view. See `pointerBelongsToWorld`.
    */
-  /** True only while a pointer button is held for a camera look-drag. */
-  private looking = false;
+  private readonly lookRouter = new PointerLookRouter();
+  /**
+   * Synthetic cursor position for a pointer-locked mouse.
+   *
+   * Under pointer lock there is no meaningful `clientX/Y` — the cursor does not
+   * move — so the unbounded `movementX/Y` stream is integrated into a running
+   * position and handed to the router, which then measures travel the same way
+   * for every device.
+   */
+  private lockedX = 0;
+  private lockedY = 0;
+  /** Reused by `sample`; the input path allocates nothing per frame. */
+  private readonly lookDrain = { x: 0, y: 0 };
   /** Reheat latch — Space toggles it rather than having to be held. */
   private afterburnerLatched = false;
 
@@ -328,9 +506,12 @@ export class InputManager {
       surface.addEventListener("contextmenu", this.onContextMenu);
       surface.addEventListener("wheel", this.onWheel, { passive: false });
       document.addEventListener("pointerlockchange", this.onPointerLockChange);
-      document.addEventListener("mousemove", this.onPointerMove);
-      // On the whole document so a release outside the canvas still stops steering.
+      document.addEventListener("mousemove", this.onLockedMouseMove);
+      // On the whole document so a drag that leaves the canvas keeps working and
+      // a release outside it still ends the gesture.
+      document.addEventListener("pointermove", this.onPointerMove);
       document.addEventListener("pointerup", this.onPointerUp);
+      document.addEventListener("pointercancel", this.onPointerUp);
     }
   }
 
@@ -346,8 +527,10 @@ export class InputManager {
       this.surface.removeEventListener("contextmenu", this.onContextMenu);
       this.surface.removeEventListener("wheel", this.onWheel);
       document.removeEventListener("pointerlockchange", this.onPointerLockChange);
-      document.removeEventListener("mousemove", this.onPointerMove);
+      document.removeEventListener("mousemove", this.onLockedMouseMove);
+      document.removeEventListener("pointermove", this.onPointerMove);
       document.removeEventListener("pointerup", this.onPointerUp);
+      document.removeEventListener("pointercancel", this.onPointerUp);
       if (document.pointerLockElement === this.surface) document.exitPointerLock();
     }
   }
@@ -369,6 +552,16 @@ export class InputManager {
     this.afterburnerLatched = false;
   }
 
+  /**
+   * Tell the stick what its horizontal axis means; see `touchStickMode`.
+   *
+   * Called by the Game whenever the effective control law changes. Idempotent
+   * and cheap, so calling it every frame is fine.
+   */
+  setTouchStickMode(mode: "trajectory" | "attitude"): void {
+    this.touchStickMode = mode;
+  }
+
   /** Shaped state of one axis, for the development telemetry panel. */
   axis(name: "pitch" | "roll" | "yaw" | "turn"): ShapedAxis {
     return this.shaper.read(name);
@@ -388,10 +581,12 @@ export class InputManager {
     };
 
     const keyboard = resolveKeyboardAttitude(this.keys);
+    const stickSteers = this.touchStickMode === "trajectory";
     let rawPitch = keyboard.pitch + this.touchPitch;
-    let rawRoll = keyboard.roll + this.touchRoll;
+    let rawRoll = keyboard.roll + (stickSteers ? 0 : this.touchRoll);
     let rawYaw = keyboard.yaw;
     let rawTurn = keyboard.turn
+      + (stickSteers ? this.touchRoll : 0)
       + (this.touchButtons.has("turnRight") ? 1 : 0)
       + (this.touchButtons.has("turnLeft") ? -1 : 0);
     let throttleDemand = resolveKeyboardThrottle(this.keys)
@@ -493,6 +688,13 @@ export class InputManager {
     // Gamepad and touch stay momentary, because a physical button under a
     // thumb is a different gesture from a key on a keyboard.
     if (this.consume("Space")) this.afterburnerLatched = !this.afterburnerLatched;
+
+    // Closing the throttle takes the burner out with it; see the function.
+    this.afterburnerLatched = retainAfterburnerLatch(
+      this.afterburnerLatched,
+      resolveKeyboardThrottle(this.keys)
+    );
+
     controls.afterburner = this.afterburnerLatched
       || this.touchButtons.has("afterburner")
       || (pad?.afterburner ?? false);
@@ -549,9 +751,11 @@ export class InputManager {
 
     // Drain the look and zoom accumulators. These are deltas, not levels, so
     // they must be zeroed on read or the camera would keep panning forever
-    // after the hand stopped moving.
-    controls.lookX = this.lookX;
-    controls.lookY = this.lookY;
+    // after the hand stopped moving. The look travel comes exclusively from
+    // presses the router owns — a finger on the stick contributes nothing.
+    const look = this.lookRouter.drain(this.lookDrain);
+    controls.lookX = this.lookX + look.x;
+    controls.lookY = this.lookY + look.y;
     controls.zoom = this.zoom;
     controls.pointerLocked = this.locked;
     this.lookX = 0;
@@ -658,46 +862,61 @@ export class InputManager {
     this.lookX = 0;
     this.lookY = 0;
     this.zoom = 0;
-    this.looking = false;
+    this.lookRouter.clear();
   };
 
   /**
-   * Drag to look; nothing happens if you are not dragging.
+   * Drag to look; nothing happens if you are not dragging, and nothing happens
+   * at all if the press started on the interface.
    *
    * Free-look used to be *modeless*: one click captured the pointer and from
    * then on every scrap of mouse or trackpad movement orbited the camera. On a
    * laptop that means the view swings whenever a hand rests on the pad, and a
    * view swinging around a parked aeroplane is indistinguishable from the
-   * aeroplane turning on the spot. Requiring a held button makes looking
+   * aeroplane turning on the spot. Requiring a held press makes looking
    * something the player does on purpose, and matches every flight simulator
    * worth copying.
    *
-   * Pointer lock is still requested, but only for the duration of a drag,
+   * The second half of the rule is ownership. A press that lands on the touch
+   * stick, a slider or a drawing overlay is claimed by that overlay and is never
+   * offered to the camera — so on a touchscreen one thumb can fly while another
+   * looks, and neither contaminates the other. See `PointerLookRouter`.
+   *
+   * Pointer lock is requested for a mouse, and only for the duration of a drag,
    * because it is the only way to get unbounded `movementX/Y` — without it the
-   * cursor reaches the edge of the window and the pan stops dead.
+   * cursor reaches the edge of the window and the pan stops dead. It is never
+   * requested for touch, where it does not exist and is not needed.
    */
   private readonly onPointerDown = (event: PointerEvent): void => {
     if (!this.surface) return;
-    // Either button drags the view. Nothing here touches the flight controls.
-    if (event.button !== 0 && event.button !== 2) return;
-    this.looking = true;
-    if (document.pointerLockElement === this.surface) return;
-    // Rejects outright in an embedded frame that has not been granted the
-    // feature. An unhandled rejection on every click is noise that buries real
-    // errors, and free-look simply being unavailable is not a fault.
-    void Promise.resolve(this.surface.requestPointerLock?.()).catch(() => undefined);
+    const mouse = event.pointerType === "mouse" || event.pointerType === "";
+    // Either mouse button drags the view. Nothing here touches the flight controls.
+    if (mouse && event.button !== 0 && event.button !== 2) return;
+    if (!pointerBelongsToWorld(event.target, this.surface)) return;
+
+    if (mouse) {
+      this.lockedX = 0;
+      this.lockedY = 0;
+      this.lookRouter.claim(event.pointerId, 0, 0, false);
+      if (document.pointerLockElement !== this.surface) {
+        // Rejects outright in an embedded frame that has not been granted the
+        // feature. An unhandled rejection on every click is noise that buries
+        // real errors, and free-look being unavailable is not a fault.
+        void Promise.resolve(this.surface.requestPointerLock?.()).catch(() => undefined);
+      }
+      return;
+    }
+
+    // Touch and pen carry their own coordinates, so they need no lock and are
+    // tracked directly.
+    this.lookRouter.claim(event.pointerId, event.clientX, event.clientY, true);
   };
 
   private readonly onPointerUp = (event: PointerEvent): void => {
-    if (this.looking && (event.button === 0 || event.button === 2)) {
-      this.looking = false;
-      // Drop any deltas gathered on the release frame so the view cannot
-      // continue drifting after the hand has stopped.
-      this.lookX = 0;
-      this.lookY = 0;
-      if (this.surface && document.pointerLockElement === this.surface) {
-        document.exitPointerLock();
-      }
+    if (!this.lookRouter.owns(event.pointerId)) return;
+    const last = this.lookRouter.release(event.pointerId);
+    if (last && this.surface && document.pointerLockElement === this.surface) {
+      document.exitPointerLock();
     }
   };
 
@@ -708,20 +927,26 @@ export class InputManager {
 
   private readonly onPointerLockChange = (): void => {
     this.locked = Boolean(this.surface) && document.pointerLockElement === this.surface;
-    if (!this.locked) {
-      this.lookX = 0;
-      this.lookY = 0;
-      this.looking = false;
-    }
+    // Losing the lock only invalidates the pointers that depended on it. A touch
+    // that is mid-drag is unaffected, which is what keeps mobile free-look alive
+    // on a platform where the lock never existed.
+    if (!this.locked) this.lookRouter.dropUnmeasured();
   };
 
-  private readonly onPointerMove = (event: MouseEvent): void => {
+  /** Pointer-locked mouse travel, integrated into a synthetic cursor position. */
+  private readonly onLockedMouseMove = (event: MouseEvent): void => {
     if (!this.locked) return;
-    // Camera free-look, but only while a button is actually held down. Idle
-    // pointer movement moves nothing at all.
-    if (!this.looking) return;
-    this.lookX += event.movementX;
-    this.lookY += event.movementY;
+    const pointerId = (event as PointerEvent).pointerId ?? 1;
+    if (!this.lookRouter.owns(pointerId)) return;
+    this.lockedX += event.movementX;
+    this.lockedY += event.movementY;
+    this.lookRouter.move(pointerId, this.lockedX, this.lockedY);
+  };
+
+  /** Touch and pen travel, which is simply where the finger now is. */
+  private readonly onPointerMove = (event: PointerEvent): void => {
+    if (event.pointerType === "mouse" || event.pointerType === "") return;
+    this.lookRouter.move(event.pointerId, event.clientX, event.clientY);
   };
 
   private readonly onWheel = (event: WheelEvent): void => {

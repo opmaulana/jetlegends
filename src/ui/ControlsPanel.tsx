@@ -3,7 +3,7 @@ import { useGameStore } from "../game/store";
 
 const FLYING: Array<[string, string]> = [
   ["W S", "Throttle up / down — on the runway and in the air"],
-  ["A D", "Turn the fighter left / right — bank, pull and rudder together"],
+  ["A D", "Steer left / right — bends the flight path, banking and pulling for you"],
   ["↑ ↓", "Pitch — nose up / down"],
   ["← →", "Roll — bank left / right"],
   ["Q E", "Rudder — yaw left / right, on its own"],
@@ -22,7 +22,7 @@ const SYSTEMS: Array<[string, string]> = [
   ["X", "Pressure wave / air-pocket shock effect"],
   ["R", "Restart the flight"],
   ["P / Esc", "Pause"],
-  ["Two-finger scroll", "Look around the aircraft — full 360° orbit"],
+  ["Drag", "Look around the aircraft — full 360° orbit. Camera only"],
   ["Pinch / wheel", "Camera distance"],
   ["F3", "Streaming counters"]
 ];
@@ -65,15 +65,24 @@ export function ControlsPanel(): JSX.Element {
           it to fly. <kbd>W</kbd> stays on the throttle the whole time, so nothing changes under
           your fingers at liftoff. Raise the gear with <kbd>G</kbd>. To turn, just hold{" "}
           <kbd>D</kbd> — the aircraft banks, pulls and coordinates the turn for you, and the nose
-          comes round.
+          comes round. Let go and it rolls level and keeps going on the new heading.
         </p>
         <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
           <strong style={{ color: "var(--text)" }}>Four ways to turn, and they all work at
           once.</strong> <kbd>D</kbd> asks for a turn and lets the aircraft work out the bank and
-          the g. <kbd>→</kbd> then <kbd>↑</kbd> is the same turn flown by hand. <kbd>E</kbd> is
-          rudder alone, which yaws and slips rather than turning. And <kbd>B</kbd> with any of them
-          is a Tactical Break: the hardest turn the aircraft can make from the energy it has right
+          the g — a firm, coordinated <em>navigation</em> turn, deliberately short of what the
+          airframe can do. <kbd>→</kbd> then <kbd>↑</kbd> is the same turn flown by hand, and a
+          committed one beats it. <kbd>E</kbd> is rudder alone, which yaws and slips rather than
+          turning. And <kbd>B</kbd> with any of them is a Tactical Break: it spends the rest of the
+          envelope, giving you the hardest turn the aircraft can make from the energy it has right
           now, with the speed brake scheduled for you.
+        </p>
+        <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
+          <strong style={{ color: "var(--text)" }}>Flying a loop:</strong> get fast, get some
+          height under you, and just hold <kbd>↑</kbd>. <kbd>↑</kbd> and <kbd>↓</kbd> bend the
+          flight path rather than aiming at an attitude, so holding one keeps bending it — over the
+          top, inverted, and round. Down low the aircraft will not take you over the top, because
+          there is no room to come back down.
         </p>
         <p className="field__hint" style={{ marginTop: 12, maxWidth: "none" }}>
           <strong style={{ color: "var(--text)" }}>Flying a Cobra:</strong> get fast and level, cut

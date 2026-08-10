@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { decorateFromAirportPack } from "./AirportAssetKit";
+import { headingToRenderYaw } from "../GeoCoordinates";
 import {
   registerAirport,
   siteRunways,
@@ -394,7 +395,9 @@ export class AirportBuilder {
   }
 
   private buildMappedFacilities(primary: AirportRunwaySite, apronX: number, apronZ: number): void {
-    const heading = primary.heading;
+    // Render-frame yaw: `primary.heading` is a compass bearing, and every
+    // sin/cos and mesh rotation below is in render space.
+    const heading = headingToRenderYaw(primary.heading);
     const className = this.site.airportClass ?? "medium";
     const side = ((apronX - primary.x) * Math.cos(heading) + (apronZ - primary.z) * -Math.sin(heading)) >= 0 ? 1 : -1;
     const dimensions = className === "large"

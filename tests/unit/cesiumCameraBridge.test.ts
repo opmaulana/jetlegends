@@ -123,9 +123,9 @@ describe("renderLocalCameraToCesium", () => {
 
     const poseIn = (origin: GeodeticCoord) => {
       const enu = ecefToENU(targetECEF, origin);
-      // Render-local axis order is (east, up, north).
+      // Render-local axes are (west, up, north) — see `enuToRenderLocal`.
       return renderLocalCameraToCesium(
-        baseState({ position: { x: enu.east, y: enu.up, z: enu.north } }),
+        baseState({ position: { x: -enu.east, y: enu.up, z: enu.north } }),
         geodeticToECEF(origin),
         origin
       );
