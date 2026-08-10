@@ -8,6 +8,14 @@ import {
   SMOKE_FIELD_CAPACITY
 } from "./ExhaustSmokeParticleField";
 import { HeatDistortion, type HeatSegment } from "./HeatDistortion";
+import {
+  apertureAspect,
+  apertureRadius,
+  resolveExhaustPort,
+  type ExhaustPort,
+  type ResolvedExhaustPort
+} from "../aircraft/ExhaustPort";
+import { exhaustPortsFor } from "../aircraft/exhaustPortCatalog";
 import type { QualityPreset } from "../game/store";
 import type { ECEFCoord } from "../world/GeoCoordinates";
 import { approach } from "../utils/smoothing";
@@ -90,6 +98,16 @@ export interface ExhaustDrive {
   daylight: number;
   /** True while the aircraft is wrecked — the engines are out. */
   shutdown: boolean;
+  /**
+   * Thrust-vectoring nozzle position, −1..1 of full travel.
+   *
+   * The *same* rate-limited mechanical state the physics integrates — see
+   * `EffectorDynamics.nozzlePitch`. Deliberately not a separate visual
+   * animation signal: a second one would drift out of step with the moment the
+   * aircraft is actually feeling, which is the whole failure mode the exhaust
+   * port rig exists to prevent.
+   */
+  nozzlePitch: number;
 }
 
 /** Beyond this the volume is a few pixels; the halo carries it instead. */
@@ -115,6 +133,10 @@ export class ExhaustSystem {
    */
   private wake: ExhaustSmokeParticleField;
   private plumes: ExhaustPlume[] = [];
+  /** Authored port geometry, body frame. See `ExhaustPort`. */
+  private ports: ExhaustPort[] = [];
+  /** Ports resolved for this frame — the one transform every layer reads. */
+  private readonly resolved: ResolvedExhaustPort[] = [];
   private config: EngineVisualConfig;
   private quality: ExhaustQuality = QUALITY.high;
   private tuning: ExhaustTuning = { ...DEFAULT_TUNING };
@@ -126,6 +148,7 @@ export class ExhaustSystem {
   private readonly segments: HeatSegment[] = [];
 
   private readonly worldNozzles: THREE.Vector3[] = [];
+  private readonly wakeNozzles: THREE.Vector3[] = [];
   private readonly exhaustDirection = new THREE.Vector3();
   private readonly scratchStart = new THREE.Vector3();
   private readonly scratchEnd = new THREE.Vector3();
@@ -153,7 +176,18 @@ export class ExhaustSystem {
     });
     this.smokeGroup.add(this.smoke.group, this.wake.group);
     this.config = engineVisualsFor(spec);
+    this.ports = exhaustPortsFor(spec);
     this.build();
+  }
+
+  /** Ports resolved this frame, for the calibration overlay and telemetry. */
+  get resolvedPorts(): readonly ResolvedExhaustPort[] {
+    return this.resolved;
+  }
+
+  /** Authored port geometry, for the calibration overlay. */
+  get exhaustPorts(): readonly ExhaustPort[] {
+    return this.ports;
   }
 
   get activeSmokeParticles(): number {
@@ -175,6 +209,7 @@ export class ExhaustSystem {
   /** Rebuild for a different aircraft, keeping the same scene attachment. */
   setSpec(spec: AircraftSpec): void {
     this.config = engineVisualsFor(spec);
+    this.ports = exhaustPortsFor(spec);
     this.build();
     this.smoke.reset();
     this.wake.reset();
@@ -237,11 +272,14 @@ export class ExhaustSystem {
       plume.dispose();
     }
     const texture = glowTexture();
-    this.plumes = this.config.hardpoints.map((point, index) => {
+    // One plume per authored exhaust port. Radius and aspect now come from the
+    // port's real aperture rather than from a guessed radius plus a ratio, so a
+    // flat F119 slot stays a flat slot at the exit plane.
+    this.plumes = this.ports.map((port, index) => {
       const plume = new ExhaustPlume(
         `exhaust-${index}`,
         {
-          nozzleRadius: this.config.nozzleRadius,
+          nozzleRadius: apertureRadius(port),
           length: this.config.plumeLength,
           spread: this.config.plumeSpread,
           shockSpacing: this.config.shockSpacing,
@@ -249,14 +287,17 @@ export class ExhaustSystem {
           turbulence: this.config.turbulence,
           afterburnerIntensity: this.config.afterburnerIntensity,
           variableNozzle: this.config.variableNozzle,
-          nozzleAspect: this.config.nozzleAspect
+          nozzleAspect: apertureAspect(port),
+          modelOwnsExteriorNozzle: port.modelOwnsExteriorNozzle
         },
         texture
       );
-      plume.setHardpoint(point);
+      // Seated by the resolved port every frame; this is only the initial pose.
+      plume.setPortTransform(port.position, port.orientation);
       this.group.add(plume.group);
       return plume;
     });
+    this.resolved.length = 0;
   }
 
   /**
@@ -276,6 +317,33 @@ export class ExhaustSystem {
     camera: THREE.PerspectiveCamera,
     scale = 1
   ): void {
+    // ── Resolve the exhaust ports ───────────────────────────────────────────
+    // Done once, first, before any layer runs. Everything downstream — plume,
+    // interior, heat, soot, wake — reads these and none of them recompute a
+    // nozzle position of their own, which is what makes it impossible for the
+    // flame and the heat haze to end up pointing in different directions.
+    for (let index = 0; index < this.ports.length; index += 1) {
+      const existing = this.resolved[index];
+      this.resolved[index] = resolveExhaustPort(
+        this.ports[index],
+        aircraftPosition,
+        orientation,
+        drive.shutdown ? 0 : drive.nozzlePitch,
+        scale,
+        existing
+      );
+    }
+    this.resolved.length = this.ports.length;
+
+    // Seat each plume on its port, in the body frame. This is what carries
+    // thrust vectoring into the visible flame: the nozzle swings and the jet
+    // swings with it, about the nozzle's own pivot rather than about the
+    // plume's distant centre.
+    for (let index = 0; index < this.plumes.length; index += 1) {
+      const port = this.resolved[index];
+      if (port) this.plumes[index].setPortTransform(port.bodyPosition, port.bodyQuaternion);
+    }
+
     const reheat = drive.shutdown ? 0 : THREE.MathUtils.clamp(drive.afterburner, 0, 1);
     // Military power still has a hot, energetic core — it is simply not
     // burning fuel in the jet pipe. Driving "dry" off throttle rather than off
@@ -378,17 +446,13 @@ export class ExhaustSystem {
       return;
     }
 
-    // The jet points aft along the airframe's −Z.
-    this.exhaustDirection.set(0, 0, -1).applyQuaternion(orientation);
+    // Emission geometry comes from the resolved ports, so soot leaves the
+    // engine along the *deflected* exhaust axis rather than along the airframe's
+    // −Z. Under full vectoring those differ by twenty degrees.
     this.worldNozzles.length = 0;
-    for (let index = 0; index < this.config.hardpoints.length; index += 1) {
-      const world = this.scratchStart
-        .copy(this.config.hardpoints[index])
-        .multiplyScalar(scale)
-        .applyQuaternion(orientation)
-        .add(aircraftPosition);
-      this.worldNozzles.push(world.clone());
-    }
+    if (this.resolved.length === 0) return;
+    this.exhaustDirection.copy(this.resolved[0].worldDirection);
+    for (const port of this.resolved) this.worldNozzles.push(port.plumeOrigin.clone());
 
     const rate = drive.shutdown || distance > SMOKE_CUTOFF_METRES
       ? 0
@@ -430,10 +494,14 @@ export class ExhaustSystem {
     distance: number,
     scale: number
   ): void {
-    if (this.worldNozzles.length === 0) {
+    if (this.resolved.length === 0) {
       this.wake.update(dt, drive.wind);
       return;
     }
+    // The wake starts aft of the exit, in air the jet has already passed
+    // through, and follows the same deflected axis.
+    this.wakeNozzles.length = 0;
+    for (const port of this.resolved) this.wakeNozzles.push(port.wakeOrigin);
     const rate = drive.shutdown || distance > SMOKE_CUTOFF_METRES
       ? 0
       : wakeEmission(drive.throttle, drive.afterburner, drive.mach, drive.densityRatio);
@@ -447,7 +515,7 @@ export class ExhaustSystem {
     this.wake.emit(
       dt,
       rate,
-      this.worldNozzles,
+      this.wakeNozzles,
       this.exhaustDirection,
       drive.velocity,
       jetSpeed,

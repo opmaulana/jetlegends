@@ -452,7 +452,8 @@ describe("exhaust system", () => {
       velocity: new THREE.Vector3(0, 0, 300),
       wind: new THREE.Vector3(),
       daylight: 0.6,
-      shutdown: false
+      shutdown: false,
+      nozzlePitch: 0
     };
     system.update(1 / 60, 1, drive, new THREE.Vector3(), new THREE.Quaternion(), camera);
     expect(system.plumeLength).toBeGreaterThan(5);
@@ -480,7 +481,8 @@ describe("exhaust system", () => {
         velocity: new THREE.Vector3(),
         wind: new THREE.Vector3(),
         daylight: 0,
-        shutdown: false
+        shutdown: false,
+        nozzlePitch: 0
       },
       new THREE.Vector3(),
       new THREE.Quaternion(),
@@ -509,7 +511,8 @@ describe("exhaust system", () => {
         velocity: new THREE.Vector3(),
         wind: new THREE.Vector3(),
         daylight: 0,
-        shutdown: true
+        shutdown: true,
+        nozzlePitch: 0
       },
       new THREE.Vector3(),
       new THREE.Quaternion(),

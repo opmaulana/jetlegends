@@ -58,6 +58,19 @@ export interface PlumeOptions {
    * so this shapes the exit plane rather than the whole plume.
    */
   nozzleAspect?: number;
+  /**
+   * True when the aircraft's GLTF already contains the visible nozzle exterior.
+   *
+   * The model owns the physical nozzle skin. With this set the plume draws only
+   * what is *inside* the engine — the incandescent duct, the flame holder, the
+   * burner light and the free jet — and the procedural lip and petal assembly
+   * are never added to the scene, because a second nozzle drawn over a modelled
+   * one is synthetic geometry floating outside the aircraft.
+   *
+   * Left false, the procedural hardware stays on as the fallback for assets
+   * that genuinely have no usable nozzle geometry.
+   */
+  modelOwnsExteriorNozzle?: boolean;
 }
 
 interface PlumeUniforms {
@@ -429,6 +442,8 @@ export class ExhaustPlume {
   private readonly options: PlumeOptions;
   /** Exit width:height, ≥1. Held so per-frame scaling never rounds the vent. */
   private readonly aspect: number;
+  /** See `PlumeOptions.modelOwnsExteriorNozzle`. */
+  private readonly modelOwnsExteriorNozzle: boolean;
 
   /** Metres of plume currently drawn, for the telemetry panel. */
   length = 0;
@@ -441,6 +456,7 @@ export class ExhaustPlume {
     const maxRadius = radius * options.spread;
     const aspect = Math.max(1, options.nozzleAspect ?? 1);
     this.aspect = aspect;
+    this.modelOwnsExteriorNozzle = options.modelOwnsExteriorNozzle ?? false;
 
     this.uniforms = {
       uCameraLocal: { value: new THREE.Vector3() },
@@ -570,7 +586,7 @@ export class ExhaustPlume {
     // are, so a rectangular F119 nozzle stays rectangular.
     this.petalRoot.scale.y = 1 / aspect;
     this.petalRoot.renderOrder = 13;
-    this.group.add(this.petalRoot);
+    if (!this.modelOwnsExteriorNozzle) this.group.add(this.petalRoot);
 
     // Nozzle lip. Its radius grows with reheat, standing in for the petals of a
     // convergent-divergent nozzle opening up.
@@ -595,7 +611,7 @@ export class ExhaustPlume {
     // Flattened onto the vent's own proportions, so the hot lip traces the
     // rectangular exit rather than drawing a circle across it.
     this.nozzleRing.scale.y = 1 / aspect;
-    this.group.add(this.nozzleRing);
+    if (!this.modelOwnsExteriorNozzle) this.group.add(this.nozzleRing);
 
     // A compact HDR halo. The composited frame bypasses the bloom pass — Cesium
     // owns the world render — so the plume has to carry its own soft falloff or
@@ -633,6 +649,21 @@ export class ExhaustPlume {
   /** Placement of this engine in the aircraft's body frame. */
   setHardpoint(point: THREE.Vector3): void {
     this.group.position.copy(point);
+  }
+
+  /**
+   * Seat this plume on its exhaust port, in the aircraft's body frame.
+   *
+   * Position *and* orientation, which is what `setHardpoint` could not express.
+   * A vectoring nozzle swings the jet through twenty degrees while the exit
+   * stays in its vent, and an engine that is canted relative to the airframe
+   * never pointed down body −Z in the first place — neither is representable by
+   * a position alone. Both come from the one resolved port, so the plume cannot
+   * disagree with the heat haze or the wake about where the engine is aimed.
+   */
+  setPortTransform(position: THREE.Vector3, orientation: THREE.Quaternion): void {
+    this.group.position.copy(position);
+    this.group.quaternion.copy(orientation);
   }
 
   /**

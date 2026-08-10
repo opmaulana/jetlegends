@@ -440,6 +440,7 @@ export class Game {
     afterburner: 0,
     mach: 0,
     densityRatio: 1,
+    nozzlePitch: 0,
     velocity: new THREE.Vector3(),
     wind: new THREE.Vector3(),
     daylight: 1,
@@ -2691,6 +2692,11 @@ export class Game {
     this.exhaustDrive.wind.copy(this.wind);
     this.exhaustDrive.daylight = daylight;
     this.exhaustDrive.shutdown = state.crashed;
+    // The authoritative mechanical nozzle position, straight from the effector
+    // the physics integrates. The exhaust follows the real nozzle rather than a
+    // parallel visual animation, so the plume, heat haze, soot and wake all
+    // bend with the moment the aircraft is actually feeling.
+    this.exhaustDrive.nozzlePitch = this.player.dynamics.telemetry.effectors.nozzlePitch;
 
     // Light the exhaust fields from the canonical atmosphere. Smoke is a medium
     // rather than a colour: the same particulate is near-black against a bright
