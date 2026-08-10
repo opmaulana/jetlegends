@@ -1,13 +1,11 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { ExhaustPlume, glowTexture } from "../../src/effects/ExhaustPlume";
+import { sootEmission, wakeEmission } from "../../src/effects/SootEmission";
 import {
-  EngineSmoke,
-  MAX_SMOKE_PARTICLES,
-  sootEmission,
-  sootExpansion,
-  sootOpacity
-} from "../../src/effects/EngineSmoke";
+  ExhaustSmokeParticleField,
+  particlePosition
+} from "../../src/effects/ExhaustSmokeParticleField";
 import { ExhaustSystem } from "../../src/effects/ExhaustSystem";
 import { engineVisualsFor } from "../../src/aircraft/EngineVisuals";
 import { getAircraftById } from "../../src/data/aircraft";
@@ -232,42 +230,60 @@ describe("exhaust plume", () => {
 });
 
 describe("engine soot", () => {
-  it("bounds the particle pool", () => {
-    const smoke = new EngineSmoke();
-    const nozzles = [new THREE.Vector3(), new THREE.Vector3(1, 0, 0)];
-    const direction = new THREE.Vector3(0, 0, -1);
+  const nozzles = [new THREE.Vector3(), new THREE.Vector3(1, 0, 0)];
+  const aft = new THREE.Vector3(0, 0, -1);
+
+  it("bounds the particle field", () => {
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 256 });
     const velocity = new THREE.Vector3(0, 0, 200);
     for (let frame = 0; frame < 2_000; frame += 1) {
-      smoke.emit(1 / 60, 1, nozzles, direction, velocity, 90, 1);
+      smoke.emit(1 / 60, 1, nozzles, aft, velocity, 90, 1);
       smoke.update(1 / 60, new THREE.Vector3());
     }
-    expect(smoke.activeCount).toBeLessThanOrEqual(MAX_SMOKE_PARTICLES);
+    expect(smoke.activeCount).toBeLessThanOrEqual(smoke.particleCapacity);
+    expect(smoke.particleCapacity).toBe(256);
     smoke.dispose();
   });
 
   it("leaves emitted soot behind in the world instead of towing it", () => {
-    const smoke = new EngineSmoke();
+    // The GPU derives position, so this asserts against the closed form the
+    // shader implements — see `particlePosition`.
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
     const nozzle = new THREE.Vector3(0, 0, 0);
-    smoke.emit(1, 1, [nozzle], new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0, 180), 60, 1);
+    smoke.emit(1, 1, [nozzle], aft, new THREE.Vector3(0, 0, 180), 60, 1);
     smoke.update(1 / 60, new THREE.Vector3());
-    const mesh = smoke.group.children[0] as THREE.InstancedMesh;
-    const first = new THREE.Matrix4();
-    mesh.getMatrixAt(0, first);
-    const start = new THREE.Vector3().setFromMatrixPosition(first);
 
+    const particle = smoke.readParticle(0);
+    const still = new THREE.Vector3();
+    const at = (age: number) =>
+      particlePosition(particle.spawn, particle.velocity, still, smoke.drag, age);
+
+    const start = at(0);
     const gapAtBirth = start.distanceTo(nozzle);
 
     // Half a second later the aircraft has flown 90 m. The puff has to fall
     // behind it, not be towed along at the same speed.
-    for (let frame = 0; frame < 30; frame += 1) smoke.update(1 / 60, new THREE.Vector3());
+    const later = at(0.5);
     nozzle.set(0, 0, 90);
-    mesh.getMatrixAt(0, first);
-    const later = new THREE.Vector3().setFromMatrixPosition(first);
     expect(later.distanceTo(nozzle)).toBeGreaterThan(gapAtBirth + 20);
     expect(later.z).toBeLessThan(nozzle.z);
     // …and it is still moving forwards through the air, not parked in place.
     expect(later.z).toBeGreaterThan(start.z);
     smoke.dispose();
+  });
+
+  it("joins the surrounding air mass rather than coasting forever", () => {
+    // Entrainment: a puff released into moving air asymptotically takes the
+    // wind's velocity. Without it the plume outruns the aircraft downstream.
+    const spawn = new THREE.Vector3();
+    const velocity = new THREE.Vector3(0, 0, 200);
+    const wind = new THREE.Vector3(10, 0, 0);
+    const early = particlePosition(spawn, velocity, wind, 1.5, 1);
+    const late = particlePosition(spawn, velocity, wind, 1.5, 8);
+    const drift = new THREE.Vector3().subVectors(late, early);
+    // Over the last seven seconds it has essentially been carried by the wind.
+    expect(drift.x).toBeGreaterThan(60);
+    expect(drift.z).toBeLessThan(30);
   });
 
   it("makes soot a transient of throttle movement, not a permanent trail", () => {
@@ -280,10 +296,6 @@ describe("engine soot", () => {
   });
 
   it("leaves a clean engine essentially smokeless at steady power", () => {
-    // The defect this pins down: an F-22 towing a continuous row of dark blobs.
-    // The F119 is smokeless, and "smokeless" has to survive all the way to the
-    // emitter rather than being a low number that three separate floors then
-    // turn back into visible smoke.
     const clean = sootEmission(0.06, 0.95, 0, 0, 1);
     const classic = sootEmission(0.5, 0.95, 0, 0, 1);
     expect(clean).toBeLessThan(0.01);
@@ -294,65 +306,133 @@ describe("engine soot", () => {
   });
 
   it("emits almost no particles for a clean engine, and plenty for a dirty one", () => {
-    const nozzles = [new THREE.Vector3()];
-    const direction = new THREE.Vector3(0, 0, -1);
-    const velocity = new THREE.Vector3(0, 0, 200);
-
-    // Counted by *visibility*, not by pool occupancy. A particle at half a
-    // percent opacity is not smoke, and asserting on the raw count would make
-    // this test fail for a trail nobody can see.
-    const VISIBLE = 0.02;
-
-    const visiblePuffs = (tendency: number): number => {
-      const smoke = new EngineSmoke();
+    // Measured as total visible density, not pool occupancy: one particle at
+    // half a percent opacity is not smoke, and counting slots would fail this
+    // for a plume nobody can see.
+    const visibleDensity = (tendency: number): number => {
+      const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 1_024 });
       const rate = sootEmission(tendency, 0.95, 0, 0, 1);
       // Ten seconds of steady cruise at full dry power.
       for (let frame = 0; frame < 600; frame += 1) {
-        smoke.emit(1 / 60, rate, nozzles, direction, velocity, 90, 1);
+        smoke.emit(1 / 60, rate, nozzles, aft, new THREE.Vector3(0, 0, 200), 90, 1);
         smoke.update(1 / 60, new THREE.Vector3());
       }
-      const mesh = smoke.group.children[0] as THREE.InstancedMesh;
-      const alpha = mesh.geometry.getAttribute("puffAlpha");
-      let visible = 0;
-      for (let index = 0; index < alpha.count; index += 1) {
-        if (alpha.getX(index) > VISIBLE) visible += 1;
+      let total = 0;
+      for (let index = 0; index < smoke.particleCapacity; index += 1) {
+        const particle = smoke.readParticle(index);
+        const age = smoke.clock - particle.birth;
+        if (age >= 0 && age < particle.lifetime) total += particle.density;
       }
       smoke.dispose();
-      return visible;
+      return total;
     };
 
-    expect(visiblePuffs(0.06)).toBe(0);
-    expect(visiblePuffs(0.5)).toBeGreaterThan(10);
-  });
-
-  it("scales puff opacity with emission rate instead of a dark floor", () => {
-    // Every puff used to be born at least 22% opaque in near-black, so even a
-    // single stray particle read as a blob.
-    const smoke = new EngineSmoke();
-    smoke.emit(1, 0.01, [new THREE.Vector3()], new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 90, 1);
-    smoke.update(1 / 60, new THREE.Vector3());
-    const mesh = smoke.group.children[0] as THREE.InstancedMesh;
-    const alpha = mesh.geometry.getAttribute("puffAlpha");
-    let peak = 0;
-    for (let index = 0; index < alpha.count; index += 1) {
-      peak = Math.max(peak, alpha.getX(index));
-    }
-    expect(peak).toBeLessThan(0.05);
-    smoke.dispose();
+    expect(visibleDensity(0.06)).toBeLessThan(0.05);
+    expect(visibleDensity(0.5)).toBeGreaterThan(5);
   });
 
   it("still shows a slam acceleration on a clean engine", () => {
     // Soot is a transient, and suppressing the transient too would be the
     // opposite error: a visible puff on a throttle slam is real.
-    const slam = sootEmission(0.06, 0.9, 1.4, 0.9, 1);
-    expect(slam).toBeGreaterThan(0.15);
+    expect(sootEmission(0.06, 0.9, 1.4, 0.9, 1)).toBeGreaterThan(0.15);
   });
 
-  it("expands and dissolves rather than ending as a hard blob", () => {
-    expect(sootExpansion(3, 5)).toBeGreaterThan(sootExpansion(1, 5));
-    expect(sootOpacity(0, 5)).toBe(0);
-    expect(sootOpacity(1, 5)).toBeGreaterThan(0.5);
-    expect(sootOpacity(5, 5)).toBe(0);
+  it("spreads particles across three overlapping scales in one field", () => {
+    // Micro filaments, meso rolling structures, macro downstream billows —
+    // one geometry and one draw call, so they blend into a single plume
+    // instead of reading as three stacked systems.
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 512 });
+    for (let frame = 0; frame < 120; frame += 1) {
+      smoke.emit(1 / 60, 1, nozzles, aft, new THREE.Vector3(0, 0, 200), 90, 1);
+      smoke.update(1 / 60, new THREE.Vector3());
+    }
+    const classes = new Set<number>();
+    for (let index = 0; index < smoke.particleCapacity; index += 1) {
+      const particle = smoke.readParticle(index);
+      if (particle.lifetime > 0 && particle.birth >= 0) classes.add(particle.scaleClass);
+    }
+    expect(classes.size).toBe(3);
+    // And one mesh, not three.
+    expect(smoke.group.children).toHaveLength(1);
+    smoke.dispose();
+  });
+
+  it("draws no solid geometry — soft quads, not icosahedra", () => {
+    // The defect this milestone exists to remove: a lit convex lump reads as a
+    // ball at every opacity, and a row of them reads as a string of beads.
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
+    const mesh = smoke.group.children[0] as THREE.Mesh;
+    expect(mesh).not.toBeInstanceOf(THREE.InstancedMesh);
+    expect(mesh.geometry).toBeInstanceOf(THREE.InstancedBufferGeometry);
+    // Two triangles per particle.
+    expect(mesh.geometry.getAttribute("position").count).toBe(6);
+    const material = mesh.material as THREE.ShaderMaterial;
+    expect(material.transparent).toBe(true);
+    // Depth-tested so the airframe occludes it, non-writing so overlapping
+    // particles blend through each other instead of punching holes.
+    expect(material.depthTest).toBe(true);
+    expect(material.depthWrite).toBe(false);
+    smoke.dispose();
+  });
+
+  it("keeps the shader clock resolvable over a long session", () => {
+    // A float clock that only counts up eventually cannot resolve a frame, and
+    // every particle in the field starts quantising into steps.
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
+    for (let step = 0; step < 400; step += 1) smoke.update(1, new THREE.Vector3());
+    expect(smoke.clock).toBeLessThan(400);
+    expect(smoke.clock).toBeGreaterThan(0);
+    smoke.dispose();
+  });
+});
+
+describe("the clean hot wake", () => {
+  it("runs on engine power, not on soot", () => {
+    // A smokeless engine at full reheat has a strong wake and no particulate
+    // whatsoever, so the two must not share a driver.
+    const clean = sootEmission(0.06, 1, 0, 0, 1);
+    const wake = wakeEmission(1, 1, 0.9, 1);
+    expect(clean).toBeLessThan(0.02);
+    expect(wake).toBeGreaterThan(0.8);
+  });
+
+  it("fades away with power and with thin air", () => {
+    expect(wakeEmission(0.1, 0, 0.3, 1)).toBeLessThan(0.15);
+    expect(wakeEmission(1, 1, 0.9, 0.08)).toBeLessThan(wakeEmission(1, 1, 0.9, 1) * 0.2);
+  });
+
+  it("is pale and nearly transparent rather than dark particulate", () => {
+    const wake = new ExhaustSmokeParticleField({ mode: "wake", capacity: 64 });
+    const soot = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
+    const wakeMaterial = (wake.group.children[0] as THREE.Mesh).material as THREE.ShaderMaterial;
+    const sootMaterial = (soot.group.children[0] as THREE.Mesh).material as THREE.ShaderMaterial;
+
+    expect(wakeMaterial.uniforms.uOpacity.value)
+      .toBeLessThan(sootMaterial.uniforms.uOpacity.value * 0.25);
+    // Pale, not near-black: this must never read as smoke on a clean engine.
+    // Compared against each other rather than against an absolute threshold,
+    // because three converts these to linear and the sRGB hex is not the
+    // number stored here.
+    const wakeColour = wakeMaterial.uniforms.uDenseColor.value as THREE.Color;
+    const sootColour = sootMaterial.uniforms.uDenseColor.value as THREE.Color;
+    expect(wakeColour.r).toBeGreaterThan(sootColour.r * 8);
+    expect(wakeColour.b).toBeGreaterThan(sootColour.b * 8);
+    wake.dispose();
+    soot.dispose();
+  });
+});
+
+describe("smoke is lit by the sky rather than hard-coded", () => {
+  it("takes the sun and sky colours it is given", () => {
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
+    const material = (smoke.group.children[0] as THREE.Mesh).material as THREE.ShaderMaterial;
+    smoke.setLighting(new THREE.Color(0xff8844), new THREE.Color(0x223355), 1);
+    expect((material.uniforms.uSunColor.value as THREE.Color).getHex()).toBe(0xff8844);
+    expect((material.uniforms.uSkyColor.value as THREE.Color).getHex()).toBe(0x223355);
+    // At night the sun contributes nothing.
+    smoke.setLighting(new THREE.Color(0xff8844), new THREE.Color(0x000011), 0);
+    expect((material.uniforms.uSunColor.value as THREE.Color).getHex()).toBe(0x000000);
+    smoke.dispose();
   });
 });
 

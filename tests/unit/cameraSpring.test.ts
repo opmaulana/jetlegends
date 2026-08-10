@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Aircraft } from "../../src/aircraft/Aircraft";
 import { CameraController, MAX_FRAME_LAG } from "../../src/game/CameraController";
 import { createManeuverCameraState } from "../../src/game/ManeuverCameraDirector";
-import { EngineSmoke } from "../../src/effects/EngineSmoke";
+import { ExhaustSmokeParticleField } from "../../src/effects/ExhaustSmokeParticleField";
 import { geodeticToECEF } from "../../src/world/GeoCoordinates";
 
 /**
@@ -382,7 +382,7 @@ describe("chase camera spring", () => {
 
 describe("exhaust soot across a floating-origin rebase", () => {
   it("moves with the world instead of being wiped or left behind", () => {
-    const smoke = new EngineSmoke();
+    const smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity: 64 });
     smoke.emit(
       1,
       1,
@@ -393,19 +393,20 @@ describe("exhaust soot across a floating-origin rebase", () => {
       1
     );
     smoke.update(1 / 60, new THREE.Vector3());
-    const mesh = smoke.group.children[0] as THREE.InstancedMesh;
-    const matrix = new THREE.Matrix4();
-    mesh.getMatrixAt(0, matrix);
-    const before = new THREE.Vector3().setFromMatrixPosition(matrix);
     expect(smoke.activeCount).toBeGreaterThan(0);
+
+    // Birth position is the whole trajectory: the shader derives the path from
+    // it in closed form, so rebasing it moves the entire plume exactly.
+    const mesh = smoke.group.children[0] as THREE.Mesh;
+    const spawn = mesh.geometry.getAttribute("aSpawn");
+    const before = new THREE.Vector3(spawn.getX(0), spawn.getY(0), spawn.getZ(0));
 
     const oldOrigin = geodeticToECEF({ latitude: 40.64, longitude: -73.78, altitude: 0 });
     const newOrigin = geodeticToECEF({ latitude: 40.65, longitude: -73.77, altitude: 0 });
     smoke.rebase(oldOrigin, newOrigin);
     smoke.update(1 / 60, new THREE.Vector3());
 
-    mesh.getMatrixAt(0, matrix);
-    const after = new THREE.Vector3().setFromMatrixPosition(matrix);
+    const after = new THREE.Vector3(spawn.getX(0), spawn.getY(0), spawn.getZ(0));
     // Still alive…
     expect(smoke.activeCount).toBeGreaterThan(0);
     // …and shifted by the frame change rather than left at the old coordinates.

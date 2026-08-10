@@ -2,7 +2,11 @@ import * as THREE from "three";
 import type { AircraftSpec } from "../aircraft/AircraftData";
 import { engineVisualsFor, type EngineVisualConfig } from "../aircraft/EngineVisuals";
 import { ExhaustPlume, glowTexture } from "./ExhaustPlume";
-import { EngineSmoke, sootEmission } from "./EngineSmoke";
+import { sootEmission, wakeEmission } from "./SootEmission";
+import {
+  ExhaustSmokeParticleField,
+  SMOKE_FIELD_CAPACITY
+} from "./ExhaustSmokeParticleField";
 import { HeatDistortion, type HeatSegment } from "./HeatDistortion";
 import type { QualityPreset } from "../game/store";
 import type { ECEFCoord } from "../world/GeoCoordinates";
@@ -100,7 +104,16 @@ export class ExhaustSystem {
   readonly smokeGroup: THREE.Group;
 
   private readonly heat = new HeatDistortion();
-  private readonly smoke = new EngineSmoke();
+  /**
+   * Dark particulate. Near-silent on a healthy modern engine — see
+   * `sootEmission` — and the thing that carries damage and dirty traffic later.
+   */
+  private smoke: ExhaustSmokeParticleField;
+  /**
+   * The clean hot wake. Present whenever the engine is working, soot or no
+   * soot, because a high-power engine does not visually end at the bright core.
+   */
+  private wake: ExhaustSmokeParticleField;
   private plumes: ExhaustPlume[] = [];
   private config: EngineVisualConfig;
   private quality: ExhaustQuality = QUALITY.high;
@@ -125,14 +138,38 @@ export class ExhaustSystem {
   heatIntensity = 0;
 
   constructor(spec: AircraftSpec, quality: QualityPreset) {
-    this.smokeGroup = this.smoke.group;
-    this.config = engineVisualsFor(spec);
     this.quality = QUALITY[quality];
+    this.smokeGroup = new THREE.Group();
+    this.smoke = new ExhaustSmokeParticleField({
+      mode: "soot",
+      capacity: SMOKE_FIELD_CAPACITY[quality]
+    });
+    // The wake runs at a lower capacity than the soot field: it is a low-opacity
+    // haze whose read comes from overlap rather than from count, and it is the
+    // one that is on almost all the time.
+    this.wake = new ExhaustSmokeParticleField({
+      mode: "wake",
+      capacity: Math.round(SMOKE_FIELD_CAPACITY[quality] * 0.55)
+    });
+    this.smokeGroup.add(this.smoke.group, this.wake.group);
+    this.config = engineVisualsFor(spec);
     this.build();
   }
 
   get activeSmokeParticles(): number {
-    return this.smoke.activeCount;
+    return this.smoke.activeCount + this.wake.activeCount;
+  }
+
+  /**
+   * Light both fields from the current sky.
+   *
+   * Smoke is a medium, not a colour: the same particulate is near-black against
+   * a bright noon sky and warm grey lit from behind at sunset. The old renderer
+   * hard-coded one hex and looked like a decal in every other condition.
+   */
+  setLighting(sunColor: THREE.Color, skyColor: THREE.Color, sunIntensity: number): void {
+    this.smoke.setLighting(sunColor, skyColor, sunIntensity);
+    this.wake.setLighting(sunColor, skyColor, sunIntensity);
   }
 
   /** Rebuild for a different aircraft, keeping the same scene attachment. */
@@ -140,11 +177,25 @@ export class ExhaustSystem {
     this.config = engineVisualsFor(spec);
     this.build();
     this.smoke.reset();
+    this.wake.reset();
   }
 
   setQuality(quality: QualityPreset): void {
     this.quality = QUALITY[quality];
     this.heat.setEnabled(this.quality.heat);
+    // Capacity is fixed at construction — the field never grows a buffer at
+    // runtime — so a tier change rebuilds both fields rather than resizing.
+    const capacity = SMOKE_FIELD_CAPACITY[quality];
+    if (capacity === this.smoke.particleCapacity) return;
+    this.smokeGroup.remove(this.smoke.group, this.wake.group);
+    this.smoke.dispose();
+    this.wake.dispose();
+    this.smoke = new ExhaustSmokeParticleField({ mode: "soot", capacity });
+    this.wake = new ExhaustSmokeParticleField({
+      mode: "wake",
+      capacity: Math.round(capacity * 0.55)
+    });
+    this.smokeGroup.add(this.smoke.group, this.wake.group);
   }
 
   /** Development-panel overrides; pass a partial to nudge one parameter. */
@@ -166,13 +217,15 @@ export class ExhaustSystem {
     this.heat.detach();
   }
 
-  /** Carry live soot into a new floating-origin frame. */
+  /** Carry live exhaust products into a new floating-origin frame. */
   rebase(oldOrigin: ECEFCoord, newOrigin: ECEFCoord): void {
     this.smoke.rebase(oldOrigin, newOrigin);
+    this.wake.rebase(oldOrigin, newOrigin);
   }
 
   reset(): void {
     this.smoke.reset();
+    this.wake.reset();
     this.ignition = 0;
     this.lastReheat = 0;
     this.lastThrottle = 0;
@@ -316,8 +369,12 @@ export class ExhaustSystem {
     throttleRate: number,
     reheatRate: number
   ): void {
+    // On the lowest tier the soot field has no capacity at all, but the clean
+    // wake still runs: it is the cheap one, and an engine that visually stops
+    // dead at the bright core is the thing this milestone exists to fix.
     if (!this.quality.smoke) {
       if (this.smoke.activeCount > 0) this.smoke.update(dt, drive.wind);
+      this.updateWake(dt, drive, distance, scale);
       return;
     }
 
@@ -356,6 +413,47 @@ export class ExhaustSystem {
       scale * this.config.nozzleRadius * 2.4
     );
     this.smoke.update(dt, drive.wind);
+    this.updateWake(dt, drive, distance, scale);
+  }
+
+  /**
+   * The clean hot wake, downstream of the visible flame.
+   *
+   * Driven by power rather than by soot, because they are unrelated: a
+   * smokeless engine at full reheat has a strong wake and no particulate
+   * whatsoever. The nozzle set and exhaust direction computed for the soot pass
+   * are reused, so this costs one extra emit.
+   */
+  private updateWake(
+    dt: number,
+    drive: ExhaustDrive,
+    distance: number,
+    scale: number
+  ): void {
+    if (this.worldNozzles.length === 0) {
+      this.wake.update(dt, drive.wind);
+      return;
+    }
+    const rate = drive.shutdown || distance > SMOKE_CUTOFF_METRES
+      ? 0
+      : wakeEmission(drive.throttle, drive.afterburner, drive.mach, drive.densityRatio);
+    // Projected-size LOD: the wake is a low-contrast haze, so it is the first
+    // thing that stops being worth drawing as the aircraft shrinks. Faded out
+    // rather than switched off, so there is no pop.
+    this.wake.setOpacityScale(1 - THREE.MathUtils.smoothstep(distance, 320, SMOKE_CUTOFF_METRES));
+    // Starts further aft than the soot: this is the air the jet has already
+    // passed through, not the gas leaving the nozzle.
+    const jetSpeed = 55 + drive.afterburner * 120;
+    this.wake.emit(
+      dt,
+      rate,
+      this.worldNozzles,
+      this.exhaustDirection,
+      drive.velocity,
+      jetSpeed,
+      scale * this.config.nozzleRadius * 3.1
+    );
+    this.wake.update(dt, drive.wind);
   }
 
   /**
@@ -441,5 +539,6 @@ export class ExhaustSystem {
     for (const plume of this.plumes) plume.dispose();
     this.plumes = [];
     this.smoke.dispose();
+    this.wake.dispose();
   }
 }

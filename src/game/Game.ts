@@ -2692,6 +2692,17 @@ export class Game {
     this.exhaustDrive.daylight = daylight;
     this.exhaustDrive.shutdown = state.crashed;
 
+    // Light the exhaust fields from the canonical atmosphere. Smoke is a medium
+    // rather than a colour: the same particulate is near-black against a bright
+    // noon sky and warm grey lit from behind at sunset, and the old renderer's
+    // single hard-coded hex is why it read as a decal in every condition but
+    // one. See `AtmosphericState` and `ExhaustSmokeParticleField`.
+    this.exhaust.setLighting(
+      this.atmosphericState.sunColor,
+      this.horizonColor,
+      this.atmosphericState.directSunlight
+    );
+
     this.exhaust.update(
       dt,
       performance.now() * 0.001,
