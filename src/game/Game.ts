@@ -36,6 +36,7 @@ import {
   runwaySurfaceHeightAt,
   runwayGeometryFromThresholds,
   siteRunways,
+  SEED_AIRPORTS,
   type AirportSite
 } from "../world/airport/AirportRegistry";
 import { planRunwayDeparture } from "../world/airport/RunwayDeparturePlanner";
@@ -252,7 +253,18 @@ export class Game {
   private readonly rain = new RainSystem();
   private readonly contrails = new ContrailSystem();
   /** Live real-world air traffic: provider-fed entities and their fleet mesh. */
-  private readonly traffic = new TrafficSystem(new OpenSkyTrafficProvider());
+  private readonly traffic = new TrafficSystem(new OpenSkyTrafficProvider(), {
+    // Real fields, so phase classification reasons about actual proximity
+    // rather than degrading to the non-terminal labels. Note this supplies
+    // *geometry* only: no route is claimed anywhere from it, because a state
+    // vector does not carry one. See `TrafficRouteIntent`.
+    airports: SEED_AIRPORTS.map((site) => ({
+      icao: site.icao,
+      latitudeDeg: site.geodetic.latitude,
+      longitudeDeg: site.geodetic.longitude,
+      elevationMeters: site.geodetic.altitude
+    }))
+  });
   private readonly trafficLayer = new TrafficLayer();
   /**
    * Registry lookups for live traffic.

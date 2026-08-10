@@ -203,8 +203,20 @@ describe("player runway exclusivity", () => {
   it("suppresses conflicting entities only while the player is operating", () => {
     const provider = new FakeProvider();
     const system = new TrafficSystem(provider, { pollIntervalSeconds: 1000 });
+    // Deliberately an *airborne* conflict — an aircraft on short final over the
+    // strip — rather than one parked on it. Ground traffic is now suppressed
+    // unconditionally by the airborne layer (see `isAirborneTraffic`), so a
+    // parked aeroplane would stay hidden after the corridor cleared and this
+    // test would be measuring ground filtering instead of the runway
+    // exclusivity rule it exists to pin down.
     system.ingest(
-      [sample({ latitudeDeg: 40.64, longitudeDeg: -73.7622, altitudeMeters: 10, onGround: true, groundSpeedMps: 0 })],
+      [sample({
+        latitudeDeg: 40.64,
+        longitudeDeg: -73.7622,
+        altitudeMeters: 100,
+        onGround: false,
+        groundSpeedMps: 70
+      })],
       40.64,
       -73.78
     );

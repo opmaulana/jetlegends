@@ -4,6 +4,17 @@ import type {
   TrafficProvider,
   TrafficStateVector
 } from "./TrafficProvider";
+import { TrafficTrack, confidenceFor, type TrafficConfidence } from "./TrafficTrack";
+import { estimateState } from "./TrafficTrackEstimator";
+import {
+  classifyPhase,
+  isAirborneTraffic,
+  NO_ROUTE_PROVIDER,
+  type AirportReference,
+  type TrafficPhase,
+  type TrafficRouteIntent,
+  type TrafficRouteProvider
+} from "./TrafficRouteIntent";
 
 /**
  * Turns a provider's coarse network snapshots into smooth, bounded traffic.
@@ -80,8 +91,33 @@ export interface TrafficEntityView {
    * real observation of it was a minute ago.
    */
   confidence: number;
+  /**
+   * Which confidence band the contact is in — see `TrafficConfidence`.
+   *
+   * The scalar above is for fading; this is for anything that needs to *decide*
+   * something. A gap in the feed reads as `predicted`, not as an error, because
+   * dead reckoning through a gap is the system working as designed.
+   */
+  confidenceState: TrafficConfidence;
   /** Seconds since the provider observed this state, including transit. */
   sampleAgeSeconds: number;
+  /**
+   * What the aircraft appears to be doing. Inferred, and honestly graded.
+   *
+   * Never a claimed route: see `TrafficRouteIntent` for why the two are kept
+   * apart. `phaseConfidence` is 0 when the geometry genuinely does not say.
+   */
+  phase: TrafficPhase;
+  phaseConfidence: number;
+  /**
+   * Filed route, when a route provider actually supplied one.
+   *
+   * `null` is the normal case — state-vector feeds do not carry routes, and
+   * nothing in this system invents one.
+   */
+  route: TrafficRouteIntent | null;
+  /** Smoothed turn rate the estimator is flying this contact on, rad/s. */
+  turnRateRadPerSec: number;
   /**
    * Recent ground track, oldest first, as [lat, lon] pairs.
    *
@@ -198,10 +234,44 @@ interface TrafficEntity {
   sinceTrack: number;
   /** Smooths the reported track into a turn rate, for the bank angle. */
   headingRate: HeadingRateTracker;
+  /** Recent observations, and the manoeuvre they imply. See `TrafficTrack`. */
+  track: TrafficTrack;
+  /** Correction window chosen for the current sample — see `blendSecondsFor`. */
+  blendSeconds: number;
   view: TrafficEntityView;
 }
 
 const BLEND_SECONDS = 4;
+
+/**
+ * How long to spend absorbing a correction, given how large it is.
+ *
+ * A fixed window is wrong at both ends. Four seconds spent gliding onto a
+ * 30-metre correction is invisible and fine; four seconds spent gliding onto a
+ * three-kilometre one is an airliner visibly sliding sideways across the sky at
+ * several hundred knots of drift, which is far more conspicuous than the jump
+ * it was meant to hide.
+ *
+ * So the window shortens as the error grows: gentle when the prediction was
+ * good, firm when it was not. Past `SNAP_ERROR_METERS` there is no window at
+ * all — an error that large is not a prediction error, it is an identity being
+ * reused or a provider glitch, and the only correct response is to place the
+ * aircraft where the feed says it is.
+ */
+const GENTLE_ERROR_METERS = 250;
+const FIRM_ERROR_METERS = 2_500;
+const SNAP_ERROR_METERS = 25_000;
+const GENTLE_BLEND_SECONDS = 5;
+const FIRM_BLEND_SECONDS = 1.5;
+
+export function blendSecondsFor(errorMeters: number): number {
+  if (!Number.isFinite(errorMeters) || errorMeters <= 0) return GENTLE_BLEND_SECONDS;
+  if (errorMeters >= SNAP_ERROR_METERS) return 0;
+  if (errorMeters <= GENTLE_ERROR_METERS) return GENTLE_BLEND_SECONDS;
+  if (errorMeters >= FIRM_ERROR_METERS) return FIRM_BLEND_SECONDS;
+  const t = (errorMeters - GENTLE_ERROR_METERS) / (FIRM_ERROR_METERS - GENTLE_ERROR_METERS);
+  return GENTLE_BLEND_SECONDS + (FIRM_BLEND_SECONDS - GENTLE_BLEND_SECONDS) * t;
+}
 /** Beyond this the contact is removed: prediction has stopped meaning anything. */
 const STALE_SECONDS = 60;
 /**
@@ -260,6 +330,23 @@ export interface TrafficSystemOptions {
   maxEntities?: number;
   /** Half-size of the query box around the player, degrees. */
   boxRadiusDeg?: number;
+  /**
+   * Hide parked and taxiing aircraft. Default true.
+   *
+   * The airborne traffic layer's remit is aeroplanes that are flying. Ground
+   * movements are a different system with different needs (stands, pushback,
+   * taxi routing) and are not modelled by extrapolating a state vector.
+   */
+  suppressGroundTraffic?: boolean;
+  /**
+   * Airports used for proximity reasoning in phase classification.
+   *
+   * Optional: with none supplied, phases degrade to the non-terminal labels
+   * (`climb`/`descent`/`cruise`) rather than being guessed.
+   */
+  airports?: readonly AirportReference[];
+  /** Source of filed routes, if one exists. Defaults to "there is none". */
+  routeProvider?: TrafficRouteProvider;
 }
 
 export class TrafficSystem {
@@ -267,6 +354,9 @@ export class TrafficSystem {
   private readonly pollInterval: number;
   private readonly maxEntities: number;
   private readonly boxRadiusDeg: number;
+  private readonly suppressGroundTraffic: boolean;
+  private readonly airports: readonly AirportReference[];
+  private readonly routeProvider: TrafficRouteProvider;
   private sinceFetch = Number.POSITIVE_INFINITY;
   private failures = 0;
   private fetching = false;
@@ -282,6 +372,9 @@ export class TrafficSystem {
     );
     this.maxEntities = options.maxEntities ?? 48;
     this.boxRadiusDeg = options.boxRadiusDeg ?? 1.2;
+    this.suppressGroundTraffic = options.suppressGroundTraffic ?? true;
+    this.airports = options.airports ?? [];
+    this.routeProvider = options.routeProvider ?? NO_ROUTE_PROVIDER;
   }
 
   /** Seconds until the next poll may fire, honouring failure backoff. */
@@ -315,25 +408,39 @@ export class TrafficSystem {
         continue;
       }
 
-      const predicted = deadReckon(entity.sample, entity.sinceSample);
+      // Where the aircraft actually is now, on the manoeuvre its history
+      // implies — an arc when it is turning, a line when it is not. See
+      // `TrafficTrackEstimator`.
+      const predicted = estimateState(
+        entity.sample,
+        entity.track.derive(),
+        entity.sinceSample
+      );
       // Ease from the pre-update prediction onto the new track. smoothstep so
-      // the correction has no velocity discontinuity at either end.
-      const raw = Math.min(1, entity.sinceIngest / BLEND_SECONDS);
+      // the correction has no velocity discontinuity at either end. The window
+      // was sized when the sample landed, from how large the correction is.
+      const window = entity.blendSeconds;
+      const raw = window > 0 ? Math.min(1, entity.sinceIngest / window) : 1;
       const blend = raw * raw * (3 - 2 * raw);
       const view = entity.view;
       view.latitudeDeg = entity.blendFromLat + (predicted.latitudeDeg - entity.blendFromLat) * blend;
       view.longitudeDeg = entity.blendFromLon + (predicted.longitudeDeg - entity.blendFromLon) * blend;
       view.altitudeMeters = entity.blendFromAlt + (predicted.altitudeMeters - entity.blendFromAlt) * blend;
-      view.headingDeg = entity.sample.headingDeg;
-      view.groundSpeedMps = entity.sample.groundSpeedMps;
+      // Predicted heading, not the last reported one: an aircraft being flown
+      // round an arc has to be pointing along that arc, or it tracks a curve
+      // while aimed down the tangent it entered on.
+      view.headingDeg = predicted.headingDeg;
+      view.groundSpeedMps = predicted.groundSpeedMps;
       view.onGround = entity.sample.onGround;
-      view.verticalRateMps = entity.sample.verticalRateMps;
+      view.verticalRateMps = predicted.verticalRateMps;
+      view.turnRateRadPerSec = predicted.turnRateRadPerSec;
       view.altitudeReported = entity.sample.altitudeReported;
       view.sampleAgeSeconds = entity.sinceSample;
-      // FRESH → PREDICTED → FADING → removed. Nothing here freezes: a contact
-      // keeps flying its last known solution and simply loses confidence as the
-      // outage grows, until `STALE_SECONDS` retires it above.
+      // FRESH → PREDICTED → DEGRADED → STALE → removed. Nothing here freezes: a
+      // contact keeps flying its last known solution and simply loses
+      // confidence as the outage grows, until `STALE_SECONDS` retires it above.
       view.confidence = 1 - smoothstep(entity.sinceSeen, FADE_AFTER_SECONDS, STALE_SECONDS);
+      view.confidenceState = confidenceFor(entity.sinceSeen);
 
       // Attitude from the flight path. The turn rate is smoothed across frames
       // rather than taken from one pair of samples: reported track is quantised
@@ -357,7 +464,18 @@ export class TrafficSystem {
         view.track.push([view.latitudeDeg, view.longitudeDeg]);
         if (view.track.length > TRACK_POINTS) view.track.shift();
       }
-      view.suppressed = activeRunway !== null && runwayConflict(
+      // Two independent reasons not to draw this contact.
+      //
+      // The first is the airborne layer's remit: parked and taxiing aeroplanes
+      // are not air traffic, and drawing them fills every field the player
+      // visits with static models they fly straight through. The contact stays
+      // *tracked* rather than being dropped, so a real departure simply stops
+      // being suppressed as it rotates instead of popping into existence.
+      //
+      // The second is the player's own runway, which stays clear during their
+      // operation.
+      const groundClutter = this.suppressGroundTraffic && !isAirborneTraffic(entity.sample);
+      view.suppressed = groundClutter || (activeRunway !== null && runwayConflict(
         {
           latitudeDeg: view.latitudeDeg,
           longitudeDeg: view.longitudeDeg,
@@ -365,7 +483,7 @@ export class TrafficSystem {
         },
         view.onGround,
         activeRunway
-      );
+      ));
     }
   }
 
@@ -401,6 +519,7 @@ export class TrafficSystem {
         : 0;
 
       if (existing) {
+        existing.track.push(sample);
         // The rendered position becomes the blend origin, so the correction to
         // the fresh sample is a glide rather than a jump.
         existing.blendFromLat = existing.view.latitudeDeg;
@@ -411,12 +530,32 @@ export class TrafficSystem {
         existing.sinceIngest = 0;
         existing.sinceSeen = 0;
         existing.view.callsign = sample.callsign || existing.view.callsign;
+        const phase = classifyPhase(sample, this.airports);
+        existing.view.phase = phase.phase;
+        existing.view.phaseConfidence = phase.confidence;
+        existing.view.route = this.routeProvider.routeFor(sample.id);
+
+        // Size the correction window from how wrong the prediction turned out
+        // to be, measured against where this sample says the aircraft is at the
+        // moment it lands — which is the sample projected forward by its own
+        // age, not the raw sample. Comparing against the raw sample would
+        // charge the prediction for the network latency and shorten every
+        // window on a slow connection.
+        const truth = estimateState(sample, existing.track.derive(), age);
+        const cosLat = Math.max(0.05, Math.cos((truth.latitudeDeg * Math.PI) / 180));
+        const north = (existing.view.latitudeDeg - truth.latitudeDeg) * METERS_PER_DEGREE_LAT;
+        const east =
+          (existing.view.longitudeDeg - truth.longitudeDeg) * METERS_PER_DEGREE_LAT * cosLat;
+        existing.blendSeconds = blendSecondsFor(Math.hypot(north, east));
       } else {
         // A brand-new airborne contact with no usable motion solution is not
         // rendered at all rather than being nailed to one spot: a frozen
         // aeroplane is a worse lie than an absent one, and the next snapshot is
         // seconds away.
         if (!sample.onGround && !sample.velocityReported) continue;
+        const track = new TrafficTrack();
+        track.push(sample);
+        const phase = classifyPhase(sample, this.airports);
         this.entities.set(sample.id, {
           sample,
           blendFromLat: sample.latitudeDeg,
@@ -427,6 +566,9 @@ export class TrafficSystem {
           sinceSeen: 0,
           sinceTrack: 0,
           headingRate: new HeadingRateTracker(),
+          track,
+          // A first sighting has nothing to correct from: it *is* the origin.
+          blendSeconds: BLEND_SECONDS,
           view: {
             id: sample.id,
             callsign: sample.callsign,
@@ -442,7 +584,12 @@ export class TrafficSystem {
             bankRad: 0,
             suppressed: false,
             confidence: 1,
+            confidenceState: "fresh",
             sampleAgeSeconds: age,
+            phase: phase.phase,
+            phaseConfidence: phase.confidence,
+            route: this.routeProvider.routeFor(sample.id),
+            turnRateRadPerSec: 0,
             track: [[sample.latitudeDeg, sample.longitudeDeg]]
           }
         });
