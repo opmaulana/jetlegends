@@ -22,7 +22,11 @@ import { CloudLayer } from "../world/weather/CloudLayer";
 import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
 import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
-import { DEFAULT_HUMIDITY, humidityAtAltitude } from "../world/weather/WeatherTypes";
+import {
+  deriveAtmosphericState,
+  type AtmosphericState
+} from "../world/weather/AtmosphericState";
+import { WEATHER_PRESETS } from "../world/weather/WeatherDirector";
 import { ContrailSystem } from "../effects/ContrailSystem";
 import { FireSystem } from "../effects/FireSystem";
 import { AircraftGroundShadow } from "../effects/AircraftGroundShadow";
@@ -443,6 +447,22 @@ export class Game {
   };
   private readonly scratchFocus = new THREE.Vector3();
   private readonly horizonColor = new THREE.Color();
+  /**
+   * The canonical atmosphere for this frame. See `AtmosphericState`.
+   *
+   * Refreshed in the render update before any consumer reads it; seeded here so
+   * a consumer that runs before the first refresh gets a coherent calm sky
+   * rather than undefined.
+   */
+  private atmosphericState: AtmosphericState = deriveAtmosphericState({
+    weather: WEATHER_PRESETS[0],
+    sunDirection: new THREE.Vector3(0, 1, 0),
+    sunColor: new THREE.Color(0xffffff),
+    dayFactor: 1,
+    altitudeAGL: 0,
+    altitudeMSL: 0,
+    terrainElevationMSL: 0
+  });
   private readonly rebaseRotation = new THREE.Quaternion();
   private readonly rebasePoint = new THREE.Vector3();
   private readonly cesiumForward = new THREE.Vector3();
@@ -2699,15 +2719,14 @@ export class Game {
     // observation, carried up through the moisture profile: near the cloud
     // base the air is close to saturated and a cone forms readily, while high
     // above the deck there is nothing left to condense.
-    const weather = this.weather.current;
-    const humidity = humidityAtAltitude(
-      weather.humidity ?? DEFAULT_HUMIDITY,
-      this.altitudeState.altitudeAGL,
-      weather.cloudBaseAGL
-    );
+    // Moisture comes from the canonical atmosphere, not from a second
+    // derivation here. Specifically the condensation-readiness figure rather
+    // than raw humidity: a vapour cone needs air that is primed to condense,
+    // which is why they are photographed near the cloud base and not in the
+    // equally-humid-by-the-numbers upper air. See `AtmosphericState`.
     this.sonicBoom.setVapour(
       mach,
-      humidity,
+      this.atmosphericState.moistureAvailableForCondensation,
       this.player.position,
       this.player.orientation,
       this.player.visualSpan,
@@ -2772,6 +2791,21 @@ export class Game {
 
     this.atmosphere.getSunDirection(this.sunDirection);
     this.atmosphere.getHorizonColor(this.horizonColor);
+
+    // The one atmosphere, derived once per frame. Everything that needs a
+    // derived quantity — moisture available to condense, cloud base and top,
+    // how much direct sun survives the deck, how much medium there is to
+    // scatter in — reads it from here rather than recomputing its own. See
+    // `AtmosphericState`.
+    this.atmosphericState = deriveAtmosphericState({
+      weather: this.weather.current,
+      sunDirection: this.sunDirection,
+      sunColor: this.atmosphere.sun.color,
+      dayFactor: this.atmosphere.dayFactor,
+      altitudeAGL: this.altitudeState.altitudeAGL,
+      altitudeMSL: this.altitudeState.altitudeMSL,
+      terrainElevationMSL: this.altitudeState.terrainElevationMSL
+    });
     const shadowActive = this.groundShadow.update(
       this.player.position,
       this.groundElevationBelowAircraft(),
