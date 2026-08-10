@@ -48,18 +48,34 @@ describe("F-22 exhaust port geometry", () => {
     expect(left.position.z).toBeLessThan(-3);
   });
 
-  it("keeps the F119's flat slot rather than approximating it as a circle", () => {
+  it("sits on the measured nozzle geometry, not on wingspan fractions", () => {
+    // Measured off the loaded, normalised model: a symmetric pair of
+    // 2160-triangle meshes centred at x ±0.729, y −0.947, with their exit plane
+    // at z −6.159. The height is the one that matters — an earlier revision had
+    // −0.258, which drew the burner 0.69 m up over the fuselage spine instead
+    // of in the vents.
     for (const port of ports) {
-      expect(apertureAspect(port)).toBeGreaterThan(1.5);
-      expect(port.apertureShape).not.toBe("round");
+      expect(Math.abs(port.position.x)).toBeCloseTo(0.729, 3);
+      expect(port.position.y).toBeCloseTo(-0.947, 3);
+      expect(port.position.z).toBeCloseTo(-6.159, 3);
     }
   });
 
-  it("preserves the previously measured radius and aspect exactly", () => {
-    // The aperture is new; it must not silently move the engine. These are the
-    // numbers the old nozzleRadius/nozzleAspect pair encoded.
-    expect(apertureRadius(ports[0])).toBeCloseTo(0.42, 2);
-    expect(apertureAspect(ports[0])).toBeCloseTo(1.9, 2);
+  it("matches the aperture to the asset rather than to the real aeroplane", () => {
+    // The real F119 exit is a 1.9:1 slot. This *model's* nacelles measure
+    // 0.793 x 0.808 — essentially round — and drawing a wide flat flame out of
+    // a round modelled hole misses the vent just as surely as being in the
+    // wrong place did.
+    expect(apertureAspect(ports[0])).toBeCloseTo(1, 2);
+    expect(ports[0].apertureShape).toBe("round");
+    // Inside the measured nacelle cross-section, not larger than it.
+    expect(ports[0].width).toBeLessThan(0.793);
+    expect(apertureRadius(ports[0])).toBeGreaterThan(0.3);
+  });
+
+  it("runs its duct the measured length of the nozzle assembly", () => {
+    // z −5.044 forward to −6.159 aft.
+    expect(ports[0].interiorDepth).toBeCloseTo(1.115, 3);
   });
 
   it("declares that the model owns the visible nozzle exterior", () => {

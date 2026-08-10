@@ -11,10 +11,16 @@ import { createExhaustPort, type ExhaustPort } from "./ExhaustPort";
  *
  * The obvious approach is to find the vent in the GLTF by node name. It does
  * not survive contact with real assets: the F-22 here comes from Sketchfab with
- * unhelpful node names, and a generic "the aftmost mesh is the nozzle" rule is
+ * node names like "Cube.052_71" and mesh names like "Object_59", and a generic
+ * "the aftmost mesh is the nozzle" rule is
  * actively wrong on arbitrary aircraft, which contain tail hooks, doors,
  * fairings, tails and fuselage panels behind or around the engine. A rule that
  * silently picks the wrong mesh is worse than no rule.
+ *
+ * Material names look tempting on this asset — it has "Rocket_Main",
+ * "Rocket_Blue" and "Rocket_Black" — but they are the *missiles*: they measure
+ * out at mid-body, below the centreline, nowhere near the tail. Naming is a
+ * hint, never evidence. Geometry is evidence.
  *
  * The resolution order the specification asks for is therefore:
  *
@@ -25,54 +31,75 @@ import { createExhaustPort, type ExhaustPort } from "./ExhaustPort";
  *   4  generic airframe heuristic         — fallback, below
  * ```
  *
- * ## Provenance of the F-22 numbers, stated honestly
+ * ## Provenance
  *
- * The positions are the previously measured hardpoints, which the engine-visual
- * overrides record as having been taken from the loaded asset *after* it was
- * normalised to the 13.6 m span and recentred on the simulation CG. Those were
- * measured; they are not guesses.
- *
- * The **aperture** is new. It preserves the old `nozzleRadius`/`nozzleAspect`
- * pair exactly — mean half-dimension 0.42 m at 1.9:1 gives 1.10 × 0.58 m — which
- * is also close to the real F119's two-dimensional exit, so the two independent
- * routes agree.
- *
- * The **interior depth, insets and pivot** are engineering estimates from the
- * nozzle's real proportions, not measurements. They are the numbers most likely
- * to need a calibration pass, and the calibrator exists so that pass can be done
- * against the rendered vent by eye rather than by arithmetic. Until somebody has
- * flown the calibrator and looked straight up the nozzle, treat the alignment as
- * *close*, not as *verified*.
+ * The F-22's numbers are measured off the loaded, normalised model — see the
+ * block on the constants below. An earlier revision of this file derived them
+ * from wingspan fractions and got the nozzle height wrong by 0.69 m, which put
+ * the burner over the fuselage spine instead of in the vents. Measure the
+ * asset; do not infer it from the real aeroplane.
  */
-
-/** Measured span the F-22 fractions were taken against. */
-const F22_SPAN = 13.6;
 
 /**
- * Half the lateral separation of the two F119 nozzles, metres.
+ * F-22 nozzle geometry, measured from the loaded and normalised model.
  *
- * From the measured hardpoint fraction 0.054 × 13.6 m.
+ * ## How these were obtained
+ *
+ * Not estimated. The asset was loaded through `loadAircraftModel` — so span
+ * normalisation to 13.6 m, CG recentring and the hidden-node exclusion that
+ * `visibleBounds` performs are all applied — and every visible mesh in the tail
+ * region was measured in the model's own frame.
+ *
+ * The nozzles are unambiguous once you look: a symmetric pair of 2160-triangle
+ * meshes (by far the densest geometry aft), centred at x ±0.729, y −0.947,
+ * z −5.601, each 0.793 × 0.808 × 1.115 m, running from z −5.044 forward to
+ * z −6.159 aft. Everything else back there is 26–384 triangles of fuselage and
+ * tail.
+ *
+ * ## What was wrong before, and why it looked wrong
+ *
+ * The previous numbers came from span fractions in `EngineVisuals`. Two of the
+ * three were nearly right — x ±0.734 against a measured ±0.729, and z −6.174
+ * against a measured exit plane at −6.159 — but **y was −0.258 against a
+ * measured −0.947**. The exhaust was being drawn 0.69 m above the engines,
+ * which put the burner over the fuselage spine instead of in the vents. That is
+ * the single reason the afterburner did not appear to come out of the nozzles.
+ *
+ * ## Aperture: match the asset, not the real aeroplane
+ *
+ * The real F119 exit is a flat 1.9:1 slot, and the old `nozzleAspect` encoded
+ * that. **This model does not have one** — its nozzle nacelles measure
+ * 0.793 wide by 0.808 tall, i.e. essentially round. Drawing a wide flat flame
+ * out of a round modelled hole is just a different way of missing the vent, so
+ * the aperture follows the geometry that is actually on screen.
+ *
+ * The width and height below are the measured nacelle cross-section inset for
+ * the petal wall thickness. That inset is the one judgement call left here: a
+ * bounding box measures the whole assembly, not the exit ring, so it cannot be
+ * read directly off the geometry.
  */
-const F22_NOZZLE_X = 0.054 * F22_SPAN;
-const F22_NOZZLE_Y = -0.019 * F22_SPAN;
-const F22_NOZZLE_Z = -0.454 * F22_SPAN;
 
-/**
- * The F119's exit, metres.
- *
- * Reproduces the old radius/aspect pair exactly: (1.102 + 0.580) / 4 = 0.42,
- * and 1.102 / 0.580 = 1.9.
- */
-const F22_APERTURE_WIDTH = 1.102;
-const F22_APERTURE_HEIGHT = 0.58;
+/** Measured centre-line offset of each nozzle, metres. */
+const F22_NOZZLE_X = 0.729;
+/** Measured nozzle centre height. Was −0.258, which was the whole defect. */
+const F22_NOZZLE_Y = -0.947;
+/** Measured exit plane — the aft end of the nozzle assembly. */
+const F22_NOZZLE_Z = -6.159;
+
+/** Measured nacelle cross-section, inset for the petal wall. */
+const F22_APERTURE_WIDTH = 0.70;
+const F22_APERTURE_HEIGHT = 0.70;
+
+/** Measured length of the nozzle assembly: z −5.044 → −6.159. */
+const F22_ASSEMBLY_LENGTH = 1.115;
 
 /**
  * How far the nozzle hinges forward of its exit, metres.
  *
- * A vectoring nozzle pivots at its own mechanical joint, so the exit stays
- * essentially seated in the vent while the jet swings through twenty degrees.
+ * Placed at the centre of the measured assembly, which is where a convergent-
+ * divergent nozzle's actuator ring sits.
  */
-const F22_PIVOT_AHEAD = 0.55;
+const F22_PIVOT_AHEAD = F22_ASSEMBLY_LENGTH * 0.5;
 
 function f22Ports(): ExhaustPort[] {
   return [-1, 1].map((side) =>
@@ -83,12 +110,13 @@ function f22Ports(): ExhaustPort[] {
       orientation: new THREE.Quaternion(),
       width: F22_APERTURE_WIDTH,
       height: F22_APERTURE_HEIGHT,
-      // The F119's exit is a flat slot with radiused corners, not a rectangle
-      // and emphatically not a circle.
-      apertureShape: "squircle",
-      // Deep enough that looking straight astern shows duct rather than a lamp
-      // sitting on the mouth.
-      interiorDepth: 1.15,
+      // Round, because this model's nozzles are round. The real F119's flat
+      // slot is not present in the asset, and drawing one would miss the vent
+      // just as surely as being in the wrong place did.
+      apertureShape: "round",
+      // The duct runs the measured length of the assembly, so the flame holder
+      // sits at its forward end — inside the engine — rather than on the mouth.
+      interiorDepth: F22_ASSEMBLY_LENGTH,
       plumeInset: 0.1,
       glowInset: 0.06,
       heatOriginInset: 0.02,
