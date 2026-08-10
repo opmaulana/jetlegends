@@ -1283,9 +1283,20 @@ input[type="range"] {
 /* Flight path marker — where the aircraft is actually going, not where it points */
 .fpm {
   position: absolute;
-  /* `left`/`top` are set per frame from the projected velocity vector, so the
-     symbol has to be centred on that point rather than hung from its corner. */
+  /* Anchored at the centre of the viewport and moved from there by a transform
+     the game writes every rendered frame — see `HudMarkerChannel`. It used to
+     be `left`/`top` in percent, which reflows the HUD subtree on every update;
+     a compositor-only transform does not, which is what makes a per-frame
+     update affordable. The trailing `translate(-50%, -50%)` in that written
+     value re-centres the symbol on the point, so it is repeated here only for
+     the frames before the first publish arrives. */
+  left: 50%;
+  top: 50%;
   transform: translate(-50%, -50%);
+  /* Hidden until the game says otherwise: the node is mounted for the whole
+     flight so the channel always has something to write to. */
+  visibility: hidden;
+  will-change: transform;
   pointer-events: none;
   display: flex;
   flex-direction: column;

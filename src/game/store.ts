@@ -202,19 +202,15 @@ export interface HudSnapshot {
 
   // ── Flight path marker ────────────────────────────────────────────────────
   /**
-   * Where the aircraft is actually going, projected into the view.
+   * Only the divergence angle lives here.
    *
-   * Percentages of the viewport, so the marker scales with it and nothing has
-   * to observe a resize. Computed from the authoritative velocity vector and
-   * the render camera — never from where the camera is *looking*, and never
-   * faked at screen centre; a marker derived from the view would move when the
-   * player dragged the camera, which makes it a decoration that lies rather
-   * than an instrument. See `ScreenProjection`.
+   * The marker's *position* deliberately does not: it is a symbol pinned to a
+   * place in the world, so it has to be refreshed on every rendered frame, and
+   * pushing it through React state would re-render the whole HUD tree at the
+   * frame rate to move one `<div>`. It goes down a separate imperative path
+   * instead — see `HudMarkerChannel`. This field is a number on a caption and
+   * belongs on the ordinary HUD cadence.
    */
-  fpmLeft: number;
-  fpmTop: number;
-  /** False when the flight path is behind the camera, or the aircraft is stopped. */
-  fpmVisible: boolean;
   /**
    * Angle between the nose and the velocity vector, degrees.
    *
@@ -548,9 +544,6 @@ const defaultHud: HudSnapshot = {
   windLabel: "000° / 0 kt",
   aircraftName: getAircraftById("f-22-raptor").displayName,
   cameraMode: "Chase",
-  fpmLeft: 50,
-  fpmTop: 50,
-  fpmVisible: false,
   fpmDivergence: 0,
   latFormatted: "40°38'28.7\" N",
   lonFormatted: "73°46'41.2\" W",

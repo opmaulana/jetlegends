@@ -3,7 +3,8 @@ import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
 import { StuntDetector } from "../aircraft/StuntDetector";
-import { createScreenPoint, ndcToPercent, projectDirection } from "./ScreenProjection";
+import { createScreenPoint, projectDirection } from "./ScreenProjection";
+import { publishFlightPathMarker } from "./HudMarkerChannel";
 import { ManeuverObserver, type ManeuverSource } from "../aircraft/ManeuverState";
 import { ManeuverCameraDirector } from "./ManeuverCameraDirector";
 import { gearLayoutFor, gearRestHeight } from "../aircraft/GearGeometry";
@@ -292,13 +293,20 @@ export class Game {
    */
   private trackRate = 0;
   private lastTrackHeading: number | null = null;
-  /** Reused HUD fragment, so the per-frame publish allocates one small object. */
+  /**
+   * Reused HUD fragment, so the periodic publish allocates one small object.
+   *
+   * Position and visibility are deliberately *not* here any more — they moved
+   * to `HudMarkerChannel`, which drives them every rendered frame. What is left
+   * is the divergence angle, which is a number on a caption and is perfectly
+   * well served at HUD rate.
+   */
   private readonly hudFlightPath = {
-    fpmLeft: 50,
-    fpmTop: 50,
-    fpmVisible: false,
     fpmDivergence: 0
   };
+  /** Viewport in CSS pixels, cached by `onResize`; see `publishFlightPathMarker`. */
+  private hudViewportWidth = 1;
+  private hudViewportHeight = 1;
   private supersonicLatched = false;
   private shockwaveCooldown = 0;
   private airport: AirportBuilder;
@@ -1662,7 +1670,44 @@ export class Game {
     this.sceneManager.resize(size.x, size.y);
     this.hangar.resize(size.x, size.y);
     this.pipeline.resize(size.x, size.y);
+    // The HUD lives in CSS pixels, and the drawing buffer above does not: the
+    // adaptive quality manager scales it under load. Cached here rather than
+    // read per frame, because `clientWidth` is a layout read and the marker
+    // path writes styles — alternating the two every frame is how a cheap
+    // update turns into a forced synchronous reflow.
+    const canvas = this.renderer.renderer.domElement;
+    this.hudViewportWidth = canvas.clientWidth || window.innerWidth;
+    this.hudViewportHeight = canvas.clientHeight || window.innerHeight;
   };
+
+  /**
+   * Project the velocity vector and drive the flight path marker directly.
+   *
+   * Runs every *rendered* frame, unlike the rest of the HUD. The camera pose is
+   * already final by the time this is called, so the marker lands on the same
+   * frame it describes rather than on the one after it.
+   */
+  private publishFlightPathMarker(): void {
+    const velocity = this.player.state.velocity;
+    if (!(velocity.lengthSq() > 4)) {
+      publishFlightPathMarker(0, 0, false);
+      return;
+    }
+    projectDirection(velocity, this.sceneManager.camera, this.flightPathPoint);
+    // Off the edge of the frame it is not information, it is a symbol stuck to
+    // the bezel. The visibility flag also covers "behind the camera", where the
+    // projection is mathematically valid and completely wrong to draw.
+    const visible = this.flightPathPoint.visible
+      && Math.abs(this.flightPathPoint.x) < 0.97
+      && Math.abs(this.flightPathPoint.y) < 0.97;
+    // NDC runs −1..1 across the full viewport, and its Y is up while the
+    // screen's is down.
+    publishFlightPathMarker(
+      this.flightPathPoint.x * this.hudViewportWidth * 0.5,
+      -this.flightPathPoint.y * this.hudViewportHeight * 0.5,
+      visible
+    );
+  }
 
   /**
    * Render-local Y of the terrain surface directly beneath the aircraft.
@@ -1925,6 +1970,11 @@ export class Game {
       this.publishHud(this.hudTimer);
       this.hudTimer = 0;
     }
+    // …and the one symbol that must not wait for that timer. Every rendered
+    // frame, straight at the DOM node, no React reconciliation. See
+    // `HudMarkerChannel` for why the flight path marker is the exception and
+    // why the rest of the HUD is emphatically not.
+    this.publishFlightPathMarker();
 
     // Cesium draws first, underneath: it owns the world and the sky. The
     // Three.js pass then composites the aircraft and effects over it.
@@ -2977,29 +3027,15 @@ export class Game {
     }
 
     // ── Flight path marker ───────────────────────────────────────────────────
-    // Where the aircraft is *going*, projected into the view from the
-    // authoritative velocity vector. The camera is used only as a projection —
-    // it decides where the marker lands on screen and nothing else. Nothing
-    // here reads the camera's look angles, and nothing here can move the
-    // aircraft. See `ScreenProjection`.
+    // Only the *divergence* is published here. Where the marker is drawn goes
+    // out every rendered frame through `publishFlightPathMarker`, because a
+    // symbol pinned to a place in the world cannot be updated on a wall-clock
+    // timer without beating against the frame rate. The angle between the nose
+    // and the flight path is a number on a caption, and 12.5 Hz is plenty.
     const velocity = this.player.state.velocity;
-    if (velocity.lengthSq() > 4) {
-      projectDirection(velocity, this.sceneManager.camera, this.flightPathPoint);
-      const placement = ndcToPercent(this.flightPathPoint);
-      this.hudFlightPath.fpmLeft = placement.left;
-      this.hudFlightPath.fpmTop = placement.top;
-      // Off the edge of the frame it is not information, it is a symbol stuck
-      // to the bezel. The angle test also covers "behind the camera", where the
-      // projection is mathematically valid and completely wrong to draw.
-      this.hudFlightPath.fpmVisible = this.flightPathPoint.visible
-        && Math.abs(this.flightPathPoint.x) < 0.97
-        && Math.abs(this.flightPathPoint.y) < 0.97;
-      this.hudFlightPath.fpmDivergence =
-        this.maneuverObserver.state.flightPathDivergence * toDegrees;
-    } else {
-      this.hudFlightPath.fpmVisible = false;
-      this.hudFlightPath.fpmDivergence = 0;
-    }
+    this.hudFlightPath.fpmDivergence = velocity.lengthSq() > 4
+      ? this.maneuverObserver.state.flightPathDivergence * toDegrees
+      : 0;
 
     store.updateHud({
       ...this.hudFlightPath,

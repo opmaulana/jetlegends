@@ -212,6 +212,34 @@ export class CameraController {
   private readonly desiredPosition = new THREE.Vector3();
   private readonly lookTarget = new THREE.Vector3();
   private readonly smoothedLook = new THREE.Vector3();
+  /**
+   * The aim point expressed *relative to the aircraft*, raw and smoothed.
+   *
+   * This pair is the whole reason the shot is steady under an irregular frame
+   * time, and the reasoning is the same one that made `smoothedOffset` operate
+   * on the offset rather than on the world position — it simply had not been
+   * applied to the aim.
+   *
+   * A first-order filter tracking a *moving* target settles to a lag, and the
+   * discrete lag is a function of the step: `v/k − v·dt/2` to first order. So
+   * with a world-space aim point riding along at 240 m/s and a frame time that
+   * wobbles by a couple of milliseconds — which every real display does — the
+   * aim slid fore and aft along the flight path by centimetres *every frame*.
+   * The camera sits above and behind that point, so a change in aim range tilts
+   * the boresight, and the result was a 1.3 px alternating jitter with the
+   * aircraft flying perfectly smoothly and the camera's relative position
+   * measuring exactly zero movement.
+   *
+   * Filtering the aim in the aircraft's own frame removes the moving target
+   * entirely: translation contributes nothing however fast the aeroplane is
+   * going, and what remains to ease is only the framing swinging around as the
+   * airframe rotates — which is the part that should ease. Both the camera's
+   * position and its aim are then aircraft-relative quantities, so the vector
+   * between them cannot depend on how far the aeroplane moved this frame.
+   */
+  private readonly lookOffset = new THREE.Vector3();
+  private readonly smoothedLookOffset = new THREE.Vector3();
+  private lookOffsetInitialised = false;
   private readonly offset = new THREE.Vector3();
   private readonly targetQuaternion = new THREE.Quaternion();
   private readonly tmp = new THREE.Vector3();
@@ -436,6 +464,8 @@ export class CameraController {
       .addScaledVector(aircraft.forwardVector, -CHASE_DISTANCE_SPANS * size * this.zoom);
     this.camera.position.y += CHASE_HEIGHT_SPANS * size;
     this.smoothedLook.copy(aircraft.position);
+    this.smoothedLookOffset.set(0, 0, 0);
+    this.lookOffsetInitialised = false;
     this.positionVelocity.set(0, 0, 0);
     // Let the next frame seat the chase offset from scratch rather than
     // easing across from wherever the previous flight left it.
@@ -479,6 +509,10 @@ export class CameraController {
     // and the camera would swing round the aircraft on the next frame.
     this.smoothedOffset.applyQuaternion(rotation);
     this.offsetVelocity.applyQuaternion(rotation);
+    // The aim is an offset in the render frame for exactly the same reason, and
+    // it is the one the eye notices: left unrotated the camera would look off
+    // into empty sky for a frame after every rebase.
+    this.smoothedLookOffset.applyQuaternion(rotation);
     if (this.frameInitialised) this.frameQuaternion.premultiply(rotation).normalize();
     // The rate ceiling compares against last frame's attitude, which was
     // expressed in the old tangent frame; carrying it over unrotated would read
@@ -686,6 +720,29 @@ export class CameraController {
     }
   }
 
+  /**
+   * Ease this frame's `lookTarget` into `smoothedLook`, in the aircraft's frame.
+   *
+   * The single place any mode is allowed to arrive at an aim point, so there is
+   * exactly one filter between "where the shot wants to look" and "where the
+   * camera looks" — see `lookOffset` for why that filter must not operate in
+   * world space. `rate` of zero, or a first call, seats the aim immediately.
+   */
+  private composeLook(
+    aircraftPosition: THREE.Vector3,
+    rate: number,
+    dt: number
+  ): void {
+    this.lookOffset.subVectors(this.lookTarget, aircraftPosition);
+    if (!this.lookOffsetInitialised || !(rate > 0) || !(dt > 0)) {
+      this.smoothedLookOffset.copy(this.lookOffset);
+      this.lookOffsetInitialised = true;
+    } else {
+      this.smoothedLookOffset.lerp(this.lookOffset, approachFactor(rate, dt));
+    }
+    this.smoothedLook.copy(aircraftPosition).add(this.smoothedLookOffset);
+  }
+
   private updateChase(
     aircraft: Aircraft,
     dt: number,
@@ -877,6 +934,54 @@ export class CameraController {
     }
     this.camera.position.copy(aircraft.position).add(this.smoothedOffset);
 
+    // ── The aim, composed before the up vector ──────────────────────────────
+    // Order matters, and it did not used to be this one. The aim was built at
+    // the very end, after the pole guard had already tested the *previous*
+    // frame's aim against *this* frame's camera position — two quantities from
+    // different instants, differing by however far the aeroplane had moved. The
+    // three raw channels (where the camera stands, where it looks, which way is
+    // up) are now resolved into a single stabilised composition target, in that
+    // order, and only then turned into an orientation.
+    //
+    // Look slightly ahead of the aircraft so it sits low in frame with the
+    // world it's flying into visible above it — but aim at the aeroplane itself
+    // once the view has been swung away, otherwise orbiting round the nose
+    // points the camera off into empty sky.
+    const lead = freeLookActive ? 0 : (0.92 + maneuver.turnLead) * size;
+    this.lookTarget
+      .copy(aircraft.position)
+      .addScaledVector(this.frameForward, lead);
+    // ── The high-alpha shot ─────────────────────────────────────────────────
+    // Lead the *velocity* vector as well as the nose. In ordinary flight the two
+    // point the same way and this changes nothing; at 60° alpha they are most of
+    // a right angle apart, and aiming between them is what puts the nose and the
+    // flight path in the same frame — which is the entire visual content of a
+    // Cobra or a post-stall reversal.
+    if (!freeLookActive && this.hasVelocityDirection && maneuver.velocityLead > 0.001) {
+      this.lookTarget.addScaledVector(this.velocityDirection, maneuver.velocityLead * size);
+    }
+    // At altitude, reveal a little more of the ground and curved horizon below
+    // the jet. The old fixed upward bias could leave a climb framed against
+    // featureless sky, making a real increase in altitude look visually capped.
+    if (!freeLookActive) {
+      const altitudeReveal = THREE.MathUtils.smoothstep(altitudeAGL, 2_500, 45_000);
+      this.lookTarget.y += THREE.MathUtils.lerp(0.12, -0.24, altitudeReveal) * size;
+    }
+    // Touchpad/mouse look is a camera orbit, never an aircraft translation. Aim
+    // directly at the aircraft during the gesture and afterwards so the jet
+    // stays locked to the same screen position instead of drifting while a
+    // delayed look spring catches up.
+    //
+    // No lag clamp on the aim point. It existed to stop the look target trailing
+    // too far during a fast rotation, but a clamp that engages every frame *is* a
+    // hard correction every frame — judder layered on top of the rotation it was
+    // meant to contain. The filter is bounded on its own and it settles instead
+    // of being snatched.
+    const lookRate = freeLookActive
+      ? 0
+      : (stableRide ? (cinematic ? 4.5 : 10) : (cinematic ? 6 : 14)) * positionBoost;
+    this.composeLook(aircraft.position, lookRate, dt);
+
     // ── Horizon ─────────────────────────────────────────────────────────────
     // A fraction of the aircraft's roll, damped on its own timebase. Zero and
     // the roll is invisible; one and the world spins. This is the number that
@@ -939,47 +1044,6 @@ export class CameraController {
       }
     }
     this.camera.up.copy(this.cameraUp);
-
-    // Look slightly ahead of the aircraft so it sits low in frame with the
-    // world it's flying into visible above it — but aim at the aeroplane itself
-    // once the view has been swung away, otherwise orbiting round the nose
-    // points the camera off into empty sky.
-    const lead = freeLookActive ? 0 : (0.92 + maneuver.turnLead) * size;
-    this.lookTarget
-      .copy(aircraft.position)
-      .addScaledVector(this.frameForward, lead);
-    // ── The high-alpha shot ─────────────────────────────────────────────────
-    // Lead the *velocity* vector as well as the nose. In ordinary flight the two
-    // point the same way and this changes nothing; at 60° alpha they are most of
-    // a right angle apart, and aiming between them is what puts the nose and the
-    // flight path in the same frame — which is the entire visual content of a
-    // Cobra or a post-stall reversal.
-    if (!freeLookActive && this.hasVelocityDirection && maneuver.velocityLead > 0.001) {
-      this.lookTarget.addScaledVector(this.velocityDirection, maneuver.velocityLead * size);
-    }
-    // At altitude, reveal a little more of the ground and curved horizon below
-    // the jet. The old fixed upward bias could leave a climb framed against
-    // featureless sky, making a real increase in altitude look visually capped.
-    if (!freeLookActive) {
-      const altitudeReveal = THREE.MathUtils.smoothstep(altitudeAGL, 2_500, 45_000);
-      this.lookTarget.y += THREE.MathUtils.lerp(0.12, -0.24, altitudeReveal) * size;
-    }
-
-    if (freeLookActive) {
-      // Touchpad/mouse look is a camera orbit, never an aircraft translation.
-      // Aim directly at the aircraft during the gesture and afterwards so the
-      // jet stays locked to the same screen position instead of drifting while
-      // a delayed look spring catches up.
-      this.smoothedLook.copy(this.lookTarget);
-    } else {
-      const lookRate = stableRide ? (cinematic ? 4.5 : 10) : (cinematic ? 6 : 14);
-      this.smoothedLook.lerp(this.lookTarget, approachFactor(lookRate * positionBoost, dt));
-    }
-    // No lag clamp on the aim point. It existed to stop the look target trailing
-    // too far during a fast rotation, but a clamp that engages every frame *is* a
-    // hard correction every frame — judder layered on top of the rotation it was
-    // meant to contain. The spring above is critically damped and bounded, so
-    // the trail is finite on its own and it settles instead of being snatched.
     this.camera.lookAt(this.smoothedLook);
   }
 
@@ -1132,7 +1196,10 @@ export class CameraController {
     if (!freeLookActive) {
       this.lookTarget.y += THREE.MathUtils.lerp(0.15, -0.2, altitudeReveal) * size;
     }
-    this.smoothedLook.lerp(this.lookTarget, approachFactor(freeLookActive ? 8 : 3, dt));
+    // Aircraft-relative, for the reason set out on `lookOffset`: Zen's aim rate
+    // is the slowest in the class, so a world-space filter here trailed furthest
+    // and modulated hardest with the frame time.
+    this.composeLook(aircraft.position, freeLookActive ? 8 : 3, dt);
     this.camera.lookAt(this.smoothedLook);
   }
 
@@ -1158,7 +1225,10 @@ export class CameraController {
     this.camera.up.set(0, 1, 0);
     // Orbit view must rotate the camera around a screen-locked aircraft. A
     // smoothed target made the aircraft slide and then snap back to centre.
-    this.smoothedLook.copy(aircraft.position);
+    this.lookTarget.copy(aircraft.position);
+    // Through the same path as every other mode, at rate zero, so the shared aim
+    // state is never left holding a value from whichever mode ran last.
+    this.composeLook(aircraft.position, 0, dt);
     this.camera.lookAt(this.smoothedLook);
   }
 }

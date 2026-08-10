@@ -72,6 +72,15 @@ export function createScreenPoint(): ScreenPoint {
 const scratchDirection = new THREE.Vector3();
 const scratchCameraForward = new THREE.Vector3();
 const scratchLocal = new THREE.Vector3();
+const scratchPoint = new THREE.Vector3();
+/**
+ * Reused inverse of the camera's rotation.
+ *
+ * `camera.quaternion.clone().invert()` per call allocated a quaternion on a
+ * path that runs for several symbols every rendered frame, and the whole point
+ * of the `out` parameter is that this file allocates nothing.
+ */
+const scratchInverse = new THREE.Quaternion();
 
 /**
  * Project a world-space *direction* into the view.
@@ -110,9 +119,8 @@ export function projectDirection(
   out.angle = Math.acos(alignment);
 
   // Into camera space, where "in front" is simply a negative z.
-  scratchLocal
-    .copy(scratchDirection)
-    .applyQuaternion(camera.quaternion.clone().invert());
+  scratchInverse.copy(camera.quaternion).invert();
+  scratchLocal.copy(scratchDirection).applyQuaternion(scratchInverse);
   if (scratchLocal.z >= -1e-6) {
     // Behind, or exactly side-on. Project it anyway so a caller drawing an
     // off-screen cue has a direction to point at, but say plainly that it is not
@@ -129,6 +137,55 @@ export function projectDirection(
   scratchDirection.project(camera);
   out.x = scratchDirection.x;
   out.y = scratchDirection.y;
+  return out;
+}
+
+/**
+ * Project a world-space *point* into the view.
+ *
+ * The companion to `projectDirection`, and the difference is not cosmetic: a
+ * direction is at infinity and its screen position depends only on the camera's
+ * rotation, while a point at a finite range moves on screen when the camera
+ * *translates* as well. That distinction is exactly what makes this the right
+ * instrument for asking "is the aeroplane sitting still in frame?" — the answer
+ * has to include the camera's positional wobble, which a direction cannot see.
+ *
+ * @param out Reused between frames — this path allocates nothing.
+ */
+export function projectPoint(
+  point: THREE.Vector3,
+  camera: THREE.Camera,
+  out: ScreenPoint = createScreenPoint()
+): ScreenPoint {
+  camera.updateMatrixWorld();
+
+  scratchPoint.subVectors(point, camera.position);
+  const distanceSq = scratchPoint.lengthSq();
+  if (!(distanceSq > 1e-12)) {
+    // The camera is inside the thing it is looking at. Dead centre is the only
+    // defensible answer, and it is emphatically not visible.
+    out.x = 0;
+    out.y = 0;
+    out.visible = false;
+    out.angle = 0;
+    return out;
+  }
+
+  scratchCameraForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const alignment = THREE.MathUtils.clamp(
+    scratchPoint.dot(scratchCameraForward) / Math.sqrt(distanceSq),
+    -1,
+    1
+  );
+  out.angle = Math.acos(alignment);
+
+  scratchInverse.copy(camera.quaternion).invert();
+  scratchLocal.copy(scratchPoint).applyQuaternion(scratchInverse);
+  out.visible = scratchLocal.z < -1e-6;
+
+  scratchPoint.copy(point).project(camera);
+  out.x = scratchPoint.x;
+  out.y = scratchPoint.y;
   return out;
 }
 

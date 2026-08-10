@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useGameStore, type HudSnapshot } from "../game/store";
+import { bindFlightPathMarker } from "../game/HudMarkerChannel";
 import { WorldMiniMap } from "./WorldMiniMap";
 
 /** Compass letters every 45°, numbers in between. */
@@ -99,15 +100,24 @@ function StuntToast(): JSX.Element | null {
  * and would be an instrument that lies.
  */
 function FlightPathMarker({ hud }: { hud: HudSnapshot }): JSX.Element | null {
-  if (!hud.fpmVisible) return null;
+  // Bound for the lifetime of the HUD, and never unmounted on visibility: the
+  // channel drives this node directly and cannot write to an element React has
+  // taken away. Hiding is the channel's job, and it is a style write.
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    bindFlightPathMarker(ref.current);
+    return () => bindFlightPathMarker(null);
+  }, []);
+
   // Labelled only once the nose and the flight path have genuinely parted
   // company. Printing "2°" in cruise is noise; printing "48°" in a high-alpha
-  // pass is the whole story.
+  // pass is the whole story. This *is* React state — it changes slowly, it is
+  // a number, and it belongs on the ordinary HUD cadence.
   const diverged = hud.fpmDivergence >= 8;
   return (
     <div
+      ref={ref}
       className="fpm"
-      style={{ left: `${hud.fpmLeft}%`, top: `${hud.fpmTop}%` }}
       aria-hidden="true"
       data-diverged={diverged}
     >
