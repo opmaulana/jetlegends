@@ -13,7 +13,12 @@ import {
   simplifyMaterials,
   type TrafficDetail
 } from "./TrafficAssetLibrary";
-import { liveryFor } from "./AirlineLiveries";
+import {
+  applyLivery,
+  isolateMaterials,
+  liveryFor,
+  liveryForOperator
+} from "./AirlineLiveries";
 
 /**
  * Draws live traffic as real aircraft.
@@ -169,6 +174,12 @@ export class TrafficAircraftLayer {
         continue;
       }
 
+      // Operator colours, from the one piece of operator identity a state
+      // vector reliably carries: the callsign prefix. Unknown operators stay
+      // neutral rather than being guessed — a wrong livery is worse than none.
+      // This is a no-op when the pooled clone already wears the right scheme.
+      applyLivery(model, liveryForOperator(entity.callsign));
+
       this.pose(model, entity, this.assets[category].groundOffset, project);
       model.visible = true;
       drawn += 1;
@@ -291,9 +302,6 @@ export class TrafficAircraftLayer {
       return null;
     }
 
-    for (const object of assets.pool) {
-      if (!object.visible && !this.active.includes(object)) continue;
-    }
     // Reuse the first hidden clone, or grow the pool.
     const free = assets.pool.find((object) => !object.visible);
     if (free) {
@@ -303,6 +311,10 @@ export class TrafficAircraftLayer {
 
     const template = detail === "full" ? assets.source : assets.simplified ?? assets.source;
     const clone = template.clone(true);
+    // Before this clone is ever tinted: `clone(true)` shares materials, so an
+    // operator's colours applied to it would repaint every aircraft in the
+    // family. See `isolateMaterials`.
+    isolateMaterials(clone);
     clone.scale.setScalar(assets.scale);
     clone.userData.detail = detail;
     assets.pool.push(clone);

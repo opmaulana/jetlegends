@@ -96,18 +96,76 @@ export function liveryFor(category: TrafficCategory, model: THREE.Object3D): voi
   });
 }
 
-/** Apply an operator's colours to a posed clone. */
+/** Marks a clone as owning its materials, so the pass is done at most once. */
+const OWNS_MATERIALS = "trafficOwnsMaterials";
+/** Where a material's untinted colour is kept, so tinting stays idempotent. */
+const PRISTINE_COLOR = "trafficPristineColor";
+/** The livery currently applied to a clone, so reuse can skip or repaint. */
+const APPLIED_LIVERY = "trafficAppliedLivery";
+
+/**
+ * Give a pooled clone its own materials.
+ *
+ * `Object3D.clone(true)` copies the graph but *shares* the materials, which is
+ * normally exactly what you want — and is fatal here. Tinting a shared material
+ * repaints every aircraft in that family, so one Emirates 777 turns the whole
+ * Boeing fleet red. Each pooled clone therefore gets its own material instances
+ * once, when it is created.
+ *
+ * The untinted colour is stashed at the same time. Tinting has to be computed
+ * from that rather than from the material's current colour: `lerp` toward a
+ * target is not idempotent, so tinting an already-tinted material once per
+ * frame walks it all the way to the livery base and every aeroplane ends up a
+ * flat block of airline colour.
+ */
+export function isolateMaterials(model: THREE.Object3D): void {
+  if (model.userData[OWNS_MATERIALS]) return;
+  model.userData[OWNS_MATERIALS] = true;
+  model.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+    if (Array.isArray(mesh.material)) {
+      mesh.material = mesh.material.map((material) => cloneWithPristine(material));
+    } else {
+      mesh.material = cloneWithPristine(mesh.material);
+    }
+  });
+}
+
+function cloneWithPristine(material: THREE.Material): THREE.Material {
+  const copy = material.clone();
+  const standard = copy as THREE.MeshStandardMaterial;
+  if (standard.color) {
+    copy.userData = { ...copy.userData, [PRISTINE_COLOR]: standard.color.clone() };
+  }
+  return copy;
+}
+
+/**
+ * Apply an operator's colours to a posed clone.
+ *
+ * Idempotent and cheap to call repeatedly: it returns immediately when the
+ * clone already wears this livery, which is the common case for an aircraft
+ * that stays in view, and recomputes from the pristine colour when a pooled
+ * clone is handed to a different operator.
+ *
+ * Requires `isolateMaterials` to have been called on the clone first.
+ */
 export function applyLivery(model: THREE.Object3D, livery: Livery): void {
+  if (model.userData[APPLIED_LIVERY] === livery.name) return;
+  model.userData[APPLIED_LIVERY] = livery.name;
+  const target = new THREE.Color(livery.base);
   model.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (!mesh.isMesh) return;
     const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const material of materials) {
       const standard = material as THREE.MeshStandardMaterial;
-      if (!standard.color) continue;
+      if (!standard?.color) continue;
+      const pristine = standard.userData?.[PRISTINE_COLOR] as THREE.Color | undefined;
       // Tint rather than replace: the model's own shading detail survives, and
       // an aircraft keeps its windows, engines and gear.
-      standard.color.lerp(new THREE.Color(livery.base), 0.55);
+      standard.color.copy(pristine ?? standard.color).lerp(target, 0.55);
     }
   });
 }
