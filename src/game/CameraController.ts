@@ -107,6 +107,41 @@ export const MAX_FRAME_LAG = 0.55;
 /** Share of the aircraft's roll the camera adopts. */
 const HORIZON_ROLL_BLEND = 0.32;
 /** Natural frequency of the position spring, rad/s. */
+/**
+ * Widest the field of view may open beyond a mode's base, degrees.
+ *
+ * The camera breathes; it does not zoom. Chase sits at 60°, so this puts the
+ * whole range inside 56–74° however fast the aircraft is going and however
+ * violent the manoeuvre — a change the viewer feels as speed rather than
+ * noticing as a lens.
+ */
+const FOV_HEADROOM = 14;
+/**
+ * How quickly the field of view answers, rad/s.
+ *
+ * The slowest channel in the camera on purpose. FOV is the one thing a viewer
+ * reads as *the shot* changing rather than the aeroplane moving, so it has to
+ * arrive well behind everything else.
+ */
+const FOV_RESPONSE = 1.3;
+/**
+ * Ceiling on how fast the camera itself may rotate, rad/s (~200°/s).
+ *
+ * The aircraft may rotate at several hundred degrees a second. The camera
+ * filming it does not need to, and a shot that tries reproduces the airframe's
+ * angular velocity in the viewport — which is the difference between watching a
+ * spin and being in one.
+ *
+ * Generous enough that ordinary framing and a deliberate free-look drag never
+ * reach it, so it behaves as a backstop against extreme aircraft states rather
+ * than as lag the player can feel. Applied as a slerp toward the desired
+ * attitude, so hitting it degrades into smooth trailing rather than a clamp.
+ *
+ * Not applied in Cockpit: the pilot is strapped into the airframe, and their
+ * head genuinely does rotate with it.
+ */
+const MAX_CAMERA_ANGULAR_RATE = 3.5;
+
 const POSITION_SPRING = 12.0;
 const POSITION_SPRING_CINEMATIC = 5.5;
 
@@ -141,7 +176,6 @@ function springVector(
 export class CameraController {
   private modeIndex = 0;
   private orbitAngle = 0;
-  private shake = 0;
   /** 0..1 crossfade into the manoeuvre-law camera; see `setManeuverBlend`. */
   private maneuverBlend = 0;
   /**
@@ -157,10 +191,6 @@ export class CameraController {
   /** Where the aircraft is actually going — the high-alpha shot needs it. */
   private readonly velocityDirection = new THREE.Vector3(0, 0, 1);
   private hasVelocityDirection = false;
-  /** Elapsed seconds driving the buffet oscillator. */
-  private shakeTime = 0;
-  /** Buffet displacement currently baked into the camera, removed each frame. */
-  private readonly shakeOffset = new THREE.Vector3();
   /** Elapsed seconds driving the slow Zen cinematic camera moves. */
   private zenTime = 0;
 
@@ -186,6 +216,19 @@ export class CameraController {
   private readonly targetQuaternion = new THREE.Quaternion();
   private readonly tmp = new THREE.Vector3();
   /** Scratch for the pole guard that keeps `lookAt` defined overhead. */
+  /** Last frame's camera attitude, for the angular-rate ceiling. */
+  private readonly previousQuaternion = new THREE.Quaternion();
+  private hasPreviousQuaternion = false;
+  /** Scratch for the rate limiter; the camera path allocates nothing. */
+  private readonly desiredQuaternion = new THREE.Quaternion();
+  /**
+   * 0..1 how much of the automatic framing is in charge.
+   *
+   * Falls to zero while the player is looking around and returns slowly
+   * afterwards, so the director cannot pull the shot one way while the hand
+   * pulls it the other. See `updateChase`.
+   */
+  private directorAuthority = 1;
   private readonly viewDirection = new THREE.Vector3();
   private readonly poleUp = new THREE.Vector3();
 
@@ -297,9 +340,39 @@ export class CameraController {
     this.lookPitch = 0;
   }
 
-  /** Add a camera shake impulse (0..1), used for buffet and hard landings. */
+  /**
+   * Retained as a no-op. The camera does not shake — at all, ever.
+   *
+   * ## Why there is no shake channel any more
+   *
+   * There used to be one: an impulse accumulator, a multi-sine oscillator and a
+   * displacement added straight to `camera.position` every frame, fed by
+   * airframe separation, load factor, turbulence, sonic booms and crashes. It
+   * was carefully built — time-coherent rather than per-frame random, held under
+   * 5 Hz so it did not alias at 30 fps — and it was the wrong feature.
+   *
+   * Vibrating the viewport does not make a manoeuvre feel violent; it makes it
+   * *unreadable*, and it hides the one thing worth watching. A 200°/s roll
+   * filmed by a stabilised rig looks far more dramatic than the same roll seen
+   * through a camera that is shaking about it, because the aircraft's own motion
+   * is the drama and the camera's job is to let you see it.
+   *
+   * The division of labour now:
+   *
+   * ```
+   *   PHYSICS VIOLENCE       the aircraft
+   *   AERODYNAMIC VIOLENCE   sound, and later haptics
+   *   VISUAL DRAMA           framing, FOV, horizon, the airframe's own motion
+   *   CAMERA VIBRATION       zero
+   * ```
+   *
+   * Kept as a no-op rather than deleted because the crash and shock-wave paths
+   * call it, and a silent no-op is clearer than threading a removal through
+   * unrelated event code. It is deliberately impossible to re-enable by passing
+   * a bigger number.
+   */
   addShake(amount: number): void {
-    this.shake = Math.min(1, this.shake + amount);
+    void amount;
   }
 
   /**
@@ -313,8 +386,9 @@ export class CameraController {
    * reaches are not a little higher — they are several times higher. Every
    * adaptive term in `updateChase` saturates well before the aircraft does, and
    * past saturation the camera stops adapting while the airframe keeps
-   * accelerating. That is the shake: not noise, but a shot still trying to
-   * convoy with an aeroplane that has left its tracking envelope.
+   * accelerating. That is where the instability came from: not noise, but a
+   * shot still trying to convoy with an aeroplane that has left its tracking
+   * envelope.
    *
    * The compensation below is *presentational only*. Nothing here touches the
    * flight model, and the aircraft flies exactly the same manoeuvre whether the
@@ -345,10 +419,8 @@ export class CameraController {
     this.hasVelocityDirection = true;
   }
 
-  /** Remove residual buffet/crash impulses before a stabilized camera ride. */
-  clearShake(): void {
-    this.shake = 0;
-  }
+  /** No-op: there are no impulses to clear. See `addShake`. */
+  clearShake(): void {}
 
   /**
    * Place the camera at its ideal spot immediately, with no easing. Called when
@@ -373,6 +445,8 @@ export class CameraController {
     this.inertiaSpring.reset(0);
     this.frameInitialised = false;
     this.frameLag = 0;
+    this.hasPreviousQuaternion = false;
+    this.directorAuthority = 1;
     this.zenTime = 0;
     this.hasVelocityDirection = false;
     this.stableForward.set(0, 0, 0);
@@ -406,6 +480,10 @@ export class CameraController {
     this.smoothedOffset.applyQuaternion(rotation);
     this.offsetVelocity.applyQuaternion(rotation);
     if (this.frameInitialised) this.frameQuaternion.premultiply(rotation).normalize();
+    // The rate ceiling compares against last frame's attitude, which was
+    // expressed in the old tangent frame; carrying it over unrotated would read
+    // as a huge one-frame rotation and throttle the camera for a moment.
+    if (this.hasPreviousQuaternion) this.previousQuaternion.premultiply(rotation).normalize();
     this.cameraUp.applyQuaternion(rotation).normalize();
     // Directions in the render frame turn with it. Left behind, the world
     // stabilisation reference would point somewhere else entirely and the shot
@@ -428,28 +506,6 @@ export class CameraController {
     // sanitises its own state, but the camera must never trust it blindly.
     if (!Number.isFinite(aircraft.position.lengthSq())) return;
 
-    // Take last frame's buffet back out before anything reads the camera.
-    // Buffet is a presentation offset, not a change of where the camera is: if
-    // it stays baked into `camera.position` the position spring sees it as
-    // real error next frame, generates velocity to correct it, and the two
-    // fight each other. That feedback loop — not the noise itself — was most
-    // of the violence, and it made a single frame's step as large at 120 fps
-    // as at 30.
-    this.camera.position.sub(this.shakeOffset);
-    this.shakeOffset.set(0, 0, 0);
-    this.shake = stableRide ? 0 : Math.max(0, this.shake - dt * 1.6);
-    // ── No continuous buffet ────────────────────────────────────────────────
-    // The manoeuvre director used to hold a shake floor derived from measured
-    // separation and load, so a high-alpha pass or a hard turn shook the camera
-    // for as long as it lasted. That is a *sustained* positional noise source
-    // sitting on top of a shot that is already working hard to track a rotating
-    // aeroplane, and together they are what reads as the render juddering.
-    //
-    // Airframe buffet is information, but the camera is the wrong instrument for
-    // it — the HUD's alpha readout and the FPM diverging from the nose both say
-    // it without degrading the image. Impulses from discrete *events* (a hard
-    // arrival) still shake, because a one-off jolt is not a tracking artefact.
-    void stableRide;
 
     const state = aircraft.state as Aircraft["state"] | undefined;
     const speed = state?.airspeed ?? 0;
@@ -470,14 +526,27 @@ export class CameraController {
     // The cockpit is welded to the airframe and is deliberately excluded from
     // every cinematic term: pointing the pilot's own view away from the nose
     // because a manoeuvre was detected is not a camera decision, it is a lie.
+    // ── One desired field of view, one response ─────────────────────────────
+    // Every contribution — speed, and the manoeuvre director's own offset — is
+    // summed into a single target and then clamped into a stated band before it
+    // reaches a single critically damped spring. Nothing else in the class may
+    // touch `camera.fov`.
+    //
+    // Several systems each nudging the FOV on their own timescale is how a
+    // camera ends up pumping: two slow terms moving in opposite directions read
+    // as breathing that never settles. One target cannot do that.
     const targetFov = this.mode === "Cockpit"
       ? baseFov
-      : baseFov + speedStretch + this.maneuverCamera.fovOffset;
+      : THREE.MathUtils.clamp(
+        baseFov + speedStretch + this.maneuverCamera.fovOffset,
+        baseFov - 4,
+        baseFov + FOV_HEADROOM
+      );
     // Slow on purpose. Field of view is the one channel a viewer reads as the
     // *shot* changing rather than the aircraft moving, so it has to arrive
     // well behind the throttle — a FOV that tracks reheat closely pumps the
     // frame on every burner transient.
-    this.camera.fov = this.fovSpring.step(targetFov, 2.1, dt);
+    this.camera.fov = this.fovSpring.step(targetFov, FOV_RESPONSE, dt);
     this.camera.updateProjectionMatrix();
 
     // Under load the camera settles back into the shot, the way a chase aircraft
@@ -511,32 +580,48 @@ export class CameraController {
       );
     }
 
-    // ── Buffet ────────────────────────────────────────────────────────────────
-    // Time-coherent, not per-frame random. Fresh `Math.random()` every frame is
-    // white noise sampled at the frame rate: it looks like digital jitter
-    // rather than airframe buffet, and it is twice as busy at 120 fps as at 60
-    // for the same turbulence. Summed sine pairs at incommensurate frequencies
-    // read as a physical shudder, are identical at any frame rate, and stay
-    // deterministic for tests.
-    //
-    // Every frequency is held under ~5 Hz, which is both what airframe buffet
-    // actually feels like and what a 30 fps client can still sample without
-    // aliasing. Above the Nyquist limit the shake would once again be a
-    // different effect at every frame rate, which is the bug being fixed.
-    this.shakeTime += dt;
-    if (!stableRide && this.shake > 0.001) {
-      const magnitude = this.shake * this.shake * 2.1;
-      const t = this.shakeTime;
-      this.shakeOffset.set(
-        (Math.sin(t * 17.3) * 0.6 + Math.sin(t * 29.1) * 0.4) * magnitude,
-        (Math.sin(t * 19.7 + 1.7) * 0.6 + Math.sin(t * 33.4 + 0.4) * 0.4) * magnitude,
-        (Math.sin(t * 15.1 + 3.1) * 0.5 + Math.sin(t * 26.3 + 2.2) * 0.3) * magnitude
-      );
-      this.camera.position.add(this.shakeOffset);
+    // No buffet block here, and none anywhere else: see `addShake`. The camera
+    // is a stabilised rig, so the only things that move it are composition
+    // decisions, each of them critically damped and measured in seconds.
+
+    this.keepAboveGround(groundElevation);
+    this.limitAngularRate(dt);
+  }
+
+  /**
+   * Hold the camera's own rotation below a cinematic ceiling.
+   *
+   * The last thing that happens each frame, so it bounds whatever every mode
+   * above decided rather than being something they each have to respect. A
+   * fighter can rotate at several hundred degrees a second; reproducing that in
+   * the viewport is the difference between watching a spin and being in one.
+   *
+   * A slerp rather than a clamp: at the limit the camera trails the attitude it
+   * wanted and keeps closing on it, so the ceiling degrades into smooth lag
+   * instead of a per-frame correction. Cockpit is exempt — the pilot is bolted
+   * to the airframe and their head really does go round with it.
+   */
+  private limitAngularRate(dt: number): void {
+    if (!(dt > 0) || this.mode === "Cockpit") {
+      this.previousQuaternion.copy(this.camera.quaternion);
+      this.hasPreviousQuaternion = true;
+      return;
+    }
+    if (!this.hasPreviousQuaternion) {
+      this.previousQuaternion.copy(this.camera.quaternion);
+      this.hasPreviousQuaternion = true;
+      return;
     }
 
-    // After the buffet, so a jolt can never punch the camera through terrain.
-    this.keepAboveGround(groundElevation);
+    this.desiredQuaternion.copy(this.camera.quaternion);
+    const travelled = this.previousQuaternion.angleTo(this.desiredQuaternion);
+    const allowed = MAX_CAMERA_ANGULAR_RATE * dt;
+    if (travelled > allowed && travelled > 1e-6) {
+      this.camera.quaternion
+        .copy(this.previousQuaternion)
+        .slerp(this.desiredQuaternion, allowed / travelled);
+    }
+    this.previousQuaternion.copy(this.camera.quaternion);
   }
 
   /**
@@ -703,7 +788,7 @@ export class CameraController {
     // is the near-fixed world direction and the aeroplane rotates in frame.
     this.framingForward
       .copy(this.frameForward)
-      .lerp(this.stableForward, maneuver.worldStabilisation);
+      .lerp(this.stableForward, maneuver.worldStabilisation * this.directorAuthority);
     if (this.framingForward.lengthSq() < 1e-6) this.framingForward.copy(this.frameForward);
     this.framingForward.normalize();
 
@@ -725,16 +810,34 @@ export class CameraController {
     const side = cinematic ? 0.34 * size : 0;
     const freeLookActive = Math.abs(this.lookYaw) > 1e-5 || Math.abs(this.lookPitch) > 1e-5;
 
+    // ── The player's view wins ──────────────────────────────────────────────
+    // While the player is looking around, the automatic framing stands down.
+    // Not because it is wrong, but because two things moving the same shot in
+    // different directions is micro-oscillation the player cannot diagnose:
+    // they drag left, the director's lateral offset or world stabilisation
+    // eases right, and the view hunts.
+    //
+    // The lead terms were already suppressed. This extends it to every framing
+    // channel that can fight a deliberate look — where the camera stands, and
+    // how much of the horizon it keeps.
+    //
+    // Faded rather than switched, and reacquired far more slowly than it is
+    // given up: letting go of the look must not snap the shot home.
+    const authorityTarget = freeLookActive ? 0 : 1;
+    this.directorAuthority += (authorityTarget - this.directorAuthority)
+      * approachFactor(freeLookActive ? 4 : 0.5, dt);
+    const authority = this.directorAuthority;
+
     // Build the chase offset from the *lagged* frame, then swing it around the
     // aircraft by the free-look angles. Rotating the offset rather than the
     // camera keeps the aeroplane in frame while the view orbits it.
     this.offset
       .copy(this.framingForward)
       .multiplyScalar(-distance)
-      .addScaledVector(this.frameRight, side + maneuver.lateralOffset * size);
+      .addScaledVector(this.frameRight, side + maneuver.lateralOffset * size * authority);
     // Lift along world up, not the airframe's, so the camera doesn't rise and
     // fall through the aircraft as it rolls.
-    this.offset.y += height + maneuver.verticalOffset * size;
+    this.offset.y += height + maneuver.verticalOffset * size * authority;
     this.applyLook(this.offset);
 
     // ── The camera rides the aircraft; only the framing eases ───────────────
@@ -794,7 +897,7 @@ export class CameraController {
         // The director's own reading of how much of the roll is worth carrying,
         // derived from the measured rate and from any departure under way.
         * maneuver.rollFollow
-        * (1 - maneuver.worldStabilisation * 0.85);
+        * (1 - maneuver.worldStabilisation * this.directorAuthority * 0.85);
     this.tmp.copy(WORLD_UP).lerp(this.frameUp, rollBlend);
     if (this.tmp.lengthSq() < 1e-6) this.tmp.copy(WORLD_UP);
     this.cameraUp.lerp(this.tmp.normalize(), approachFactor(6, dt)).normalize();

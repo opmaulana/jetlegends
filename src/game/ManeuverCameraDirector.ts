@@ -73,8 +73,6 @@ export interface ManeuverCameraState {
   trackRateScale: number;
   /** Multiplier on the allowed attitude lag. */
   lagScale: number;
-  /** 0..1 buffet the camera should add, from measured airframe state. */
-  buffet: number;
 }
 
 export function createManeuverCameraState(): ManeuverCameraState {
@@ -88,8 +86,7 @@ export function createManeuverCameraState(): ManeuverCameraState {
     worldStabilisation: 0,
     rollFollow: 1,
     trackRateScale: 1,
-    lagScale: 1,
-    buffet: 0
+    lagScale: 1
   };
 }
 
@@ -243,13 +240,17 @@ export class ManeuverCameraDirector {
     target.distanceScale += stopped * 0.5 * room;
     target.worldStabilisation = Math.max(target.worldStabilisation, stopped * 0.6);
 
-    // ── Buffet ───────────────────────────────────────────────────────────
-    // From separated flow and load, both measured. Restrained during a genuine
-    // departure: a shot that is already hard to read does not need shaking.
-    target.buffet =
-      THREE.MathUtils.smoothstep(snapshot.separation, 0.2, 0.8) * 0.6
-      * (1 - 0.6 * snapshot.spinSeverity)
-      + THREE.MathUtils.smoothstep(snapshot.loadFactor, 6, 9) * 0.35;
+    // There is deliberately no buffet term here.
+    //
+    // This director used to derive one from separated flow and load factor and
+    // hand it to the camera as vibration. That answered the wrong question:
+    // this class decides *how a manoeuvre should be filmed*, not how violently
+    // the viewer should be shaken. Every output below is a composition
+    // decision — where to stand, how wide to be, how much horizon to keep — and
+    // the airframe's own motion supplies the drama.
+    //
+    // Aerodynamic buffet is still real and still worth communicating; sound and
+    // (later) haptics are where it belongs. See `CameraController.addShake`.
 
     // ── Terrain has the final word ───────────────────────────────────────
     // Applied last and to the finished numbers, so no manoeuvre term above can
@@ -265,7 +266,12 @@ export class ManeuverCameraDirector {
 
     // Bounds, so no combination of severities can produce an absurd shot.
     target.distanceScale = THREE.MathUtils.clamp(target.distanceScale, 0.8, 2.6);
-    target.fovOffset = THREE.MathUtils.clamp(target.fovOffset, -5, 26);
+    // Bounded to a few degrees, not twenty-six. The camera should *breathe*, not
+    // zoom: a large FOV swing is read as the shot changing rather than the
+    // aeroplane manoeuvring, and combined with the speed term it could put the
+    // total range past 30°. See `CameraController` for the single band it all
+    // has to land inside.
+    target.fovOffset = THREE.MathUtils.clamp(target.fovOffset, -3, 9);
     target.lateralOffset = THREE.MathUtils.clamp(target.lateralOffset, -1.2, 1.2);
     target.verticalOffset = THREE.MathUtils.clamp(target.verticalOffset, -0.8, 0.9);
     target.velocityLead = THREE.MathUtils.clamp(target.velocityLead, 0, 2.4);
@@ -274,7 +280,6 @@ export class ManeuverCameraDirector {
     target.rollFollow = THREE.MathUtils.clamp(target.rollFollow, 0, 1);
     target.trackRateScale = THREE.MathUtils.clamp(target.trackRateScale, 0.2, 1.4);
     target.lagScale = THREE.MathUtils.clamp(target.lagScale, 1, 3.2);
-    target.buffet = THREE.MathUtils.clamp(target.buffet, 0, 1);
 
     this.blend(dt);
     return this.smoothed;

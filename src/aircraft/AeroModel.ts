@@ -185,6 +185,25 @@ export interface AirframeModel {
   cyBeta: number;
   /** Stall speed in the landing configuration, m/s — drives Vr and approach. */
   stallSpeed: number;
+  /**
+   * Design limit load factor, g — what the airframe carries indefinitely.
+   *
+   * The F-22 is a +9.0 / −3.0 g aeroplane, and its real flight control system
+   * limits to exactly that. This is *not* a control-law setting: it is a
+   * property of the structure, and it is what Direct Law runs into once the
+   * computer stops holding the pilot back.
+   */
+  limitLoad: number;
+  /**
+   * Ultimate load factor, g — where the structure actually fails.
+   *
+   * Aerospace convention is 1.5 × limit load, so 13.5 g for this airframe.
+   * Between the two the aircraft survives but is permanently deformed; past it
+   * it comes apart. The margin is not a safety cushion the pilot may spend
+   * freely — it exists so that a limit-load case with manufacturing tolerance
+   * and fatigue still holds.
+   */
+  ultimateLoad: number;
 }
 
 /** Sea-level density, for sizing the wing against the quoted stall speed. */
@@ -376,7 +395,11 @@ export function buildAirframe(spec: AircraftSpec): AirframeModel {
     cnAileron: -0.018,
 
     cyBeta: -0.72,
-    stallSpeed
+    stallSpeed,
+    // Fighters are built to +9 g; a swept-wing type of the previous generation
+    // to around 7.5; transports and airliners to 2.5–4.4 under FAR 25.
+    limitLoad: f22 ? 9 : swept ? 7.5 : 4.4,
+    ultimateLoad: (f22 ? 9 : swept ? 7.5 : 4.4) * 1.5
   };
 }
 

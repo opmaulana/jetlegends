@@ -1585,7 +1585,9 @@ export class Game {
       this.fire.burst(state.position, state.crashSeverity, state.velocity);
       // The wreck keeps burning where it came to rest.
       this.fire.ignite(state.position, state.crashSeverity);
-      this.cameraController.addShake(0.6 + state.crashSeverity * 0.4);
+      // No camera shake, not even for a crash. The explosion, the fire and the
+      // sound carry the impact; throwing the viewport around on top of them
+      // only makes the moment harder to see. See `CameraController.addShake`.
       this.atmosphere.strikeLightning(state.crashSeverity * 0.35);
     }
 
@@ -2673,9 +2675,9 @@ export class Game {
     this.audio.playSonicBoom(intensity);
     // Zen remains optically stabilized; manual flight gets one intentional,
     // short pressure impulse rather than continuous random shake.
-    // A shock wave is a discrete event, so it may jolt — but gently, and it is
-    // the only continuous-ish source left.
-    if (!stableRide) this.cameraController.addShake(0.03 * intensity);
+    // The shock wave is drawn, not felt: the camera stays still through it.
+    void stableRide;
+    void intensity;
   }
 
   /**

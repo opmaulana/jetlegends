@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import type { Aircraft } from "../../src/aircraft/Aircraft";
 import { CameraController, MAX_FRAME_LAG } from "../../src/game/CameraController";
+import { createManeuverCameraState } from "../../src/game/ManeuverCameraDirector";
 import { EngineSmoke } from "../../src/effects/EngineSmoke";
 import { geodeticToECEF } from "../../src/world/GeoCoordinates";
 
@@ -147,47 +148,61 @@ describe("chase camera spring", () => {
     }
   });
 
-  it("buffets as continuous motion rather than per-frame jitter", () => {
-    // Buffet used to be a fresh Math.random() every frame — white noise
-    // sampled at the frame rate. The tell is the size of a single frame's
-    // step: for motion that is a function of elapsed time, halving dt halves
-    // the step, and in the limit the camera moves smoothly. For a per-frame
-    // random draw the step is the same size however fast the frames arrive,
-    // which is exactly what reads on screen as jitter.
-    const largestStep = (dt: number): { peak: number; travel: number } => {
-      const view = camera();
-      const controller = new CameraController(view);
-      const aircraft = makeAircraft();
-      controller.snapTo(aircraft);
-      // Settle first, so what is measured is the buffet and not the approach.
-      for (let frame = 0; frame < Math.round(2 / dt); frame += 1) {
-        controller.addShake(1);
-        controller.update(aircraft, dt, 0);
-      }
-      let peak = 0;
-      let travel = 0;
-      const previous = view.position.clone();
-      for (let frame = 0; frame < Math.round(1 / dt); frame += 1) {
-        controller.addShake(1);
-        controller.update(aircraft, dt, 0);
-        const step = view.position.distanceTo(previous);
-        peak = Math.max(peak, step);
-        travel += step;
-        previous.copy(view.position);
-      }
-      return { peak, travel };
-    };
+  it("does not shake, however hard it is asked to", () => {
+    // The camera used to carry an impulse accumulator and a multi-sine
+    // oscillator whose displacement was added straight to `camera.position`,
+    // fed by separation, load factor, turbulence, sonic booms and crashes. It
+    // is gone, and `addShake` is a no-op that cannot be re-armed by passing a
+    // bigger number.
+    //
+    // Vibrating the viewport does not make a manoeuvre feel violent — it makes
+    // it unreadable, and hides the only thing worth watching. A 200°/s roll
+    // filmed by a stabilised rig reads as more dramatic, not less.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
 
-    const slow = largestStep(1 / 30);
-    const fast = largestStep(1 / 120);
-    expect(slow.peak).toBeGreaterThan(0);
-    // Four times the frame rate, and each individual step is far smaller.
-    // A per-frame random walk would score roughly equal at both rates.
-    expect(fast.peak).toBeLessThan(slow.peak * 0.5);
-    // …and the distance actually travelled in that second is the same motion
-    // either way, rather than four times as much shaking.
-    expect(fast.travel).toBeLessThan(slow.travel * 1.5);
-    expect(fast.travel).toBeGreaterThan(slow.travel * 0.67);
+    // Settle, so what follows is measured against a converged shot.
+    for (let frame = 0; frame < 240; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    const settled = view.position.clone();
+    let worstStep = 0;
+    const previous = view.position.clone();
+    for (let frame = 0; frame < 600; frame += 1) {
+      // Everything that ever produced a jolt, every frame, at full strength.
+      controller.addShake(1);
+      controller.update(aircraft, 1 / 60, 0);
+      worstStep = Math.max(worstStep, view.position.distanceTo(previous));
+      previous.copy(view.position);
+    }
+
+    // Not "small". Zero: with the aircraft state constant there is nothing left
+    // that can move the camera at all.
+    expect(worstStep).toBe(0);
+    expect(view.position.distanceTo(settled)).toBe(0);
+  });
+
+  it("settles completely and then stays there", () => {
+    // No perpetual motion anywhere in Chase — no residual sway, no breathing,
+    // no oscillator left running. Hold the aircraft still for twenty seconds
+    // and the shot must converge and stop.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+
+    for (let frame = 0; frame < 60 * 20; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    const position = view.position.clone();
+    const quaternion = view.quaternion.clone();
+    const fov = view.fov;
+
+    for (let frame = 0; frame < 60 * 5; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    expect(view.position.distanceTo(position)).toBeLessThan(1e-6);
+    expect(view.quaternion.angleTo(quaternion)).toBeLessThan(1e-6);
+    expect(Math.abs(view.fov - fov)).toBeLessThan(1e-6);
   });
 
   it("holds a steady framing distance at cruise speed instead of vibrating", () => {
@@ -486,5 +501,128 @@ describe("direct-law camera compensation", () => {
     const aircraft = makeAircraft();
     controller.update(aircraft, 1 / 60);
     expect(Number.isFinite(view.position.lengthSq())).toBe(true);
+  });
+});
+
+/**
+ * The camera is a stabilised rig, and these are the properties that make it one.
+ *
+ * Zero shake is covered above. These cover the three ways a shake-free camera
+ * can still feel unstable: a field of view that pumps, a rotation that
+ * reproduces the airframe's, and automatic framing that fights the player's own
+ * view.
+ */
+describe("the camera behaves like a cinema rig", () => {
+  it("keeps the field of view inside a narrow band, monotonically", () => {
+    // One target, one damped response. Several systems each nudging the FOV on
+    // their own timescale is how a camera ends up breathing without settling.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+
+    const seen: number[] = [];
+    const state = aircraft.state as unknown as Record<string, number>;
+    for (let frame = 0; frame < 60 * 30; frame += 1) {
+      // Accelerate hard, light the burner, then throw the throttle around —
+      // every input that used to move the lens.
+      state.airspeed = Math.min(620, frame * 0.6);
+      state.afterburnerLevel = frame % 40 < 20 ? 1 : 0;
+      state.gForce = 1 + (frame % 120 < 60 ? 8 : 0);
+      controller.update(aircraft, 1 / 60, 0);
+      seen.push(view.fov);
+    }
+
+    // Inside the stated band, never wandering off …
+    expect(Math.min(...seen)).toBeGreaterThan(52);
+    expect(Math.max(...seen)).toBeLessThan(76);
+    // … and never lurching: no single frame may move it perceptibly.
+    for (let i = 1; i < seen.length; i += 1) {
+      expect(Math.abs(seen[i] - seen[i - 1])).toBeLessThan(0.25);
+    }
+  });
+
+  it("bounds its own rotation however violently the aircraft rotates", () => {
+    // A fighter may rotate at several hundred degrees a second. The camera
+    // filming it may not — reproducing that in the viewport is the difference
+    // between watching a spin and being in one.
+    const view = camera();
+    const controller = new CameraController(view);
+    const aircraft = makeAircraft();
+    controller.snapTo(aircraft);
+    for (let frame = 0; frame < 120; frame += 1) controller.update(aircraft, 1 / 60, 0);
+
+    let worstRate = 0;
+    const previous = view.quaternion.clone();
+    for (let frame = 0; frame < 60 * 6; frame += 1) {
+      // A tumbling airframe: rolling and pitching through complete revolutions
+      // several times a second.
+      aircraft.setAttitude(Math.sin(frame * 0.9) * Math.PI, Math.cos(frame * 0.7) * 1.2);
+      controller.update(aircraft, 1 / 60, 0);
+      worstRate = Math.max(worstRate, view.quaternion.angleTo(previous) * 60);
+      previous.copy(view.quaternion);
+    }
+
+    // The ceiling is ~3.5 rad/s; allow a little numerical headroom.
+    expect(worstRate).toBeLessThan(3.6);
+  });
+
+  it("stands the automatic framing down while the player looks around", () => {
+    // Two things moving the same shot in different directions is
+    // micro-oscillation the player cannot diagnose: the player drags left, the
+    // director's lateral offset or world stabilisation eases right, and the
+    // view hunts. The look wins.
+    //
+    // Tested directly on the arbitration rather than through the resulting
+    // geometry: give the director a large framing offset, then run the same
+    // manoeuvre with and without the player looking around, and the offset must
+    // reach the shot in one case and not the other.
+    const framed = (freeLook: boolean): THREE.Vector3 => {
+      const view = camera();
+      const controller = new CameraController(view);
+      const aircraft = makeAircraft();
+      controller.snapTo(aircraft);
+      controller.setManeuverCamera({
+        ...createManeuverCameraState(),
+        lateralOffset: 1.1,
+        verticalOffset: 0.8
+      });
+      for (let frame = 0; frame < 60 * 6; frame += 1) {
+        if (freeLook) controller.look(6, 0);
+        controller.update(aircraft, 1 / 60, 0);
+      }
+      return view.position.clone().sub(aircraft.position);
+    };
+
+    const automatic = framed(false);
+    const looking = framed(true);
+
+    // With the hand off the mouse the director's framing is fully applied …
+    expect(Math.abs(automatic.y)).toBeGreaterThan(0.5);
+    // … and while the player is looking around it has stood down, so the only
+    // thing moving the shot is the drag.
+    expect(Math.abs(looking.y)).toBeLessThan(Math.abs(automatic.y) * 0.6);
+  });
+
+  it("produces the same shot at 30, 60, 120 and 240 fps", () => {
+    const settled = (fps: number): THREE.Vector3 => {
+      const view = camera();
+      const controller = new CameraController(view);
+      const aircraft = makeAircraft();
+      controller.snapTo(aircraft);
+      const dt = 1 / fps;
+      for (let frame = 0; frame < Math.round(6 * fps); frame += 1) {
+        const t = frame * dt;
+        (aircraft.state as unknown as Record<string, number>).airspeed = 200 + t * 40;
+        aircraft.setAttitude(Math.sin(t * 2) * 0.9, 0.2);
+        controller.update(aircraft, dt, 0);
+      }
+      return view.position.clone();
+    };
+
+    const reference = settled(60);
+    for (const fps of [30, 120, 240]) {
+      expect(settled(fps).distanceTo(reference)).toBeLessThan(1.5);
+    }
   });
 });

@@ -171,8 +171,16 @@ const BREAK_LOAD = 3.2;
  * sitting in the wrong direction for it, and the wing is far less efficient
  * upside down. A bunt is a fast way to change the flight path, not a way to
  * generate turn rate.
+ *
+ * Raised from 1.4 so the demand reaches the law's negative-g limit rather than
+ * stopping short of it. Be clear about what that does and does not buy: in
+ * Assisted the limit (−2.6 g) binds first and a full push is already close to
+ * it, so `B + ↓` bends the flight path only a little harder than ↓ alone. The
+ * combination's real effect there is *energy* — the boards take a great deal of
+ * speed out of the bunt — and that is correct rather than a shortfall. Realistic
+ * has more negative envelope to spend, and spends it.
  */
-const BREAK_PUSH_LOAD = 1.4;
+const BREAK_PUSH_LOAD = 2.4;
 
 /**
  * Terrain floor below which the vertical component of a break is given back.

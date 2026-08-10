@@ -50,6 +50,38 @@ export const BODY_RIGHT = new THREE.Vector3(-1, 0, 0);
 const EARTH_GM = 3.986004418e14;
 
 /** Afterburner spool rates, in units of 0..1 per second. */
+/**
+ * Time constant of the structural load filter, seconds.
+ *
+ * Long enough that the snatch at the start of an unprotected pull does not
+ * count, short enough that a genuinely sustained over-g does.
+ */
+const STRUCTURAL_FILTER_SECONDS = 0.3;
+/**
+ * How fast permanent deformation accrues between limit and ultimate load.
+ *
+ * Slow, because that band is an inspection item rather than a loss. Real
+ * aircraft land after 11–12 g excursions and are written up for an over-g
+ * check; they do not come apart.
+ */
+const DEFORMATION_RATE = 0.15;
+/**
+ * Most of the airframe's life that sub-ultimate over-g may consume.
+ *
+ * Short of 1 on purpose, and this is the load-bearing part of the model: no
+ * amount of time between limit and ultimate load may *destroy* the aircraft.
+ * Bending it is what that band does. Failure requires exceeding ultimate.
+ */
+const DEFORMATION_CEILING = 0.8;
+/**
+ * Seconds the structure must survive at exactly ultimate load.
+ *
+ * The certification requirement, and the natural anchor for what happens past
+ * it: 1.5 × limit is specified as a load the airframe withstands for three
+ * seconds without failing. Above ultimate the clock runs quadratically faster.
+ */
+const ULTIMATE_SECONDS = 3;
+
 const AFTERBURNER_SPOOL_UP = 1.1;
 const AFTERBURNER_SPOOL_DOWN = 1.8;
 
@@ -143,6 +175,13 @@ export interface FlightState {
   gForce: number;
   /** True while the wing is past its stall angle. */
   stalled: boolean;
+  /**
+   * 0..1 accumulated structural damage from exceeding the limit load.
+   *
+   * Zero below the airframe's design limit, rising while it is exceeded, and
+   * never recovering — bent metal stays bent. At 1 the aircraft has failed.
+   */
+  overstress: number;
   /** Vertical speed, m/s. */
   verticalSpeed: number;
   /** True while the envelope limiter is being overridden. */
@@ -208,6 +247,7 @@ export function createFlightState(spec: AircraftSpec, position: THREE.Vector3, h
     airspeed: 0,
     gForce: 1,
     stalled: false,
+    overstress: 0,
     verticalSpeed: 0,
     directLaw: false,
     controlLaw: "assisted",
@@ -274,6 +314,18 @@ export class FlightDynamics {
    * decision and becomes an accident.
    */
   private runwayRotation = 0;
+  /**
+   * Load factor as the *structure* experiences it, g.
+   *
+   * A short filter on the instantaneous value, and the distinction matters
+   * enormously. An unprotected pull snatches to 20 g and back inside a third of
+   * a second — partly the airframe genuinely overshooting, partly integration
+   * transient — while the load actually *sustained* is nowhere near that.
+   * Metal fails from load held over time, not from a number touched on one
+   * frame, and reading the raw peak destroyed the aircraft on manoeuvres a
+   * pilot would walk away from.
+   */
+  private structuralLoad = 1;
   /** False until the pilot's throttle lever has been seated from the state. */
   private throttleLeverSeated = false;
 
@@ -305,6 +357,7 @@ export class FlightDynamics {
     this.fbw.reset();
     this.groundHeadingReference = null;
     this.runwayRotation = 0;
+    this.structuralLoad = 1;
     this.throttleLeverSeated = false;
     this.groundTrackLocked = false;
     for (const wheel of this.wheels) {
@@ -741,6 +794,54 @@ export class FlightDynamics {
     // would read 0 G straight and level instead of the 1 G a pilot feels.
     state.gForce = flow.lift / Math.max(1, weight);
 
+    // ── Over-g ───────────────────────────────────────────────────────────────
+    // Direct Law does not get a g protection, and it should not: removing the
+    // protections is the entire point of it, and adding one back would make it
+    // Realistic with worse damping. What stops the pilot is the *airframe*.
+    //
+    // The distinction matters because the wing is not the limit here. At 320 m/s
+    // and 8 km this aircraft can aerodynamically make about 20 g — `q̄·S·CL_max/W`
+    // says so — and under Direct Law it will, because nothing is standing in the
+    // way. Structure is what says no, and it says no by breaking, which is a
+    // consequence rather than a rule and therefore in keeping with everything
+    // else here: nothing is scripted, and the number comes from the airframe.
+    //
+    // Between limit and ultimate load the aircraft accumulates permanent damage
+    // and keeps flying; past ultimate it comes apart. Damage never heals.
+    // Filtered, not instantaneous — see `structuralLoad`. Nothing here reads the
+    // one-frame peak, because the one-frame peak is not what breaks aeroplanes.
+    this.structuralLoad += (Math.abs(state.gForce) - this.structuralLoad)
+      * (1 - Math.exp(-h / STRUCTURAL_FILTER_SECONDS));
+    // ── Two regimes, because the real structure has two ────────────────────
+    // Below limit load the airframe carries the load *indefinitely* — that is
+    // what limit load means, and what runs out first is the pilot, not the
+    // aeroplane. Between limit and ultimate it deforms permanently but survives:
+    // aircraft land after 11–12 g excursions and are written up for an over-g
+    // inspection. Only past ultimate is failure on the table, and even there
+    // the certification requirement is three seconds of survival.
+    const span = Math.max(0.1, airframe.ultimateLoad - airframe.limitLoad);
+    if (this.structuralLoad > airframe.limitLoad) {
+      const severity = Math.min(1, (this.structuralLoad - airframe.limitLoad) / span);
+      state.overstress = Math.min(
+        DEFORMATION_CEILING,
+        state.overstress + severity * severity * h * DEFORMATION_RATE
+      );
+    }
+    if (this.structuralLoad > airframe.ultimateLoad) {
+      // Quadratic past ultimate: three seconds at 13.5 g, about half a second
+      // at 20. A transient never gets near either, because the load this reads
+      // is filtered — see `structuralLoad`.
+      const excess = 1 + (this.structuralLoad - airframe.ultimateLoad) / span;
+      state.overstress = Math.min(
+        1,
+        state.overstress + (excess * excess * h) / ULTIMATE_SECONDS
+      );
+    }
+    if (state.overstress >= 1 && !state.crashed && config.crashesEnabled) {
+      state.crashed = true;
+      state.crashSeverity = 1;
+    }
+
     // ── Integrate ───────────────────────────────────────────────────────────
     integrateStep(state, this.stepForces, airframe.mass, airframe.inertia, h);
 
@@ -766,7 +867,6 @@ export class FlightDynamics {
     const heating = state.dynamicPressure * Math.pow(airspeed, 2.2);
     state.reentryGlow = THREE.MathUtils.clamp((heating - 5e6) / 2e8, 0, 1);
 
-    void config;
   }
 
   /**
