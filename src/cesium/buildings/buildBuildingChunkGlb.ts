@@ -37,38 +37,29 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
 
   const positions = new Float32Array([
     // South, north, west, east, bottom, top. Cuboid origin is at ground level.
-    -0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, -0.5, 1, -0.5, -0.5, 1,
-    0.5, 0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 1, 0.5, 0.5, 1,
-    -0.5, 0.5, 0, -0.5, -0.5, 0, -0.5, -0.5, 1, -0.5, 0.5, 1,
-    0.5, -0.5, 0, 0.5, 0.5, 0, 0.5, 0.5, 1, 0.5, -0.5, 1,
-    -0.5, 0.5, 0, 0.5, 0.5, 0, 0.5, -0.5, 0, -0.5, -0.5, 0,
-    -0.5, -0.5, 1, 0.5, -0.5, 1, 0.5, 0.5, 1, -0.5, 0.5, 1
+    -0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, -0.5, 1, -0.5, -0.5, 1, 0.5, 0.5, 0, -0.5, 0.5, 0, -0.5, 0.5,
+    1, 0.5, 0.5, 1, -0.5, 0.5, 0, -0.5, -0.5, 0, -0.5, -0.5, 1, -0.5, 0.5, 1, 0.5, -0.5, 0, 0.5,
+    0.5, 0, 0.5, 0.5, 1, 0.5, -0.5, 1, -0.5, 0.5, 0, 0.5, 0.5, 0, 0.5, -0.5, 0, -0.5, -0.5, 0, -0.5,
+    -0.5, 1, 0.5, -0.5, 1, 0.5, 0.5, 1, -0.5, 0.5, 1
   ]);
   const normals = new Float32Array([
-    0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0,
-    0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
-    -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
-    1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0,
-    0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1,
+    0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, -1, 0, 0, -1, 0, 0,
+    -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1,
     0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1
   ]);
   const texCoords = new Float32Array([
-    0, 0, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 1, 1, 0, 1
+    0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1,
+    0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1
   ]);
   const indices = new Uint16Array([
-    0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7,
-    8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
-    16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23
+    0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15, 16, 17, 18, 16,
+    18, 19, 20, 21, 22, 20, 22, 23
   ]);
 
   const translations = new Float32Array(buildings.length * 3);
   const rotations = new Float32Array(buildings.length * 4);
   const scales = new Float32Array(buildings.length * 3);
+  const featureParams = new Float32Array(buildings.length * 4);
   buildings.forEach((building, index) => {
     const translationOffset = index * 3;
     translations[translationOffset] = building.eastMeters;
@@ -86,6 +77,13 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
     scales[scaleOffset] = Math.max(1.5, building.widthMeters);
     scales[scaleOffset + 1] = Math.max(1.5, building.depthMeters);
     scales[scaleOffset + 2] = Math.max(2.5, building.heightMeters);
+
+    const parameterOffset = index * 4;
+    featureParams[parameterOffset] = building.stableSeed ?? index;
+    featureParams[parameterOffset + 1] = building.archetypeCode ?? 0;
+    featureParams[parameterOffset + 2] =
+      building.numFloors ?? Math.max(1, Math.round(building.heightMeters / 3.2));
+    featureParams[parameterOffset + 3] = building.styleCode ?? 0;
   });
 
   const sources: ArrayBufferView[] = [
@@ -95,7 +93,8 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
     indices,
     translations,
     rotations,
-    scales
+    scales,
+    featureParams
   ];
   const slices: BinarySlice[] = [];
   let binaryLength = 0;
@@ -108,7 +107,10 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
 
   const binary = new Uint8Array(binaryLength);
   sources.forEach((source, index) => {
-    binary.set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength), slices[index].byteOffset);
+    binary.set(
+      new Uint8Array(source.buffer, source.byteOffset, source.byteLength),
+      slices[index].byteOffset
+    );
   });
 
   const translationRange = range(translations, 3);
@@ -130,7 +132,7 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
         mesh: 0,
         extensions: {
           EXT_mesh_gpu_instancing: {
-            attributes: { TRANSLATION: 4, ROTATION: 5, SCALE: 6 }
+            attributes: { TRANSLATION: 4, ROTATION: 5, SCALE: 6, _FEATURE_PARAMS: 7 }
           },
           EXT_instance_features: {
             featureIds: [{ featureCount: buildings.length, label: "building" }]
@@ -161,10 +163,24 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
       }
     ],
     accessors: [
-      { bufferView: 0, componentType: 5126, count: 24, type: "VEC3", min: [-0.5, -0.5, 0], max: [0.5, 0.5, 1] },
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 24,
+        type: "VEC3",
+        min: [-0.5, -0.5, 0],
+        max: [0.5, 0.5, 1]
+      },
       { bufferView: 1, componentType: 5126, count: 24, type: "VEC3" },
       { bufferView: 2, componentType: 5126, count: 24, type: "VEC2", min: [0, 0], max: [1, 1] },
-      { bufferView: 3, componentType: 5123, count: indices.length, type: "SCALAR", min: [0], max: [23] },
+      {
+        bufferView: 3,
+        componentType: 5123,
+        count: indices.length,
+        type: "SCALAR",
+        min: [0],
+        max: [23]
+      },
       {
         bufferView: 4,
         componentType: 5126,
@@ -181,7 +197,8 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
         type: "VEC3",
         min: scaleRange.minimum,
         max: scaleRange.maximum
-      }
+      },
+      { bufferView: 7, componentType: 5126, count: buildings.length, type: "VEC4" }
     ],
     bufferViews,
     buffers: [{ byteLength: binaryLength }]
@@ -207,4 +224,3 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
   new Uint8Array(glb, binaryHeaderOffset + 8, binaryLength).set(binary);
   return glb;
 }
-

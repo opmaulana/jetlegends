@@ -42,8 +42,8 @@ import {
 
 const MAP_TILES_ENDPOINT = "https://tile.googleapis.com/v1";
 
-/** Map types the Map Tiles API serves. Satellite is the one worth flying over. */
-export type GoogleMapType = "satellite" | "roadmap" | "terrain";
+/** Jet Legends consumes Google photography only, never cartographic map pixels. */
+export type GoogleMapType = "satellite";
 
 export interface GoogleTileSession {
   session: string;

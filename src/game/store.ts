@@ -458,6 +458,36 @@ export interface DevTelemetry {
     nightAlpha: number;
   }[];
 
+  // ── Semantic civilization ────────────────────────────────────────────────
+  civilization: {
+    release: string;
+    roadTiles: number;
+    roadSegments: number;
+    connectors: number;
+    roadVertices: number;
+    roadLightInstances: number;
+    buildingTiles: number;
+    buildings: number;
+    buildingParts: number;
+    proceduralBuildings: number;
+    irregularBuildings: number;
+    premium3dActive: boolean;
+    osmNightActive: boolean;
+    cityClusters: number;
+    lod: {
+      localTimeHours: number;
+      nightFactor: number;
+      regionalEmission: number;
+      blackMarbleWeight: number;
+      cityClusterWeight: number;
+      roadAggregateWeight: number;
+      roadDetailWeight: number;
+      buildingAggregateWeight: number;
+      floorWeight: number;
+      windowWeight: number;
+    };
+  } | null;
+
   // ── Nearest live traffic ──────────────────────────────────────────────────
   /**
    * Everything needed to diagnose a frozen aeroplane at a glance.

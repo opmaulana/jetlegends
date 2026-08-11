@@ -34,14 +34,8 @@ const DEFAULTS = {
   msaaSamples: 1,
   proceduralTransitionStartMeters: 12_000,
   proceduralTransitionEndMeters: 26_000,
-  // Off by default: the standard OSM raster is a *map*, not a road layer. It
-  // bakes place names, county boundaries and route shields into the tile, so
-  // "Queens County" and a dotted border were being painted across New York's
-  // aerial imagery and out over the Atlantic. Cartography on a photoreal globe
-  // reads as a rendering fault, not as context. Re-enable with
-  // VITE_CESIUM_ROAD_OVERLAY=true if the labelled map is wanted.
-  roadOverlay: false,
-  roadOverlayAlpha: 0.14,
+  semanticWorld: true,
+  semanticWorldManifestUrl: "/data/semantic/manifest.json",
   googleMaximumScreenSpaceError: 10,
   googleCacheMegabytes: 256,
   googleCacheOverflowMegabytes: 128
@@ -72,8 +66,8 @@ export interface CesiumFlightConfig {
   googleMapsApiKey: string;
   /** Derived: true when a Google Maps key exists. */
   useGoogleMaps: boolean;
-  /** Which Map Tiles raster Hybrid streams, when using a direct Maps key. */
-  googleMapType: "satellite" | "roadmap" | "terrain";
+  /** Hybrid is photography only; cartographic Google map types are forbidden. */
+  googleMapType: "satellite";
   /**
    * ion asset holding Google Maps 2D imagery. Hybrid's default raster route.
    *
@@ -108,9 +102,9 @@ export interface CesiumFlightConfig {
   /** AGL band over which near procedural detail hands the globe to Cesium. */
   proceduralTransitionStartMeters: number;
   proceduralTransitionEndMeters: number;
-  /** Faint OSM cartography used as road-network context over aerial imagery. */
-  roadOverlay: boolean;
-  roadOverlayAlpha: number;
+  /** Overture-derived RoadGraph and BuildingGraph static world data. */
+  semanticWorld: boolean;
+  semanticWorldManifestUrl: string;
   /** Base visual-detail budget for Google Photorealistic 3D Tiles. */
   googleMaximumScreenSpaceError: number;
   /** Resident and overflow tile-cache budgets, in MiB. */
@@ -150,10 +144,6 @@ export function readCesiumFlightConfig(
   const googleMapsApiKey = (
     environment.VITE_GOOGLE_MAPS_API_KEY || DEFAULTS.googleMapsApiKey
   ).trim();
-  const requestedMapType = (
-    environment.VITE_GOOGLE_MAP_TYPE || DEFAULTS.googleMapType
-  ).trim().toLowerCase();
-
   const proceduralTransitionStartMeters = clamp(
     readNumber(
       environment.VITE_CESIUM_PROCEDURAL_TRANSITION_START_M,
@@ -171,10 +161,7 @@ export function readCesiumFlightConfig(
     useIon: ionToken.length > 0,
     googleMapsApiKey,
     useGoogleMaps: googleMapsApiKey.length > 0,
-    googleMapType:
-      requestedMapType === "roadmap" || requestedMapType === "terrain"
-        ? requestedMapType
-        : "satellite",
+    googleMapType: "satellite",
     sentinelAssetId: Math.round(
       readNumber(environment.VITE_CESIUM_SENTINEL_ASSET_ID, DEFAULTS.sentinelAssetId)
     ),
@@ -245,12 +232,10 @@ export function readCesiumFlightConfig(
       proceduralTransitionStartMeters + 1_000,
       160_000
     ),
-    roadOverlay: readBoolean(environment.VITE_CESIUM_ROAD_OVERLAY, DEFAULTS.roadOverlay),
-    roadOverlayAlpha: clamp(
-      readNumber(environment.VITE_CESIUM_ROAD_OVERLAY_ALPHA, DEFAULTS.roadOverlayAlpha),
-      0,
-      0.4
-    ),
+    semanticWorld: readBoolean(environment.VITE_SEMANTIC_WORLD, DEFAULTS.semanticWorld),
+    semanticWorldManifestUrl:
+      environment.VITE_SEMANTIC_WORLD_MANIFEST_URL?.trim()
+      || DEFAULTS.semanticWorldManifestUrl,
     googleMaximumScreenSpaceError: clamp(
       readNumber(
         environment.VITE_CESIUM_GOOGLE_MAXIMUM_SSE,

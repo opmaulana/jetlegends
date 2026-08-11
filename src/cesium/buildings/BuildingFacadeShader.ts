@@ -19,7 +19,11 @@ export function createBuildingFacadeShader(): CustomShader {
     translucencyMode: CustomShaderTranslucencyMode.OPAQUE,
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
-      u_windowBrightness: { type: UniformType.FLOAT, value: 1 }
+      u_windowBrightness: { type: UniformType.FLOAT, value: 1 },
+      u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
+      u_buildingAggregateWeight: { type: UniformType.FLOAT, value: 0 },
+      u_floorWeight: { type: UniformType.FLOAT, value: 0 },
+      u_windowWeight: { type: UniformType.FLOAT, value: 0 }
     },
     varyings: {
       v_buildingPosition: VaryingType.VEC3,
@@ -36,6 +40,26 @@ export function createBuildingFacadeShader(): CustomShader {
     fragmentShaderText: `
       float buildingHash(float value) {
         return fract(sin(value * 127.1 + 311.7) * 43758.5453123);
+      }
+
+      float cyclicPeak(float hour, float peak, float halfWidth) {
+        float delta = abs(hour - peak);
+        delta = min(delta, 24.0 - delta);
+        return 1.0 - smoothstep(0.0, halfWidth, delta);
+      }
+
+      float archetypeOccupancy(float archetype, float hour, float seed) {
+        float office = 0.03 + 0.82 * cyclicPeak(hour, 15.0, 8.0)
+          * (1.0 - 0.72 * cyclicPeak(hour, 2.5, 5.0));
+        float residential = 0.10 + 0.72 * cyclicPeak(hour, 21.0, 7.0);
+        float hotel = 0.32 + 0.36 * cyclicPeak(hour, 22.0, 9.0);
+        float warehouse = 0.025 + 0.10 * cyclicPeak(hour, 19.0, 7.0);
+        float hospital = 0.54 + 0.12 * cyclicPeak(hour, 19.0, 12.0);
+        float profile = archetype < 0.2 ? residential :
+          archetype < 0.4 ? office :
+          archetype < 0.6 ? hotel :
+          archetype < 0.8 ? warehouse : hospital;
+        return clamp(profile * mix(0.72, 1.18, seed), 0.0, 1.0);
       }
 
       vec3 facadePalette(float style, float shade) {
@@ -64,9 +88,24 @@ export function createBuildingFacadeShader(): CustomShader {
         float windowY = step(0.23, cell.y) * step(cell.y, 0.78);
         float windowMask = windowX * windowY * (1.0 - roof);
 
-        // Vary occupancy deterministically without allocating window objects.
+        // One stable hidden activity state resolves through aggregate, floor,
+        // and window representations without CPU-side pane objects.
         vec2 windowIndex = floor(vec2(horizontalMeters / 3.35, v_buildingPosition.z / 3.15));
-        float occupancy = step(0.36, buildingHash(dot(windowIndex, vec2(19.19, 7.13)) + v_buildingId));
+        float scheduleOffset = (buildingHash(v_buildingId + 93.0) - 0.5) * 1.8;
+        float archetype = buildingHash(v_buildingId + 41.0);
+        float occupancyLevel = archetypeOccupancy(
+          archetype,
+          mod(u_localTimeHours + scheduleOffset + 24.0, 24.0),
+          idSeed
+        );
+        float buildingDark = step(0.16 + 0.24 * step(archetype, 0.2), buildingHash(v_buildingId + 219.0));
+        float floorIndex = floor(v_buildingPosition.z / 3.15);
+        float floorState = step(buildingHash(floorIndex * 37.0 + v_buildingId * 1.7), occupancyLevel);
+        float paneState = step(
+          buildingHash(dot(windowIndex, vec2(19.19, 7.13)) + v_buildingId),
+          occupancyLevel
+        );
+        float occupancy = buildingDark * mix(floorState, paneState, u_windowWeight);
         vec3 daylightGlass = mix(vec3(0.035, 0.065, 0.085), vec3(0.11, 0.19, 0.24), shadeSeed);
         vec3 nightGlass = mix(vec3(0.025, 0.035, 0.055), vec3(1.0, 0.68, 0.32), occupancy * u_nightFactor);
         vec3 windows = mix(daylightGlass, nightGlass, u_nightFactor);
@@ -78,11 +117,13 @@ export function createBuildingFacadeShader(): CustomShader {
         material.diffuse = surface;
         material.roughness = mix(0.84, 0.28, windowMask);
         material.metallic = mix(0.03, 0.22, windowMask);
-        material.emissive = vec3(1.0, 0.55, 0.22) * windowMask * occupancy
-          * u_nightFactor * 0.72 * u_windowBrightness;
+        float aggregate = u_buildingAggregateWeight * occupancyLevel * 0.08 * (1.0 - roof);
+        float floors = u_floorWeight * floorState * windowMask * 0.45;
+        float windowsDetail = u_windowWeight * paneState * windowMask;
+        material.emissive = vec3(1.0, 0.55, 0.22) * buildingDark
+          * (aggregate + floors + windowsDetail) * u_nightFactor * 0.72 * u_windowBrightness;
         material.alpha = 1.0;
       }
     `
   });
 }
-

@@ -10,6 +10,13 @@ export interface BuildingInstance {
   heightMeters: number;
   /** Counter-clockwise footprint orientation from local east, in radians. */
   headingRadians: number;
+  /** Stable semantic seed, not regenerated when the chunk streams back in. */
+  stableSeed?: number;
+  /** Compact BuildingArchetype code used by the facade shader. */
+  archetypeCode?: number;
+  numFloors?: number;
+  /** Compact facade/material family code. */
+  styleCode?: number;
 }
 
 export interface BuildingChunkDescriptor {

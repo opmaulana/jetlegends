@@ -304,6 +304,52 @@ export function DevTelemetryPanel(): JSX.Element | null {
                 ))}
               </>
             ) : null}
+            {telemetry.civilization ? (
+              <>
+                <Row label="semantic world" value={`OVERTURE ${telemetry.civilization.release}`} />
+                <Row
+                  label="road tiles / segments"
+                  value={`${telemetry.civilization.roadTiles} / ${telemetry.civilization.roadSegments}`}
+                />
+                <Row
+                  label="connectors / vertices"
+                  value={`${telemetry.civilization.connectors} / ${telemetry.civilization.roadVertices}`}
+                />
+                <Row
+                  label="building tiles / features"
+                  value={`${telemetry.civilization.buildingTiles} / ${telemetry.civilization.buildings}`}
+                />
+                <Row
+                  label="parts / procedural"
+                  value={`${telemetry.civilization.buildingParts} / ${telemetry.civilization.proceduralBuildings}`}
+                />
+                <Row
+                  label="irregular / premium"
+                  value={`${telemetry.civilization.irregularBuildings} / ${telemetry.civilization.premium3dActive ? "ACTIVE" : "off"}`}
+                />
+                <Row
+                  label="clusters / road lights"
+                  value={`${telemetry.civilization.cityClusters} / ${telemetry.civilization.roadLightInstances}`}
+                />
+                <Row
+                  label="civilization LOD"
+                  value={`BM ${telemetry.civilization.lod.blackMarbleWeight.toFixed(2)} · C ${telemetry.civilization.lod.cityClusterWeight.toFixed(2)}`}
+                />
+                <Row
+                  label="road far / detail"
+                  value={`${telemetry.civilization.lod.roadAggregateWeight.toFixed(2)} / ${telemetry.civilization.lod.roadDetailWeight.toFixed(2)}`}
+                />
+                <Row
+                  label="bldg / floor / window"
+                  value={`${telemetry.civilization.lod.buildingAggregateWeight.toFixed(2)} / ${telemetry.civilization.lod.floorWeight.toFixed(2)} / ${telemetry.civilization.lod.windowWeight.toFixed(2)}`}
+                />
+                <Row
+                  label="night time / emission"
+                  value={`${telemetry.civilization.lod.localTimeHours.toFixed(2)} / ${telemetry.civilization.lod.regionalEmission.toFixed(2)}`}
+                />
+                <Row label="OSM/procedural night" value={`${telemetry.civilization.osmNightActive ? "ACTIVE" : "off"} / ACTIVE`} />
+              </>
+            ) : null}
             {telemetry.traffic ? (
               <>
                 <Row

@@ -28,4 +28,3 @@ workerScope.onmessage = (event: MessageEvent<BuildingChunkWorkerRequest>) => {
     workerScope.postMessage(response);
   }
 };
-

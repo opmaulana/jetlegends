@@ -2076,9 +2076,16 @@ export class Game {
     }
 
     bridge.sync(pose, this.origin.currentOriginECEF, this.origin.currentRefGeodetic);
+    const semanticPrefetch = [3, 6, CORRIDOR_SAMPLES - 1].map((index, priority) => {
+      const point = ecefToGeodetic(this.corridorECEF[index]);
+      return { latitude: point.latitude, longitude: point.longitude, priority: priority + 1 };
+    });
     cesium.performance.updateFlightState({
       altitudeMeters: this.altitudeState.altitudeAGL,
-      speedMetersPerSecond: this.player.state.velocity.length()
+      speedMetersPerSecond: this.player.state.velocity.length(),
+      dayFraction: this.atmosphere.timeOfDay,
+      nightFactor: 1 - this.atmosphericState.dayFactor,
+      predictedPositions: semanticPrefetch
     });
     // Share the example-inspired height/noise fog with Cesium's world pass.
     // Cesium uses a different density scale, hence the bounded conversion.
@@ -2690,6 +2697,7 @@ export class Game {
           imageryLayers: imagery?.layers ?? []
         };
       })(),
+      civilization: this.cesium?.performance.civilizationTelemetry ?? null,
       plumeLength: this.exhaust.plumeLength,
       smokeParticles: this.exhaust.activeSmokeParticles,
       heatIntensity: this.exhaust.heatIntensity,

@@ -150,6 +150,23 @@ export class BuildingChunkManager {
     this.shader.setUniform("u_nightFactor", Math.min(1, Math.max(0, factor)));
   }
 
+  setNightState(state: {
+    nightFactor: number;
+    localTimeHours: number;
+    buildingAggregateWeight: number;
+    floorWeight: number;
+    windowWeight: number;
+  }): void {
+    this.shader.setUniform("u_nightFactor", Math.min(1, Math.max(0, state.nightFactor)));
+    this.shader.setUniform("u_localTimeHours", ((state.localTimeHours % 24) + 24) % 24);
+    this.shader.setUniform(
+      "u_buildingAggregateWeight",
+      Math.min(1, Math.max(0, state.buildingAggregateWeight))
+    );
+    this.shader.setUniform("u_floorWeight", Math.min(1, Math.max(0, state.floorWeight)));
+    this.shader.setUniform("u_windowWeight", Math.min(1, Math.max(0, state.windowWeight)));
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;

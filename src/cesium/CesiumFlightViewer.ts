@@ -12,7 +12,6 @@ import {
   PerspectiveFrustum,
   JulianDate,
   Math as CesiumMath,
-  OpenStreetMapImageryProvider,
   ShadowMode,
   SkyAtmosphere,
   TerrainProvider,
@@ -49,6 +48,7 @@ import {
 } from "./GoogleImagery";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
 import { CesiumProceduralTerrainLayer } from "./CesiumProceduralTerrainLayer";
+import { SemanticCivilizationSystem } from "./SemanticCivilizationSystem";
 import type { CesiumSurfaceSampler } from "./CesiumRunwayElevations";
 import {
   GOOGLE_PHOTOREALISTIC_ION_ASSET_ID,
@@ -88,6 +88,9 @@ export function setCesiumLocalTime(
 export interface FlightFrameState {
   altitudeMeters: number;
   speedMetersPerSecond: number;
+  dayFraction?: number;
+  nightFactor?: number;
+  predictedPositions?: readonly { latitude: number; longitude: number; priority?: number }[];
 }
 
 /**
@@ -165,6 +168,8 @@ export interface CesiumFlightRuntime {
   osmBuildings?: Cesium3DTileset;
   /** Google Photorealistic 3D Tiles, ion asset 2275207. */
   googlePhotorealistic?: Cesium3DTileset;
+  /** Overture-derived semantic roads/buildings and shared night activity. */
+  semanticCivilization?: SemanticCivilizationSystem;
   /** True once the currently framed terrain/tilesets have no pending tiles. */
   isInitialViewReady(): boolean;
   destroy(): void;
@@ -655,43 +660,29 @@ export async function createCesiumFlightViewer(
     }
   }
 
-  // Cartography is a reference overlay, not a replacement base map: keeping it
-  // faint preserves satellite colour while making the real road network useful
-  // to procedural settlements and airport approaches.
-  let roadLayer: ImageryLayer | undefined;
-  if (
-    cesiumWorldLoadPlan(worldSource).cesiumGlobe
-    && config.roadOverlay
-    && config.roadOverlayAlpha > 0
-  ) {
-    try {
-      roadLayer = viewer.imageryLayers.addImageryProvider(
-        new OpenStreetMapImageryProvider({
-          url: "https://tile.openstreetmap.org/",
-          maximumLevel: 19,
-          credit: "© OpenStreetMap contributors"
-        })
-      );
-      roadLayer.alpha = config.roadOverlayAlpha;
-      roadLayer.brightness = 1.05;
-      roadLayer.contrast = 1.08;
-    } catch (error) {
-      console.warn("OSM road reference overlay unavailable.", error);
-    }
-  }
+  // Photography answers what the ground looks like. Overture-derived semantic
+  // tiles answer where roads and buildings exist; no cartographic raster is
+  // permitted in either globe mode.
+  const semanticCivilization = globe && config.semanticWorld
+    ? await SemanticCivilizationSystem.create({
+        viewer,
+        manifestUrl: config.semanticWorldManifestUrl,
+        osmBuildings
+      })
+    : undefined;
 
   const airports = new CesiumAirportLayer(viewer);
   const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
   const performance = new CesiumFlightPerformanceController(
     viewer,
     config,
-    roadLayer,
     terrainDetails,
     googlePhotorealistic,
     osmBuildings,
     detailLayer,
     earthAtNight,
-    standardSources?.baseLayer
+    standardSources?.baseLayer,
+    semanticCivilization
   );
   performance.start();
 
@@ -707,6 +698,7 @@ export async function createCesiumFlightViewer(
     setSkyModel,
     osmBuildings,
     googlePhotorealistic,
+    semanticCivilization,
     isInitialViewReady() {
       const terrainReady = globe?.tilesLoaded ?? true;
       const googleReady = googlePhotorealistic?.tilesLoaded ?? true;
@@ -715,6 +707,7 @@ export async function createCesiumFlightViewer(
     },
     destroy() {
       performance.destroy();
+      semanticCivilization?.destroy();
       airports.destroy();
       terrainDetails?.destroy();
       if (!viewer.isDestroyed()) viewer.destroy();
@@ -744,7 +737,6 @@ export class CesiumFlightPerformanceController {
   constructor(
     private readonly viewer: Viewer,
     private readonly config: CesiumFlightConfig,
-    private readonly roadLayer?: ImageryLayer,
     private readonly terrainDetails?: CesiumProceduralTerrainLayer,
     private readonly googlePhotorealistic?: Cesium3DTileset,
     private readonly osmBuildings?: Cesium3DTileset,
@@ -753,7 +745,8 @@ export class CesiumFlightPerformanceController {
     /** Earth-at-Night overlay, held for telemetry and live tuning. */
     private readonly earthAtNight?: ImageryLayer,
     /** Sentinel base, held so the inspector can name index 0 truthfully. */
-    private readonly sentinelLayer?: ImageryLayer
+    private readonly sentinelLayer?: ImageryLayer,
+    private readonly semanticCivilization?: SemanticCivilizationSystem
   ) {
     this.frameTimeEmaMs = 1000 / config.targetFrameRate;
   }
@@ -805,7 +798,6 @@ export class CesiumFlightPerformanceController {
     if (this.sentinelLayer) named.set(this.sentinelLayer, "SENTINEL 3954");
     if (this.earthAtNight) named.set(this.earthAtNight, "EARTH NIGHT 3812");
     if (this.detailLayer) named.set(this.detailLayer, "LOCAL DETAIL");
-    if (this.roadLayer) named.set(this.roadLayer, "road overlay");
 
     const layers: {
       index: number;
@@ -859,7 +851,9 @@ export class CesiumFlightPerformanceController {
   updateFlightState(state: FlightFrameState): void {
     this.frameState = {
       altitudeMeters: Math.max(0, state.altitudeMeters),
-      speedMetersPerSecond: Math.max(0, state.speedMetersPerSecond)
+      speedMetersPerSecond: Math.max(0, state.speedMetersPerSecond),
+      dayFraction: state.dayFraction,
+      nightFactor: state.nightFactor
     };
     this.proceduralOpacity = proceduralWorldOpacityForAltitude(
       this.frameState.altitudeMeters,
@@ -910,12 +904,21 @@ export class CesiumFlightPerformanceController {
       this.earthAtNight.dayAlpha = targets.nightDayAlpha;
       this.earthAtNight.show = targets.nightShow;
     }
-    if (this.roadLayer) {
-      // Keep roads legible in the handoff without letting map paint overwhelm
-      // the clean aerial view at cruise altitude.
-      this.roadLayer.alpha = this.config.roadOverlayAlpha
-        * CesiumMath.lerp(0.2, 1, this.proceduralOpacity);
+    const position = this.viewer.camera.positionCartographic;
+    if (position && this.semanticCivilization) {
+      this.semanticCivilization.update({
+        latitude: CesiumMath.toDegrees(position.latitude),
+        longitude: CesiumMath.toDegrees(position.longitude),
+        groundMetresPerPixel: this.groundMpp,
+        dayFraction: state.dayFraction ?? 0.5,
+        nightFactor: state.nightFactor ?? 0,
+        predictedPositions: state.predictedPositions
+      });
     }
+  }
+
+  get civilizationTelemetry() {
+    return this.semanticCivilization?.telemetry;
   }
 
   destroy(): void {

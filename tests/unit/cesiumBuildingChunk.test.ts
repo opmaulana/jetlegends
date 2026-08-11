@@ -54,11 +54,13 @@ describe("Cesium instanced building chunks", () => {
     expect(gltf.nodes[0].extensions.EXT_mesh_gpu_instancing.attributes).toEqual({
       TRANSLATION: 4,
       ROTATION: 5,
-      SCALE: 6
+      SCALE: 6,
+      _FEATURE_PARAMS: 7
     });
     expect(gltf.nodes[0].extensions.EXT_instance_features.featureIds[0].featureCount).toBe(2);
     expect(gltf.accessors[4].count).toBe(2);
     expect(gltf.accessors[6].max).toEqual([18, 14, 42]);
+    expect(gltf.accessors[7].count).toBe(2);
   });
 
   it("rejects empty chunks before scheduling GPU work", () => {
