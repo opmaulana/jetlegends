@@ -689,7 +689,8 @@ export async function createCesiumFlightViewer(
     googlePhotorealistic,
     osmBuildings,
     detailLayer,
-    earthAtNight
+    earthAtNight,
+    standardSources?.baseLayer
   );
   performance.start();
 
@@ -747,7 +748,9 @@ export class CesiumFlightPerformanceController {
     /** Local high-resolution imagery, blended in by ground resolution. */
     private readonly detailLayer?: ImageryLayer,
     /** Earth-at-Night overlay, held for telemetry and live tuning. */
-    private readonly earthAtNight?: ImageryLayer
+    private readonly earthAtNight?: ImageryLayer,
+    /** Sentinel base, held so the inspector can name index 0 truthfully. */
+    private readonly sentinelLayer?: ImageryLayer
   ) {
     this.frameTimeEmaMs = 1000 / config.targetFrameRate;
   }
@@ -764,19 +767,72 @@ export class CesiumFlightPerformanceController {
   }
 
   /** Planet-imagery telemetry for the development panel. */
+  /**
+   * Live listing of the imagery stack.
+   *
+   * Built because two separate compositing faults — a night overlay above the
+   * detail layer, and a layer alpha left at its default 1.0 — both reached
+   * runtime looking like "the map is broken", with no way to tell which layer
+   * was painting. Naming each layer and reporting its real index, alpha and
+   * masks makes an ordering or opacity bug obvious in one glance instead of
+   * three round trips.
+   */
   get imageryTelemetry(): {
     groundMetresPerPixel: number;
     detailBlend: number;
     detailActive: boolean;
     earthAtNightReady: boolean;
     earthAtNightNightAlpha: number;
+    layerCount: number;
+    layers: {
+      index: number;
+      name: string;
+      show: boolean;
+      ready: boolean;
+      alpha: number;
+      dayAlpha: number;
+      nightAlpha: number;
+    }[];
   } {
+    const collection = this.viewer.imageryLayers;
+    // Identity match against the handles we own, so names are truthful rather
+    // than guessed from provider internals.
+    const named = new Map<ImageryLayer, string>();
+    if (this.sentinelLayer) named.set(this.sentinelLayer, "SENTINEL 3954");
+    if (this.earthAtNight) named.set(this.earthAtNight, "EARTH NIGHT 3812");
+    if (this.detailLayer) named.set(this.detailLayer, "LOCAL DETAIL");
+    if (this.roadLayer) named.set(this.roadLayer, "road overlay");
+
+    const layers: {
+      index: number;
+      name: string;
+      show: boolean;
+      ready: boolean;
+      alpha: number;
+      dayAlpha: number;
+      nightAlpha: number;
+    }[] = [];
+    for (let index = 0; index < collection.length; index += 1) {
+      const layer = collection.get(index);
+      layers.push({
+        index,
+        name: named.get(layer) ?? "unknown",
+        show: layer.show,
+        ready: layer.ready ?? !!layer.imageryProvider,
+        alpha: typeof layer.alpha === "number" ? layer.alpha : 1,
+        dayAlpha: typeof layer.dayAlpha === "number" ? layer.dayAlpha : 1,
+        nightAlpha: typeof layer.nightAlpha === "number" ? layer.nightAlpha : 1
+      });
+    }
+
     return {
       groundMetresPerPixel: this.groundMpp,
       detailBlend: this.detailBlend,
       detailActive: (this.detailLayer?.show ?? false) && this.detailBlend > 0,
       earthAtNightReady: this.earthAtNight !== undefined,
-      earthAtNightNightAlpha: this.earthAtNight?.nightAlpha ?? 0
+      earthAtNightNightAlpha: this.earthAtNight?.alpha ?? 0,
+      layerCount: collection.length,
+      layers
     };
   }
 

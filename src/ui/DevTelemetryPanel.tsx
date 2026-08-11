@@ -263,9 +263,33 @@ export function DevTelemetryPanel(): JSX.Element | null {
             <Row
               label="night 3812"
               value={telemetry.imageryNightReady
-                ? `${telemetry.imageryNightAlpha.toFixed(2)} α · night ${telemetry.imageryNightFactor.toFixed(2)}`
+                ? `${telemetry.imageryNightAlpha.toFixed(3)} α · night ${telemetry.imageryNightFactor.toFixed(2)}`
                 : "unavailable"}
             />
+            {/* The imagery stack, bottom to top. Index order is the whole
+                point: a night overlay above the detail layer is the fault this
+                makes visible at a glance. */}
+            {telemetry.imageryLayers.length > 0 ? (
+              <>
+                <Row
+                  label="imagery stack"
+                  value={`${telemetry.imageryLayers.length} layers · bottom → top`}
+                />
+                {telemetry.imageryLayers.map((layer) => (
+                  <Row
+                    key={layer.index}
+                    label={`  ${layer.index} ${layer.name}`}
+                    value={
+                      `${layer.show ? "on " : "OFF"}`
+                      + ` α${layer.alpha.toFixed(3)}`
+                      + ` d${layer.dayAlpha.toFixed(2)}`
+                      + ` n${layer.nightAlpha.toFixed(2)}`
+                      + `${layer.ready ? "" : " · LOADING"}`
+                    }
+                  />
+                ))}
+              </>
+            ) : null}
             {telemetry.traffic ? (
               <>
                 <Row

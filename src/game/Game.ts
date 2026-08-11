@@ -2670,7 +2670,8 @@ export class Game {
           imageryDetailActive: imagery?.detailActive ?? false,
           imageryNightReady: imagery?.earthAtNightReady ?? false,
           imageryNightAlpha: imagery?.earthAtNightNightAlpha ?? 0,
-          imageryNightFactor: 1 - this.atmosphericState.dayFactor
+          imageryNightFactor: 1 - this.atmosphericState.dayFactor,
+          imageryLayers: imagery?.layers ?? []
         };
       })(),
       plumeLength: this.exhaust.plumeLength,

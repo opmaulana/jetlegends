@@ -430,6 +430,22 @@ export interface DevTelemetry {
   imageryNightAlpha: number;
   /** 0 fully sunlit, 1 fully dark, at the player's position. */
   imageryNightFactor: number;
+  /**
+   * The live imagery stack, bottom to top.
+   *
+   * Ordering and opacity faults in this stack have twice reached runtime
+   * looking simply like "the map is broken". Listing every layer with its real
+   * index, alpha and day/night masks turns that into a one-glance diagnosis.
+   */
+  imageryLayers: {
+    index: number;
+    name: string;
+    show: boolean;
+    ready: boolean;
+    alpha: number;
+    dayAlpha: number;
+    nightAlpha: number;
+  }[];
 
   // ── Nearest live traffic ──────────────────────────────────────────────────
   /**
