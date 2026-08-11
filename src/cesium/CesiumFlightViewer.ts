@@ -553,13 +553,37 @@ export async function createCesiumFlightViewer(
       getHeight: (position: Cartographic) => globe?.getHeight(position)
     };
 
-  // ── Earth at Night ────────────────────────────────────────────────────────
-  // Immediately above Sentinel and below any local detail. It contributes
-  // nothing on the sunlit side (dayAlpha = 0), so a single orbital frame can
-  // show daylight, the terminator and city lights at once — Cesium masks it by
-  // real illumination geometry rather than by a global "is it night for the
-  // player" flag, which would be wrong for any camera seeing more than one time
-  // zone. See `PlanetImagery`.
+  // ── Imagery stack, built bottom-up ────────────────────────────────────────
+  // Sentinel is already the base (index 0). Everything else is *appended*, so
+  // the stack order is whatever order these blocks run in.
+  //
+  // Deliberately not `add(layer, IMAGERY_ORDER.x)`: Cesium's absolute index has
+  // to be within the collection's current length, so adding the night layer at
+  // index 2 when only Sentinel exists throws — and because this runs during
+  // viewer construction, that failure took the whole world down and dropped the
+  // player into the procedural fallback. Appending cannot be out of range.
+
+  // Local detail: above Sentinel, below night. Starts fully transparent and is
+  // blended in by ground resolution — see `detailBlendFor`.
+  let detailLayer: ImageryLayer | undefined;
+  if (planetImageryPlan(worldSource).localDetail && config.useIon) {
+    try {
+      detailLayer = new ImageryLayer(await createGoogleBaseImagery(config));
+      detailLayer.alpha = 0;
+      detailLayer.show = false;
+      viewer.imageryLayers.add(detailLayer);
+    } catch (error) {
+      // Sentinel carries the world without it.
+      console.warn("Local detail imagery unavailable; global imagery only.", error);
+    }
+  }
+
+  // Earth at Night: on top, at every altitude. It contributes nothing on the
+  // sunlit side (dayAlpha = 0), so one orbital frame can show daylight, the
+  // terminator and city lights at once — Cesium masks it by real illumination
+  // geometry rather than by a global "is it night for the player" flag, which
+  // would be wrong for any camera seeing more than one time zone. Faded rather
+  // than covered on descent; see `earthAtNightAlphaFor`.
   let earthAtNight: ImageryLayer | undefined;
   if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
     const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
@@ -569,24 +593,23 @@ export async function createCesiumFlightViewer(
     });
     if (layer) {
       earthAtNight = layer;
-      viewer.imageryLayers.add(layer, IMAGERY_ORDER.earthAtNight);
+      viewer.imageryLayers.add(layer);
     }
   }
 
-  // ── Local detail imagery ──────────────────────────────────────────────────
-  // Above Earth at Night, so descending toward an airport buries the coarse
-  // night dataset under high-resolution imagery instead of smearing Black
-  // Marble across a runway. Starts fully transparent and is blended in by
-  // ground resolution — see `detailBlendFor`.
-  let detailLayer: ImageryLayer | undefined;
-  if (planetImageryPlan(worldSource).localDetail && config.useIon) {
-    try {
-      detailLayer = new ImageryLayer(await createGoogleBaseImagery(config));
-      detailLayer.alpha = 0;
-      viewer.imageryLayers.add(detailLayer, IMAGERY_ORDER.localDetail);
-    } catch (error) {
-      // Sentinel and the night layer carry the world without it.
-      console.warn("Local detail imagery unavailable; global imagery only.", error);
+  // The stack is produced by the *order these blocks run in*, which no unit
+  // test can protect — reordering them would silently bury the night layer
+  // again, which is exactly the defect this ordering exists to fix. Checked
+  // here, where it is cheap and where a mistake is still obvious.
+  if (earthAtNight && detailLayer) {
+    const layers = viewer.imageryLayers;
+    const nightAboveDetail =
+      layers.indexOf(earthAtNight) > layers.indexOf(detailLayer);
+    if (!nightAboveDetail) {
+      console.error(
+        "Imagery stack is inverted: Earth at Night must sit above local detail"
+        + ` (expected ${IMAGERY_ORDER.earthAtNight} > ${IMAGERY_ORDER.localDetail}).`
+      );
     }
   }
 
