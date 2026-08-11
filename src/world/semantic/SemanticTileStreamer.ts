@@ -1,0 +1,245 @@
+import { SemanticTileCodec } from "./SemanticTileCodec";
+import {
+  neighboringTiles,
+  semanticTileKey,
+  semanticTileUrl,
+  webMercatorTileFor,
+  type SemanticTileAddress,
+  type SemanticTileEndpoint,
+  type SemanticTileEnvelope,
+  type SemanticTileKind
+} from "./SemanticWorld";
+
+export interface SemanticStreamPosition {
+  latitude: number;
+  longitude: number;
+  priority?: number;
+}
+
+export interface SemanticTileStreamerStats {
+  active: number;
+  loaded: number;
+  pending: number;
+  failed: number;
+  features: number;
+  bytes: number;
+  evictions: number;
+}
+
+interface ResidentTile<T> {
+  envelope: SemanticTileEnvelope<T>;
+  lastTouched: number;
+  bytes: number;
+}
+
+export interface SemanticTileStreamerOptions<T> {
+  kind: SemanticTileKind;
+  endpoint: SemanticTileEndpoint;
+  overtureRelease: string;
+  availableLevels: readonly number[];
+  maximumResidentTiles?: number;
+  maximumConcurrentRequests?: number;
+  fetchImpl?: typeof fetch;
+  validateFeature?: (feature: T) => boolean;
+  onActivate?: (tile: SemanticTileEnvelope<T>) => void;
+  onDeactivate?: (tile: SemanticTileEnvelope<T>) => void;
+}
+
+/** Shared bounded fetch/decode/LRU engine for RoadGraph and BuildingGraph. */
+export class SemanticTileStreamer<T> {
+  private readonly resident = new Map<string, ResidentTile<T>>();
+  private readonly pending = new Map<string, AbortController>();
+  private readonly active = new Set<string>();
+  private readonly failedUntil = new Map<string, number>();
+  private readonly wanted = new Map<string, { address: SemanticTileAddress; priority: number }>();
+  private failed = 0;
+  private bytes = 0;
+  private evictions = 0;
+  private destroyed = false;
+
+  constructor(private readonly options: SemanticTileStreamerOptions<T>) {}
+
+  get stats(): SemanticTileStreamerStats {
+    let features = 0;
+    for (const tile of this.resident.values()) features += tile.envelope.features.length;
+    return {
+      active: this.active.size,
+      loaded: this.resident.size,
+      pending: this.pending.size,
+      failed: this.failed,
+      features,
+      bytes: this.bytes,
+      evictions: this.evictions
+    };
+  }
+
+  get activeTiles(): readonly SemanticTileEnvelope<T>[] {
+    return [...this.active]
+      .map((key) => this.resident.get(key)?.envelope)
+      .filter((tile): tile is SemanticTileEnvelope<T> => tile !== undefined);
+  }
+
+  update(
+    positions: readonly SemanticStreamPosition[],
+    groundMetresPerPixel: number,
+    radius = 1
+  ): void {
+    if (this.destroyed || positions.length === 0) return;
+    const levels = [...this.options.availableLevels].sort((a, b) => a - b);
+    if (levels.length === 0) return;
+    this.wanted.clear();
+    positions.forEach((position, index) => {
+      for (const [levelIndex, level] of levels.entries()) {
+        const center = webMercatorTileFor(position.latitude, position.longitude, level);
+        // Adaptive ETL writes either a parent or its children, never both. Probe every
+        // advertised level so sparse parent tiles and subdivided dense tiles coexist.
+        // At coarse view scales only the centre is needed from finer levels.
+        const levelRadius =
+          levelIndex === 0 || groundMetresPerPixel < 100 ? radius : Math.min(radius, 0);
+        for (const address of neighboringTiles(center, levelRadius)) {
+          const key = semanticTileKey(address);
+          const priority =
+            (position.priority ?? index) +
+            levelIndex * 0.01 +
+            Math.hypot(address.x - center.x, address.y - center.y);
+          const previous = this.wanted.get(key);
+          if (!previous || priority < previous.priority) {
+            this.wanted.set(key, { address, priority });
+          }
+        }
+      }
+    });
+
+    for (const key of [...this.active]) {
+      if (this.wanted.has(key)) continue;
+      this.active.delete(key);
+      const tile = this.resident.get(key);
+      if (tile) this.options.onDeactivate?.(tile.envelope);
+    }
+    for (const [key, wanted] of this.wanted) {
+      const tile = this.resident.get(key);
+      if (tile) {
+        tile.lastTouched = performance.now();
+        this.activate(key, tile.envelope);
+      } else if (!this.pending.has(key) && (this.failedUntil.get(key) ?? 0) <= performance.now()) {
+        void this.pump(wanted.address, wanted.priority);
+      }
+    }
+    this.evict();
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const controller of this.pending.values()) controller.abort();
+    this.pending.clear();
+    for (const key of [...this.active]) {
+      const tile = this.resident.get(key);
+      if (tile) this.options.onDeactivate?.(tile.envelope);
+    }
+    this.active.clear();
+    this.resident.clear();
+    this.failedUntil.clear();
+    this.bytes = 0;
+  }
+
+  private async pump(address: SemanticTileAddress, priority: number): Promise<void> {
+    const limit = this.options.maximumConcurrentRequests ?? 6;
+    if (this.pending.size >= limit) {
+      const ordered = [...this.wanted.values()].sort((a, b) => a.priority - b.priority);
+      if (
+        !ordered.some(
+          (item, index) =>
+            index < limit &&
+            item.address.z === address.z &&
+            item.address.x === address.x &&
+            item.address.y === address.y
+        )
+      )
+        return;
+    }
+    void priority;
+    const key = semanticTileKey(address);
+    const controller = new AbortController();
+    this.pending.set(key, controller);
+    try {
+      const response = await (this.options.fetchImpl ?? fetch)(
+        semanticTileUrl(this.options.endpoint, address),
+        { signal: controller.signal }
+      );
+      if (!response.ok) {
+        if (response.status === 404) {
+          this.failedUntil.set(key, Number.POSITIVE_INFINITY);
+        } else {
+          this.failed += 1;
+          this.failedUntil.set(key, performance.now() + 10_000);
+        }
+        return;
+      }
+      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (this.options.endpoint.format === "json" && contentType.includes("text/html")) {
+        // SPA development servers commonly return index.html with status 200 for
+        // unknown static paths. Treat that fallback exactly like an absent tile.
+        this.failedUntil.set(key, Number.POSITIVE_INFINITY);
+        return;
+      }
+      const buffer = await response.arrayBuffer();
+      const envelope =
+        this.options.endpoint.format === "json"
+          ? (JSON.parse(new TextDecoder().decode(buffer)) as SemanticTileEnvelope<T>)
+          : SemanticTileCodec.decode<T>(buffer, this.options.kind);
+      if (envelope.overtureRelease !== this.options.overtureRelease) {
+        throw new Error(
+          `Semantic tile ${key} is release ${envelope.overtureRelease}; ` +
+            `manifest is ${this.options.overtureRelease}.`
+        );
+      }
+      if (semanticTileKey(envelope.address) !== key) {
+        throw new Error(`Semantic tile address mismatch for ${key}.`);
+      }
+      const validated = this.options.validateFeature
+        ? envelope.features.filter(this.options.validateFeature)
+        : envelope.features;
+      const residentEnvelope =
+        validated.length === envelope.features.length
+          ? envelope
+          : { ...envelope, features: validated };
+      this.resident.set(key, {
+        envelope: residentEnvelope,
+        lastTouched: performance.now(),
+        bytes: buffer.byteLength
+      });
+      this.bytes += buffer.byteLength;
+      if (this.wanted.has(key)) this.activate(key, residentEnvelope);
+      this.evict();
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.failed += 1;
+        this.failedUntil.set(key, performance.now() + 10_000);
+        console.warn(`Unable to load ${this.options.kind} semantic tile ${key}.`, error);
+      }
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  private activate(key: string, envelope: SemanticTileEnvelope<T>): void {
+    if (this.active.has(key)) return;
+    this.active.add(key);
+    this.options.onActivate?.(envelope);
+  }
+
+  private evict(): void {
+    const maximum = this.options.maximumResidentTiles ?? 96;
+    if (this.resident.size <= maximum) return;
+    const candidates = [...this.resident.entries()]
+      .filter(([key]) => !this.active.has(key) && !this.wanted.has(key))
+      .sort(([, left], [, right]) => left.lastTouched - right.lastTouched);
+    while (this.resident.size > maximum && candidates.length > 0) {
+      const [key, tile] = candidates.shift()!;
+      this.resident.delete(key);
+      this.bytes -= tile.bytes;
+      this.evictions += 1;
+    }
+  }
+}

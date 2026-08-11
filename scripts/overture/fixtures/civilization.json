@@ -1,0 +1,343 @@
+{
+  "roads": [
+    {
+      "id": "overture:transportation:segment:nyc-primary-ew",
+      "subtype": "road",
+      "class": "primary",
+      "name": "Fixture Avenue",
+      "geometry": [
+        [-74.012, 40.713],
+        [-74.006, 40.713],
+        [-74.0, 40.713]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w100@8", "confidence": 0.96 }],
+      "connectors": [
+        { "connector_id": "overture:connector:nyc-west", "at": 0 },
+        { "connector_id": "overture:connector:nyc-center", "at": 0.5 },
+        { "connector_id": "overture:connector:nyc-east", "at": 1 }
+      ],
+      "width_rules": [{ "value": 13.5 }],
+      "surface_rules": [{ "value": "asphalt" }],
+      "speed_limits": [{ "value": 40 }],
+      "access_restrictions": [{ "value": "allowed" }],
+      "road_flags": []
+    },
+    {
+      "id": "overture:transportation:segment:nyc-secondary-ns",
+      "subtype": "road",
+      "class": "secondary",
+      "geometry": [
+        [-74.006, 40.707],
+        [-74.006, 40.713],
+        [-74.006, 40.719]
+      ],
+      "sources": [{ "dataset": "TomTom", "record_id": "tt-nyc-2", "confidence": 0.91 }],
+      "connectors": [
+        { "connector_id": "overture:connector:nyc-south", "at": 0 },
+        { "connector_id": "overture:connector:nyc-center", "at": 0.5 },
+        { "connector_id": "overture:connector:nyc-north", "at": 1 }
+      ],
+      "width_rules": [{ "value": 9 }],
+      "surface_rules": [{ "value": "concrete" }]
+    },
+    {
+      "id": "overture:transportation:segment:nyc-overpass",
+      "subtype": "road",
+      "class": "motorway",
+      "geometry": [
+        [-74.011, 40.709],
+        [-74.004, 40.716]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w200@4" }],
+      "connectors": [
+        { "connector_id": "overture:connector:bridge-a", "at": 0 },
+        { "connector_id": "overture:connector:bridge-b", "at": 1 }
+      ],
+      "width_rules": [{ "value": 18 }],
+      "road_flags": [{ "values": ["is_bridge"], "between": [0, 1] }],
+      "level_rules": [{ "value": 2 }]
+    },
+    {
+      "id": "overture:transportation:segment:nyc-tunnel",
+      "subtype": "road",
+      "class": "trunk",
+      "geometry": [
+        [-74.015, 40.708],
+        [-74.002, 40.721]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w300@2" }],
+      "connectors": [
+        { "connector_id": "overture:connector:tunnel-a", "at": 0 },
+        { "connector_id": "overture:connector:tunnel-b", "at": 1 }
+      ],
+      "road_flags": [{ "values": ["is_tunnel"], "between": [0, 1] }],
+      "level_rules": [{ "value": -1 }]
+    },
+    {
+      "id": "overture:transportation:segment:suburb-residential",
+      "subtype": "road",
+      "class": "residential",
+      "geometry": [
+        [-74.06, 40.915],
+        [-74.052, 40.918],
+        [-74.044, 40.916]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w400@1" }],
+      "connectors": [
+        { "connector_id": "overture:connector:suburb-a", "at": 0 },
+        { "connector_id": "overture:connector:suburb-b", "at": 1 }
+      ],
+      "surface_rules": [{ "value": "paved" }]
+    },
+    {
+      "id": "overture:transportation:segment:small-town-main",
+      "subtype": "road",
+      "class": "tertiary",
+      "geometry": [
+        [-98.205, 38.5],
+        [-98.195, 38.5]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w500@1" }],
+      "connectors": [
+        { "connector_id": "overture:connector:town-a", "at": 0 },
+        { "connector_id": "overture:connector:town-b", "at": 1 }
+      ],
+      "width_rules": [{ "value": 7 }]
+    },
+    {
+      "id": "overture:transportation:segment:rural-track",
+      "subtype": "road",
+      "class": "track",
+      "geometry": [
+        [-109.1, 46.8],
+        [-109.07, 46.82]
+      ],
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w600@1" }],
+      "connectors": [],
+      "surface_rules": [{ "value": "dirt" }]
+    }
+  ],
+  "connectors": [
+    { "id": "overture:connector:nyc-west", "longitude": -74.012, "latitude": 40.713 },
+    { "id": "overture:connector:nyc-center", "longitude": -74.006, "latitude": 40.713 },
+    { "id": "overture:connector:nyc-east", "longitude": -74.0, "latitude": 40.713 },
+    { "id": "overture:connector:nyc-south", "longitude": -74.006, "latitude": 40.707 },
+    { "id": "overture:connector:nyc-north", "longitude": -74.006, "latitude": 40.719 },
+    { "id": "overture:connector:bridge-a", "longitude": -74.011, "latitude": 40.709 },
+    { "id": "overture:connector:bridge-b", "longitude": -74.004, "latitude": 40.716 },
+    { "id": "overture:connector:tunnel-a", "longitude": -74.015, "latitude": 40.708 },
+    { "id": "overture:connector:tunnel-b", "longitude": -74.002, "latitude": 40.721 },
+    { "id": "overture:connector:suburb-a", "longitude": -74.06, "latitude": 40.915 },
+    { "id": "overture:connector:suburb-b", "longitude": -74.044, "latitude": 40.916 },
+    { "id": "overture:connector:town-a", "longitude": -98.205, "latitude": 38.5 },
+    { "id": "overture:connector:town-b", "longitude": -98.195, "latitude": 38.5 }
+  ],
+  "buildings": [
+    {
+      "id": "overture:building:nyc-osm-office",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.008, 40.711],
+            [-74.0065, 40.711],
+            [-74.0065, 40.712],
+            [-74.008, 40.712],
+            [-74.008, 40.711]
+          ]
+        ]
+      },
+      "class": "office",
+      "height": 118,
+      "num_floors": 31,
+      "roof_shape": "flat",
+      "facade_material": "glass",
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w900@7", "confidence": 0.97 }],
+      "confidence": 0.97
+    },
+    {
+      "id": "overture:building:nyc-ml-lshape",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.0055, 40.714],
+            [-74.0035, 40.714],
+            [-74.0035, 40.715],
+            [-74.0044, 40.715],
+            [-74.0044, 40.716],
+            [-74.0055, 40.716],
+            [-74.0055, 40.714]
+          ]
+        ]
+      },
+      "class": "mixed_use",
+      "height": 42,
+      "num_floors": 12,
+      "roof_shape": "flat",
+      "facade_material": "brick",
+      "sources": [
+        { "dataset": "Microsoft ML Buildings", "record_id": "ml-nyc-1", "confidence": 0.84 }
+      ],
+      "confidence": 0.84
+    },
+    {
+      "id": "overture:building:nyc-courtyard",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.01, 40.715],
+            [-74.0075, 40.715],
+            [-74.0075, 40.717],
+            [-74.01, 40.717],
+            [-74.01, 40.715]
+          ],
+          [
+            [-74.0094, 40.7155],
+            [-74.0081, 40.7155],
+            [-74.0081, 40.7165],
+            [-74.0094, 40.7165],
+            [-74.0094, 40.7155]
+          ]
+        ]
+      },
+      "class": "residential apartments",
+      "height": 28,
+      "num_floors": 9,
+      "roof_shape": "flat",
+      "sources": [
+        { "dataset": "Google Open Buildings", "record_id": "gob-nyc-2", "confidence": 0.79 }
+      ],
+      "confidence": 0.79
+    },
+    {
+      "id": "overture:building:nyc-parts-parent",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.003, 40.71],
+            [-74.001, 40.71],
+            [-74.001, 40.712],
+            [-74.003, 40.712],
+            [-74.003, 40.71]
+          ]
+        ]
+      },
+      "class": "hotel",
+      "height": 72,
+      "num_floors": 21,
+      "roof_shape": "flat",
+      "sources": [{ "dataset": "Esri Community Maps", "record_id": "esri-3" }],
+      "confidence": 0.86
+    },
+    {
+      "id": "overture:building:suburb-house",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.052, 40.917],
+            [-74.0517, 40.917],
+            [-74.0517, 40.91725],
+            [-74.052, 40.91725],
+            [-74.052, 40.917]
+          ]
+        ]
+      },
+      "class": "house",
+      "num_floors": 2,
+      "roof_shape": "gabled",
+      "facade_material": "stucco",
+      "sources": [{ "dataset": "Microsoft ML Buildings", "record_id": "ml-suburb-1" }],
+      "confidence": 0.8
+    },
+    {
+      "id": "overture:building:small-town-store",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-98.201, 38.5003],
+            [-98.2004, 38.5003],
+            [-98.2004, 38.5007],
+            [-98.201, 38.5007],
+            [-98.201, 38.5003]
+          ]
+        ]
+      },
+      "class": "retail",
+      "height": 6.5,
+      "roof_shape": "flat",
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w-town-store" }],
+      "confidence": 0.9
+    },
+    {
+      "id": "overture:building:rural-barn",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-109.085, 46.811],
+            [-109.0844, 46.811],
+            [-109.0844, 46.8114],
+            [-109.085, 46.8114],
+            [-109.085, 46.811]
+          ]
+        ]
+      },
+      "class": "barn agricultural",
+      "height": 8,
+      "roof_shape": "gabled",
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "w-rural-barn" }],
+      "confidence": 0.88
+    }
+  ],
+  "parts": [
+    {
+      "id": "overture:building_part:nyc-podium",
+      "building_id": "overture:building:nyc-parts-parent",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.003, 40.71],
+            [-74.001, 40.71],
+            [-74.001, 40.7108],
+            [-74.003, 40.7108],
+            [-74.003, 40.71]
+          ]
+        ]
+      },
+      "height": 14,
+      "num_floors": 3,
+      "roof_shape": "flat",
+      "facade_material": "stone",
+      "sources": [{ "dataset": "Esri Community Maps", "record_id": "esri-part-1" }]
+    },
+    {
+      "id": "overture:building_part:nyc-tower",
+      "building_id": "overture:building:nyc-parts-parent",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.0027, 40.7105],
+            [-74.0014, 40.7105],
+            [-74.0014, 40.7118],
+            [-74.0027, 40.7118],
+            [-74.0027, 40.7105]
+          ]
+        ]
+      },
+      "height": 72,
+      "num_floors": 18,
+      "min_height": 14,
+      "min_floor": 3,
+      "roof_shape": "flat",
+      "facade_material": "glass",
+      "sources": [{ "dataset": "Esri Community Maps", "record_id": "esri-part-2" }]
+    }
+  ]
+}

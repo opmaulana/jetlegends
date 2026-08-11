@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "tileFormatVersion": 1,
+  "overtureRelease": "2026-06-17.0",
+  "overtureSchemaVersion": "2026-06",
+  "generatedAt": "2026-08-11T11:24:52.083Z",
+  "tileAddressing": "web-mercator-zxy",
+  "availableLevels": [
+    10
+  ],
+  "themes": [
+    "transportation",
+    "buildings"
+  ],
+  "roads": {
+    "template": "roads/{z}/{x}/{y}.json",
+    "format": "json"
+  },
+  "buildings": {
+    "template": "buildings/{z}/{x}/{y}.json",
+    "format": "json"
+  },
+  "attribution": [
+    "© Overture Maps Foundation"
+  ],
+  "sourceAttribution": {
+    "OpenStreetMap": [
+      "© OpenStreetMap contributors"
+    ],
+    "Overture": [
+      "© Overture Maps Foundation"
+    ]
+  },
+  "featureFlags": {
+    "roadGraph": true,
+    "buildingGraph": true,
+    "buildingParts": true,
+    "packedBinary": false
+  }
+}
