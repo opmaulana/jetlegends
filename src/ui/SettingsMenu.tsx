@@ -70,7 +70,9 @@ export function SettingsMenu(): JSX.Element {
           <div>
             <div className="field__label">World source</div>
             <span className="field__hint">
-              Google 3D uses ion asset 2275207 and reloads the world with a higher GPU/network cost.
+              Hybrid keeps Cesium terrain, water and OSM buildings and swaps only the
+              imagery for Google 2D satellite. Google 3D uses ion asset 2275207 and reloads
+              the world with a higher GPU/network cost.
             </span>
           </div>
           <div className="segmented">
@@ -79,6 +81,13 @@ export function SettingsMenu(): JSX.Element {
               onClick={() => updateSettings({ worldSource: "cesium-standard" })}
             >
               Cesium
+            </button>
+            <button
+              data-active={settings.worldSource === "hybrid"}
+              disabled={!import.meta.env.VITE_CESIUM_ION_TOKEN?.trim()}
+              onClick={() => updateSettings({ worldSource: "hybrid" })}
+            >
+              Hybrid
             </button>
             <button
               data-active={settings.worldSource === "google-photorealistic"}

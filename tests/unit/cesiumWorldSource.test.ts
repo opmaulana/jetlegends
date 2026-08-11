@@ -26,13 +26,21 @@ describe("Cesium world-source selection", () => {
   });
 
   it("never plans both world pipelines at once", () => {
-    expect(cesiumWorldLoadPlan("cesium-standard")).toEqual({
+    // Asserted as the invariant rather than as an exact object, so adding a
+    // world source or a plan field cannot break a test whose subject is
+    // "exactly one geometry pipeline runs".
+    expect(cesiumWorldLoadPlan("cesium-standard")).toMatchObject({
       standardGeodata: true,
       googleTiles: false
     });
-    expect(cesiumWorldLoadPlan("google-photorealistic")).toEqual({
+    expect(cesiumWorldLoadPlan("google-photorealistic")).toMatchObject({
       standardGeodata: false,
       googleTiles: true
     });
+    for (const source of ["cesium-standard", "hybrid", "google-photorealistic"] as const) {
+      const plan = cesiumWorldLoadPlan(source);
+      expect(plan.standardGeodata && plan.googleTiles).toBe(false);
+      expect(plan.standardGeodata || plan.googleTiles).toBe(true);
+    }
   });
 });

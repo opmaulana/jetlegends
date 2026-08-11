@@ -2,6 +2,9 @@ import type { CesiumWorldSource } from "./CesiumWorldSource";
 
 const DEFAULTS = {
   ionToken: "",
+  googleMapsApiKey: "",
+  googleMapType: "satellite",
+  googleImageryIonAssetId: 3_830_182,
   osmBuildings: true,
   imageryUrl: "/geodata/imagery/{z}/{x}/{y}.jpg",
   terrainUrl: "/geodata/terrain/",
@@ -52,6 +55,27 @@ export interface CesiumFlightConfig {
   ionToken: string;
   /** Whether ion providers should be used. Derived: true when a token exists. */
   useIon: boolean;
+  /**
+   * Google Maps Platform key with the Map Tiles API enabled.
+   *
+   * Only Hybrid mode uses it, and only for the 2D satellite raster. Blank is the
+   * normal "not configured" state and simply makes Hybrid unavailable — it never
+   * degrades into serving ion imagery under the Hybrid name. Billed per session
+   * and per tile, which is why it is opt-in.
+   */
+  googleMapsApiKey: string;
+  /** Derived: true when a Google Maps key exists. */
+  useGoogleMaps: boolean;
+  /** Which Map Tiles raster Hybrid streams, when using a direct Maps key. */
+  googleMapType: "satellite" | "roadmap" | "terrain";
+  /**
+   * ion asset holding Google Maps 2D imagery. Hybrid's default raster route.
+   *
+   * Overridable because ion asset ids are external identifiers that can change,
+   * and hard-coding one with no escape hatch means a broken build the day it
+   * does.
+   */
+  googleImageryIonAssetId: number;
   /** Load the Cesium OSM Buildings tileset (ion only). */
   osmBuildings: boolean;
   imageryUrl: string;
@@ -107,6 +131,12 @@ export function readCesiumFlightConfig(
   );
 
   const ionToken = (environment.VITE_CESIUM_ION_TOKEN || DEFAULTS.ionToken).trim();
+  const googleMapsApiKey = (
+    environment.VITE_GOOGLE_MAPS_API_KEY || DEFAULTS.googleMapsApiKey
+  ).trim();
+  const requestedMapType = (
+    environment.VITE_GOOGLE_MAP_TYPE || DEFAULTS.googleMapType
+  ).trim().toLowerCase();
 
   const proceduralTransitionStartMeters = clamp(
     readNumber(
@@ -123,6 +153,18 @@ export function readCesiumFlightConfig(
     // A blank token is the normal "not configured yet" state, not an error: the
     // viewer degrades to the self-hosted endpoints rather than failing to boot.
     useIon: ionToken.length > 0,
+    googleMapsApiKey,
+    useGoogleMaps: googleMapsApiKey.length > 0,
+    googleMapType:
+      requestedMapType === "roadmap" || requestedMapType === "terrain"
+        ? requestedMapType
+        : "satellite",
+    googleImageryIonAssetId: Math.round(
+      readNumber(
+        environment.VITE_GOOGLE_IMAGERY_ION_ASSET_ID,
+        DEFAULTS.googleImageryIonAssetId
+      )
+    ),
     osmBuildings: readBoolean(environment.VITE_CESIUM_OSM_BUILDINGS, DEFAULTS.osmBuildings),
     imageryUrl: environment.VITE_CESIUM_IMAGERY_URL || DEFAULTS.imageryUrl,
     terrainUrl: environment.VITE_CESIUM_TERRAIN_URL || DEFAULTS.terrainUrl,

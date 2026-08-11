@@ -3,6 +3,7 @@ import {
   Globe2,
   GraduationCap,
   Keyboard,
+  Layers,
   MapPin,
   Play,
   Settings2,
@@ -33,6 +34,10 @@ export function MainMenu({
   const worldSourceStatus = useGameStore((state) => state.worldSourceStatus);
   const updateSettings = useGameStore((state) => state.updateSettings);
   const googleAvailable = Boolean(import.meta.env.VITE_CESIUM_ION_TOKEN?.trim());
+  // Hybrid takes its imagery, terrain and buildings all from ion, so the ion
+  // token is the only requirement. A direct Google Maps key is an optional
+  // override, not a precondition.
+  const hybridAvailable = googleAvailable;
 
   return (
     <div className="menu">
@@ -60,6 +65,26 @@ export function MainMenu({
               <span>
                 <b>Cesium World</b>
                 <small>Fast · terrain + aerial</small>
+              </span>
+            </button>
+            <button
+              className="worldPicker__option"
+              data-active={worldSource === "hybrid"}
+              onClick={() => updateSettings({ worldSource: "hybrid" })}
+              aria-pressed={worldSource === "hybrid"}
+              disabled={!hybridAvailable}
+              title={hybridAvailable
+                ? "Cesium World Terrain and OSM Buildings with Google 2D satellite imagery"
+                : "Add VITE_CESIUM_ION_TOKEN to enable this source"}
+            >
+              <Layers size={17} aria-hidden="true" />
+              <span>
+                <b>Hybrid</b>
+                <small>
+                  {hybridAvailable
+                    ? "Google imagery · Cesium terrain"
+                    : "Cesium ion token required"}
+                </small>
               </span>
             </button>
             <button

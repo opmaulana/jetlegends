@@ -6,6 +6,7 @@ import {
   Credit,
   DynamicAtmosphereLightingType,
   ImageryLayer,
+  type ImageryProvider,
   Ion,
   IonGeocodeProviderType,
   JulianDate,
@@ -28,6 +29,12 @@ import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
 import { CesiumAirportLayer } from "./CesiumAirportLayer";
+import {
+  createGoogleTileSession,
+  fetchIonGoogleImageryEndpoint,
+  googleImageryProvider,
+  ionGoogleImageryProvider
+} from "./GoogleImagery";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
 import { CesiumProceduralTerrainLayer } from "./CesiumProceduralTerrainLayer";
 import type { CesiumSurfaceSampler } from "./CesiumRunwayElevations";
@@ -35,6 +42,7 @@ import {
   GOOGLE_PHOTOREALISTIC_ION_ASSET_ID,
   cesiumWorldLoadPlan,
   resolveCesiumWorldSource,
+  worldSourceFallbackReason,
   type CesiumWorldSource
 } from "./CesiumWorldSource";
 
@@ -158,7 +166,64 @@ export interface CesiumFlightRuntime {
  * endpoints produced by scripts/geodata. ion is preferred when a token exists
  * because it also unlocks the OSM Buildings tileset.
  */
-async function createGeodataSources(config: CesiumFlightConfig): Promise<{
+/**
+ * Google's 2D satellite raster for Hybrid mode.
+ *
+ * Two routes, in order of preference:
+ *
+ *  1. **Cesium ion asset 3830182**, which is Google Maps 2D imagery served as an
+ *     ordinary ion imagery asset. No second credential, no session handshake, no
+ *     expiry to manage, and it bills through the ion token the app already has.
+ *     This is the default.
+ *  2. **Google's Map Tiles API directly**, used only when a Maps Platform key is
+ *     configured — for callers who would rather Google billed them. This is the
+ *     path that needs `createSession`, because CesiumJS has no Google 2D imagery
+ *     provider to do it for you.
+ *
+ * Either way a failure degrades to Cesium World Imagery rather than refusing to
+ * boot: a Hybrid flight with Cesium's raster is still a working globe. The
+ * fallback is logged rather than silent, because "why does Hybrid look like
+ * standard" needs an answer.
+ */
+async function createGoogleBaseImagery(
+  config: CesiumFlightConfig
+): Promise<ImageryProvider> {
+  if (config.useGoogleMaps) {
+    try {
+      const session = await createGoogleTileSession(
+        config.googleMapsApiKey,
+        config.googleMapType
+      );
+      return googleImageryProvider(config.googleMapsApiKey, session);
+    } catch (error) {
+      console.warn(
+        "Google Map Tiles session failed; falling back to the ion-hosted asset.",
+        error
+      );
+    }
+  }
+  try {
+    // Deliberately not `IonImageryProvider.fromAssetId`: ion publishes this
+    // asset as externalType GOOGLE_2D_MAPS, which CesiumJS 1.129 rejects with
+    // "Unrecognized Cesium ion imagery type". The asset is fine — only the
+    // client's type switch is behind. See `fetchIonGoogleImageryEndpoint`.
+    const resolve = () =>
+      fetchIonGoogleImageryEndpoint(config.googleImageryIonAssetId, config.ionToken);
+    return ionGoogleImageryProvider(await resolve(), resolve);
+  } catch (error) {
+    console.warn(
+      `ion asset ${config.googleImageryIonAssetId} unavailable; `
+      + "Hybrid is using Cesium World Imagery.",
+      error
+    );
+    return createWorldImageryAsync();
+  }
+}
+
+async function createGeodataSources(
+  config: CesiumFlightConfig,
+  useGoogleImagery = false
+): Promise<{
   baseLayer: ImageryLayer;
   terrainProvider: TerrainProvider;
 }> {
@@ -166,8 +231,16 @@ async function createGeodataSources(config: CesiumFlightConfig): Promise<{
     // Must be set before any ion-backed asset is requested, including the
     // imagery and terrain calls immediately below.
     Ion.defaultAccessToken = config.ionToken;
+    // Hybrid swaps *only* the raster. Terrain — including the vertex normals and
+    // the water mask below — stays Cesium's, because Google's 2D tiles are
+    // colour and nothing else. Everything downstream of geometry (water
+    // shading, OSM buildings, our own overlays) is therefore unaffected by the
+    // choice of imagery, which is the whole point of the mode.
+    const imageryPromise = useGoogleImagery
+      ? createGoogleBaseImagery(config)
+      : createWorldImageryAsync();
     const [imageryProvider, terrainProvider] = await Promise.all([
-      createWorldImageryAsync(),
+      imageryPromise,
       // Vertex normals give the globe real shading instead of a flat-lit
       // heightmap look.
       //
@@ -287,24 +360,36 @@ export async function createCesiumFlightViewer(
   config: CesiumFlightConfig = readCesiumFlightConfig()
 ): Promise<CesiumFlightRuntime> {
   const requestedWorldSource = config.worldSource;
-  const configuredWorldSource = resolveCesiumWorldSource(requestedWorldSource, config.useIon);
+  const configuredWorldSource = resolveCesiumWorldSource(
+    requestedWorldSource,
+    config.useIon,
+    config.useGoogleMaps
+  );
   const googleRequested = configuredWorldSource === "google-photorealistic";
 
   let googlePhotorealistic: Cesium3DTileset | undefined;
-  let fallbackReason: string | undefined;
-  if (requestedWorldSource === "google-photorealistic" && !config.useIon) {
-    fallbackReason = "Google Photorealistic 3D Tiles requires a Cesium ion access token.";
-    console.warn(`${fallbackReason} Using the standard Cesium world.`);
+  const declinedReason = worldSourceFallbackReason(
+    requestedWorldSource,
+    config.useIon,
+    config.useGoogleMaps
+  );
+  let fallbackReason: string | undefined = declinedReason ?? undefined;
+  if (declinedReason) {
+    console.warn(`${declinedReason} Using the standard Cesium world.`);
   }
 
   let worldSource: CesiumWorldSource = configuredWorldSource;
-  if (googleRequested) Ion.defaultAccessToken = config.ionToken;
-  // This branch is the load boundary: Google never constructs imagery or a
-  // terrain provider, and standard mode never requests the Google tileset.
+  // ion backs terrain and buildings in both Cesium-globe modes and the
+  // photorealistic tileset in the third, so the token is set for all of them.
+  if (config.useIon) Ion.defaultAccessToken = config.ionToken;
+  // This branch is the load boundary: photorealistic never constructs imagery
+  // or a terrain provider, and neither Cesium-globe mode requests the Google
+  // tileset. Hybrid differs from standard by exactly one thing — which raster
+  // `createGeodataSources` builds.
   const loadPlan = cesiumWorldLoadPlan(worldSource);
   let standardSources: Awaited<ReturnType<typeof createGeodataSources>> | undefined =
     loadPlan.standardGeodata
-    ? await createGeodataSources(config)
+    ? await createGeodataSources(config, loadPlan.googleImagery)
     : undefined;
 
   const instantiateViewer = (
@@ -392,7 +477,7 @@ export async function createCesiumFlightViewer(
     }
   }
 
-  const globe = worldSource === "cesium-standard" ? viewer.scene.globe : undefined;
+  const globe = cesiumWorldLoadPlan(worldSource).cesiumGlobe ? viewer.scene.globe : undefined;
   if (globe) {
     globe.maximumScreenSpaceError = config.maximumScreenSpaceError;
     globe.tileCacheSize = config.tileCacheSize;
@@ -455,7 +540,7 @@ export async function createCesiumFlightViewer(
   // hangar and tower outlines. Coverage is uneven — sparse or absent at small
   // fields like Lukla — so AirportAssetKit stays as the fallback.
   let osmBuildings: Cesium3DTileset | undefined;
-  if (worldSource === "cesium-standard" && config.useIon && config.osmBuildings) {
+  if (cesiumWorldLoadPlan(worldSource).osmBuildings && config.useIon && config.osmBuildings) {
     try {
       osmBuildings = await createOsmBuildingsAsync();
       configureBuildingStreaming(osmBuildings);
@@ -472,7 +557,7 @@ export async function createCesiumFlightViewer(
   // to procedural settlements and airport approaches.
   let roadLayer: ImageryLayer | undefined;
   if (
-    worldSource === "cesium-standard"
+    cesiumWorldLoadPlan(worldSource).cesiumGlobe
     && config.roadOverlay
     && config.roadOverlayAlpha > 0
   ) {
