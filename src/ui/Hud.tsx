@@ -203,6 +203,16 @@ export function Hud(): JSX.Element | null {
               AGL {Math.round(hud.radarAltitude)} m · queue {hud.terrainQueued} · building{" "}
               {hud.terrainBuilding}
             </div>
+            {/* Which imagery layer owns the ground. F3 cycles the isolation
+                modes; this says what you are actually looking at. */}
+            {hud.imageryLayerLabel ? (
+              <div
+                className="hud__meta"
+                style={hud.imageryMode === "composite" ? undefined : { color: "#ffb547" }}
+              >
+                IMG {hud.imageryLayerLabel}
+              </div>
+            ) : null}
           </>
         ) : null}
       </div>

@@ -224,6 +224,15 @@ export interface HudSnapshot {
   terrainZoom: number;
   terrainTiles: number;
   terrainProvider: string;
+  /**
+   * Which imagery layer is actually painting the ground, for the HUD.
+   *
+   * Deliberately on the HUD rather than inside the dev telemetry panel: the
+   * question "which map am I looking at" comes up while flying, and gating it
+   * behind a second keypress is how two compositing faults went undiagnosed.
+   */
+  imageryMode: string;
+  imageryLayerLabel: string;
   terrainSurfaceReady: number;
   terrainSurfaceLoading: number;
   terrainQueued: number;
@@ -569,6 +578,8 @@ const defaultHud: HudSnapshot = {
   terrainZoom: -1,
   terrainTiles: 0,
   terrainProvider: "",
+  imageryMode: "composite",
+  imageryLayerLabel: "",
   terrainSurfaceReady: 0,
   terrainSurfaceLoading: 0,
   terrainQueued: 0,

@@ -3163,6 +3163,31 @@ export class Game {
       terrainZoom: this.world.terrainStats?.deepestVisibleZoom ?? -1,
       terrainTiles: this.world.terrainStats?.visibleTiles ?? 0,
       terrainProvider: this.world.terrainProviderName,
+      // Which imagery is actually on the ground right now. Published every
+      // frame — unlike the dev telemetry panel, this is not gated behind a
+      // second keypress, because "which map am I looking at" is a question
+      // that comes up mid-flight.
+      ...(() => {
+        const imagery = this.cesium?.performance.imageryTelemetry;
+        if (!imagery) return { imageryMode: "composite", imageryLayerLabel: "" };
+        const blend = imagery.detailBlend;
+        const night = imagery.earthAtNightNightAlpha;
+        const label = imagery.debugMode !== "composite"
+          ? `ISOLATED ${imagery.debugMode.toUpperCase()}`
+          : blend >= 0.999
+            ? "DETAIL"
+            : blend > 0.001
+              ? `SENTINEL+DETAIL ${(blend * 100).toFixed(0)}%`
+              : "SENTINEL 3954";
+        return {
+          imageryMode: imagery.debugMode,
+          imageryLayerLabel:
+            `${label} · ${imagery.groundMetresPerPixel < 1e6
+              ? `${imagery.groundMetresPerPixel.toFixed(1)} m/px`
+              : "—"}`
+            + ` · night ${night.toFixed(3)}`
+        };
+      })(),
       terrainSurfaceReady: this.world.terrainStats?.surfaceReady ?? 0,
       terrainSurfaceLoading: this.world.terrainStats?.surfaceLoading ?? 0,
       terrainQueued: this.world.terrainStats?.queued ?? 0,
