@@ -22,6 +22,7 @@ import { CloudLayer } from "../world/weather/CloudLayer";
 import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
 import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
+import { nextImageryDebugMode } from "../cesium/PlanetImagery";
 import {
   deriveAtmosphericState,
   type AtmosphericState
@@ -630,6 +631,7 @@ export class Game {
 
     window.addEventListener("resize", this.onResize);
     window.addEventListener("jla-exhaust-tuning", this.onExhaustTuning as EventListener);
+    window.addEventListener("jla-imagery-debug", this.onImageryDebug as EventListener);
     this.onResize();
 
     const bootReady = this.boot(cesiumHost);
@@ -1691,6 +1693,19 @@ export class Game {
    * no handle on the running Game, and giving it one would wire a debug tool
    * into the engine's lifetime for the sake of nine sliders.
    */
+  /**
+   * Cycle the imagery isolation mode.
+   *
+   * Routed as a window event for the same reason the exhaust tuning is: the
+   * dev panel is a React component with no handle on the Cesium runtime, and
+   * giving it one would couple the UI to the world renderer for a debug key.
+   */
+  private readonly onImageryDebug = (): void => {
+    const performance = this.cesium?.performance;
+    if (!performance) return;
+    performance.setImageryDebug(nextImageryDebugMode(performance.imageryDebug));
+  };
+
   private readonly onExhaustTuning = (event: CustomEvent<Partial<ExhaustTuning>>): void => {
     this.exhaust.setTuning(event.detail);
   };
@@ -2671,6 +2686,7 @@ export class Game {
           imageryNightReady: imagery?.earthAtNightReady ?? false,
           imageryNightAlpha: imagery?.earthAtNightNightAlpha ?? 0,
           imageryNightFactor: 1 - this.atmosphericState.dayFactor,
+          imageryDebugMode: imagery?.debugMode ?? "composite",
           imageryLayers: imagery?.layers ?? []
         };
       })(),

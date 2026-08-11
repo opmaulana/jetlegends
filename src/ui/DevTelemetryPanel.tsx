@@ -60,6 +60,14 @@ export function DevTelemetryPanel(): JSX.Element | null {
   // the aircraft to open a menu.
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
+      // F3 cycles the imagery isolation mode: composite → Sentinel → night →
+      // detail. The isolation modes ignore altitude and the sun mask, so a
+      // layer can be inspected at any height and any time of day.
+      if (event.code === "F3") {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("jla-imagery-debug"));
+        return;
+      }
       if (event.code !== "F2") return;
       event.preventDefault();
       updateSettings({ devTelemetry: !useGameStore.getState().settings.devTelemetry });
@@ -271,6 +279,12 @@ export function DevTelemetryPanel(): JSX.Element | null {
                 makes visible at a glance. */}
             {telemetry.imageryLayers.length > 0 ? (
               <>
+                <Row
+                  label="imagery mode (F3)"
+                  value={telemetry.imageryDebugMode === "composite"
+                    ? "COMPOSITE · normal"
+                    : `ISOLATED: ${telemetry.imageryDebugMode.toUpperCase()}`}
+                />
                 <Row
                   label="imagery stack"
                   value={`${telemetry.imageryLayers.length} layers · bottom → top`}

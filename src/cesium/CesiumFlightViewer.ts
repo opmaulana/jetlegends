@@ -33,8 +33,9 @@ import { CesiumAirportLayer } from "./CesiumAirportLayer";
 import {
   IMAGERY_ORDER,
   detailBlendFor,
-  earthAtNightAlphaFor,
   enforceImageryLayerOrder,
+  imageryDebugTargets,
+  type ImageryDebugMode,
   groundMetresPerPixel,
   createEarthAtNightLayer,
   createSentinelLayer,
@@ -732,6 +733,8 @@ export class CesiumFlightPerformanceController {
   private detailBlend = 0;
   /** Ground resolution driving the detail blend, metres per screen pixel. */
   private groundMpp = Number.POSITIVE_INFINITY;
+  /** Imagery isolation mode. `composite` is the shipping behaviour. */
+  private imageryDebugMode: ImageryDebugMode = "composite";
   private frameTimeEmaMs: number;
   private previousFrameTimeMs = 0;
   private lastAdjustmentMs = 0;
@@ -783,6 +786,7 @@ export class CesiumFlightPerformanceController {
     detailActive: boolean;
     earthAtNightReady: boolean;
     earthAtNightNightAlpha: number;
+    debugMode: ImageryDebugMode;
     layerCount: number;
     layers: {
       index: number;
@@ -831,9 +835,25 @@ export class CesiumFlightPerformanceController {
       detailActive: (this.detailLayer?.show ?? false) && this.detailBlend > 0,
       earthAtNightReady: this.earthAtNight !== undefined,
       earthAtNightNightAlpha: this.earthAtNight?.alpha ?? 0,
+      debugMode: this.imageryDebugMode,
       layerCount: collection.length,
       layers
     };
+  }
+
+  /** Current imagery isolation mode. */
+  get imageryDebug(): ImageryDebugMode {
+    return this.imageryDebugMode;
+  }
+
+  /**
+   * Isolate one layer of the imagery stack, or return to the composite.
+   *
+   * Takes effect on the next frame update rather than writing layer state here,
+   * so there is exactly one place that decides alphas.
+   */
+  setImageryDebug(mode: ImageryDebugMode): void {
+    this.imageryDebugMode = mode;
   }
 
   updateFlightState(state: FlightFrameState): void {
@@ -863,11 +883,20 @@ export class CesiumFlightPerformanceController {
         ? detailBlendFor(this.groundMpp, this.detailBlend)
         : 0;
     }
+    // One place decides every layer's alpha, so the shipping path and the
+    // isolation modes cannot drift apart. See `imageryDebugTargets`.
+    const targets = imageryDebugTargets(
+      this.imageryDebugMode,
+      this.detailBlend,
+      this.config.earthAtNight
+    );
+
+    if (this.sentinelLayer) this.sentinelLayer.alpha = targets.sentinelAlpha;
     if (this.detailLayer) {
-      this.detailLayer.alpha = this.detailBlend;
+      this.detailLayer.alpha = targets.detailAlpha;
       // Nothing to draw at zero: skip the layer entirely rather than
       // compositing a fully transparent globe-sized texture every frame.
-      this.detailLayer.show = this.detailBlend > 0.001;
+      this.detailLayer.show = targets.detailShow;
     }
 
     // Earth at Night belongs to the global imagery tier, so its strength is the
@@ -877,11 +906,9 @@ export class CesiumFlightPerformanceController {
     // Night *darkness* is not this layer's job — globe lighting darkens whatever
     // imagery is on the surface. Turning this off leaves night still night.
     if (this.earthAtNight) {
-      this.earthAtNight.alpha = earthAtNightAlphaFor(
-        this.detailBlend,
-        this.config.earthAtNight
-      );
-      this.earthAtNight.show = this.earthAtNight.alpha > 0.002;
+      this.earthAtNight.alpha = targets.nightAlpha;
+      this.earthAtNight.dayAlpha = targets.nightDayAlpha;
+      this.earthAtNight.show = targets.nightShow;
     }
     if (this.roadLayer) {
       // Keep roads legible in the handoff without letting map paint overwhelm

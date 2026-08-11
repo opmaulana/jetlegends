@@ -437,6 +437,8 @@ export interface DevTelemetry {
    * looking simply like "the map is broken". Listing every layer with its real
    * index, alpha and day/night masks turns that into a one-glance diagnosis.
    */
+  /** Active imagery isolation mode; "composite" is normal rendering. */
+  imageryDebugMode: string;
   imageryLayers: {
     index: number;
     name: string;

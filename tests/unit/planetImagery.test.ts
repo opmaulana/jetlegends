@@ -9,6 +9,9 @@ import {
   SENTINEL_LIMIT_MPP,
   EARTH_AT_NIGHT_MAX_ALPHA,
   enforceImageryLayerOrder,
+  imageryDebugTargets,
+  nextImageryDebugMode,
+  IMAGERY_DEBUG_MODES,
   DEFAULT_DETAIL_THRESHOLDS,
   applyEarthAtNightSettings,
   detailBlendFor,
@@ -359,5 +362,68 @@ describe("layer order is enforced, not assumed", () => {
     enforceImageryLayerOrder(layers, sentinel, undefined, [detail]);
     expect(layers.order.indexOf(sentinel)).toBe(0);
     expect(layers.order.indexOf(detail)).toBe(1);
+  });
+});
+
+describe("imagery isolation modes", () => {
+  it("shows Sentinel alone, so a blank base is unambiguous", () => {
+    const t = imageryDebugTargets("sentinel", 1);
+    expect(t.sentinelAlpha).toBe(1);
+    expect(t.nightShow).toBe(false);
+    expect(t.detailShow).toBe(false);
+  });
+
+  it("shows the night dataset at any altitude and in daylight", () => {
+    // detailBlend 1 would normally have faded it to zero, and dayAlpha 0 would
+    // hide it on the sunlit side. Both are overridden — that is the point.
+    const t = imageryDebugTargets("night", 1);
+    expect(t.nightAlpha).toBe(1);
+    expect(t.nightDayAlpha).toBe(1);
+    expect(t.nightShow).toBe(true);
+    expect(t.detailShow).toBe(false);
+  });
+
+  it("respects the night layer being switched off entirely", () => {
+    const t = imageryDebugTargets("night", 0, { ...DEFAULT_EARTH_AT_NIGHT, enabled: false });
+    expect(t.nightShow).toBe(false);
+  });
+
+  it("forces local detail regardless of ground resolution", () => {
+    // Separates "is the provider working" from "is the LOD promoting it".
+    const t = imageryDebugTargets("detail", 0);
+    expect(t.detailAlpha).toBe(1);
+    expect(t.detailShow).toBe(true);
+    expect(t.nightShow).toBe(false);
+    // Sentinel stays underneath, so a missing tile reads as a hole rather than
+    // a black void.
+    expect(t.sentinelAlpha).toBe(1);
+  });
+
+  it("leaves the shipping path untouched in composite mode", () => {
+    for (const blend of [0, 0.5, 1]) {
+      const t = imageryDebugTargets("composite", blend);
+      expect(t.detailAlpha).toBe(blend);
+      expect(t.nightAlpha).toBeCloseTo(earthAtNightAlphaFor(blend), 9);
+      expect(t.nightDayAlpha).toBe(0);
+    }
+  });
+
+  it("never dims Sentinel in any mode", () => {
+    // Sentinel is the fallback beneath everything; dimming it would turn a
+    // missing detail tile into a hole in the planet.
+    for (const mode of IMAGERY_DEBUG_MODES) {
+      expect(imageryDebugTargets(mode, 0.5).sentinelAlpha).toBe(1);
+    }
+  });
+
+  it("cycles through every mode and returns to composite", () => {
+    let mode = IMAGERY_DEBUG_MODES[0];
+    const seen = [mode];
+    for (let i = 0; i < IMAGERY_DEBUG_MODES.length - 1; i += 1) {
+      mode = nextImageryDebugMode(mode);
+      seen.push(mode);
+    }
+    expect(new Set(seen).size).toBe(IMAGERY_DEBUG_MODES.length);
+    expect(nextImageryDebugMode(mode)).toBe("composite");
   });
 });

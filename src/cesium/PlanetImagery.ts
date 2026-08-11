@@ -451,3 +451,115 @@ export function enforceImageryLayerOrder(
   ];
   return before.every((value, index) => value === after[index]);
 }
+
+// ── Debug isolation ─────────────────────────────────────────────────────────
+
+/**
+ * Which part of the imagery stack to look at.
+ *
+ * `composite` is the shipping behaviour; the rest force one layer into view so
+ * a fault can be attributed instead of guessed at. Both compositing bugs that
+ * reached runtime — a night overlay ordered above local detail, and a layer
+ * alpha left at Cesium's default — would have been a five-second diagnosis with
+ * these.
+ */
+export type ImageryDebugMode = "composite" | "sentinel" | "night" | "detail";
+
+export const IMAGERY_DEBUG_MODES: readonly ImageryDebugMode[] = [
+  "composite",
+  "sentinel",
+  "night",
+  "detail"
+];
+
+/** Alphas and masks to force onto the stack this frame. */
+export interface ImageryLayerTargets {
+  sentinelAlpha: number;
+  /** Earth-at-Night layer alpha. */
+  nightAlpha: number;
+  /**
+   * Earth-at-Night `dayAlpha`.
+   *
+   * Normally 0 so the overlay only appears on the dark side. The isolation
+   * modes raise it to 1 so the dataset can be inspected at midday without
+   * having to fly to the terminator or scrub the clock.
+   */
+  nightDayAlpha: number;
+  nightShow: boolean;
+  detailAlpha: number;
+  detailShow: boolean;
+}
+
+/**
+ * What each layer should be doing, for a mode and a detail blend.
+ *
+ * The isolation modes deliberately ignore `detailBlend`. That is the entire
+ * point: the LOD curve is one of the things being debugged, so a mode that
+ * still obeyed it could not answer "is the detail provider even working at this
+ * altitude". Forcing the alphas separates *is the layer loading* from *is the
+ * LOD promoting it*.
+ */
+export function imageryDebugTargets(
+  mode: ImageryDebugMode,
+  detailBlend: number,
+  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT
+): ImageryLayerTargets {
+  const blend = Math.min(1, Math.max(0, Number.isFinite(detailBlend) ? detailBlend : 0));
+
+  switch (mode) {
+    case "sentinel":
+      // Sentinel alone. If this is blank the fault is the base provider, and
+      // nothing above it is worth investigating yet.
+      return {
+        sentinelAlpha: 1,
+        nightAlpha: 0,
+        nightDayAlpha: 0,
+        nightShow: false,
+        detailAlpha: 0,
+        detailShow: false
+      };
+
+    case "night":
+      // Black Marble at full strength over Sentinel, at any altitude and in
+      // daylight. Deliberately *not* the shipping 0.18 — this is for seeing
+      // what the dataset contains, not what it should contribute.
+      return {
+        sentinelAlpha: 1,
+        nightAlpha: 1,
+        nightDayAlpha: 1,
+        nightShow: settings.enabled,
+        detailAlpha: 0,
+        detailShow: false
+      };
+
+    case "detail":
+      // Local detail forced fully opaque regardless of ground resolution, with
+      // Sentinel underneath as the fallback so a missing tile reads as a hole
+      // in the detail layer rather than as a black void.
+      return {
+        sentinelAlpha: 1,
+        nightAlpha: 0,
+        nightDayAlpha: 0,
+        nightShow: false,
+        detailAlpha: 1,
+        detailShow: true
+      };
+
+    case "composite":
+    default:
+      return {
+        sentinelAlpha: 1,
+        nightAlpha: earthAtNightAlphaFor(blend, settings),
+        nightDayAlpha: settings.dayAlpha,
+        nightShow: earthAtNightAlphaFor(blend, settings) > 0.002,
+        detailAlpha: blend,
+        detailShow: blend > 0.001
+      };
+  }
+}
+
+/** Cycle to the next mode, for a single debug hotkey. */
+export function nextImageryDebugMode(mode: ImageryDebugMode): ImageryDebugMode {
+  const index = IMAGERY_DEBUG_MODES.indexOf(mode);
+  return IMAGERY_DEBUG_MODES[(index + 1) % IMAGERY_DEBUG_MODES.length];
+}
