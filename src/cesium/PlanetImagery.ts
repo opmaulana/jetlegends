@@ -76,9 +76,18 @@ export const NATURAL_EARTH_II_ION_ASSET_ID = 3813;
  */
 export const IMAGERY_ORDER = {
   sentinel: 0,
-  localDetail: 1,
-  earthAtNight: 2
+  earthAtNight: 1,
+  localDetail: 2
 } as const;
+
+/**
+ * Hard ceiling on Earth-at-Night's contribution, whatever the config says.
+ *
+ * A misconfigured 0.8 must not be able to reproduce the failure this bound
+ * exists to prevent: Black Marble repainting the land as beige blobs. Tuning
+ * lives below this; it cannot climb past it.
+ */
+export const EARTH_AT_NIGHT_MAX_ALPHA = 0.25;
 
 /**
  * Earth-at-Night appearance.
@@ -100,8 +109,22 @@ export interface EarthAtNightSettings {
    * every camera that can see more than one time zone.
    */
   dayAlpha: number;
-  /** Contribution on the dark side. */
+  /**
+   * Cesium's night-side mask multiplier. Held at 1.
+   *
+   * Strength is controlled through `layer.alpha` instead (see `nightStrength`),
+   * because alpha also has to carry the global-tier LOD fade. Driving intensity
+   * through `nightAlpha` while leaving `alpha` at its default 1.0 is what made
+   * the overlay repaint the planet.
+   */
   nightAlpha: number;
+  /**
+   * Peak overlay strength at full global tier, before LOD fade.
+   *
+   * Black Marble contributes *points and networks*, not ground cover. This is
+   * an accent; anything approaching opacity turns it into a basemap.
+   */
+  nightStrength: number;
   brightness: number;
   contrast: number;
   gamma: number;
@@ -123,28 +146,24 @@ export interface EarthAtNightSettings {
    * small towns are most of what makes the night side read as inhabited.
    */
   colorKeyThreshold: number;
-  /**
-   * Fraction of `nightAlpha` retained at ground level, 0..1.
-   *
-   * Never 0: at night the world must stay night at every altitude. Kept low
-   * because the dataset is far too coarse to magnify — this is a wash, not a
-   * texture.
-   */
-  lowAltitudeFloor: number;
 }
 
 export const DEFAULT_EARTH_AT_NIGHT: EarthAtNightSettings = {
   enabled: true,
   assetId: EARTH_AT_NIGHT_ION_ASSET_ID,
   dayAlpha: 0,
-  nightAlpha: 0.7,
-  brightness: 0.95,
-  contrast: 1.45,
-  gamma: 0.95,
+  nightAlpha: 1,
+  nightStrength: 0.18,
+  // Near-neutral. The previous 1.45 contrast turned every lit region into a
+  // glowing continent; intensity belongs to alpha, not to the tone curve.
+  brightness: 0.75,
+  contrast: 1.15,
+  gamma: 1,
   saturation: 0.85,
   colorKeyEnabled: true,
-  colorKeyThreshold: 0.05,
-  lowAltitudeFloor: 0.22
+  // Conservative: this only removes the near-black backdrop. It does nothing
+  // about over-bright lit pixels, which are an alpha problem.
+  colorKeyThreshold: 0.03
 };
 
 /** Which global imagery a world source uses. */
@@ -344,39 +363,91 @@ export function detailBlendFor(
 
 
 /**
- * How strongly Earth at Night should contribute at a given ground resolution.
+ * Earth-at-Night's effective layer alpha, coupled to the local-detail blend.
  *
- * Night is a lighting condition, so this never reaches zero while the sun is
- * down — the ground must not revert to looking like noon just because the
- * aircraft descended. But Black Marble is a ~500 m/px dataset, and shown at full
- * strength over a runway it is a field of orange blobs, so its contribution is
- * wound down as the player gets close enough to resolve real detail.
+ * ## The rule this encodes
+ *
+ * Earth at Night belongs to the **global imagery tier**, exactly like Sentinel's
+ * coarse levels. It is not a night texture for local flight — Black Marble has
+ * nowhere near the resolution — so its strength is simply the inverse of how
+ * much the local-detail provider has taken over:
  *
  * ```
- *   high altitude   full configured nightAlpha   the civilisation pattern
- *   descent         tapering                     lights soften into a glow
- *   runway          a luminous wash              darkness, not blobs
+ *   alpha = nightStrength × (1 − smoothstep(detailBlend))
  * ```
  *
- * Local night realism — runway lights, lit windows, street lighting — is a
- * separate system. This only has to stop the world looking like daytime.
+ * ```
+ *   detailBlend  0.00   orbit      alpha ≈ 0.18
+ *   detailBlend  0.50   descent    alpha ≈ 0.09
+ *   detailBlend  1.00   local      alpha  = 0
+ * ```
+ *
+ * ## Why there is no floor any more
+ *
+ * An earlier version kept a floor so the world would "stay night at every
+ * altitude". That conflated two different things and produced the defect it was
+ * meant to avoid: a beige Black Marble wash lying on top of Google's imagery at
+ * 25,000 ft.
+ *
+ * Night darkness does not come from this layer. It comes from Cesium's globe
+ * lighting physically darkening whatever imagery is on the surface — Sentinel
+ * or Google alike. Turn this layer off entirely and night is still night. All
+ * this adds is human illumination, and at local scale there is no honest way to
+ * add it from a global dataset.
  */
 export function earthAtNightAlphaFor(
-  metresPerPixel: number,
-  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT,
-  thresholds: DetailBlendThresholds = DEFAULT_DETAIL_THRESHOLDS
+  detailBlend: number,
+  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT
 ): number {
-  const full = settings.nightAlpha;
-  if (!Number.isFinite(metresPerPixel)) return full;
-  // Above the detail band this is the only thing lighting the night side.
-  if (metresPerPixel >= thresholds.enterMpp) return full;
+  const blend = Number.isFinite(detailBlend)
+    ? Math.min(1, Math.max(0, detailBlend))
+    : 0;
+  // Smoothstep so the handover has no visible step as detail arrives.
+  const globalTier = 1 - blend * blend * (3 - 2 * blend);
+  const strength = Math.max(0, settings.nightStrength);
+  return Math.min(EARTH_AT_NIGHT_MAX_ALPHA, strength * globalTier);
+}
 
-  const floor = full * settings.lowAltitudeFloor;
-  if (metresPerPixel <= thresholds.fullMpp) return floor;
+/**
+ * Force the imagery collection into its architectural order.
+ *
+ * Provider promises resolve independently, and insertion order is therefore not
+ * something the construction code can guarantee on its own. This is the
+ * backstop: Sentinel on the bottom, the night overlay directly above it, and
+ * every local-detail layer above that. Called after any layer is added,
+ * replaced, or the world source changes.
+ *
+ * Returns whether the collection already satisfied the invariant, so a caller
+ * can report a violation rather than silently repairing one for ever.
+ */
+export function enforceImageryLayerOrder(
+  layers: {
+    length: number;
+    indexOf(layer: ImageryLayer): number;
+    lowerToBottom(layer: ImageryLayer): void;
+    raiseToTop(layer: ImageryLayer): void;
+  },
+  sentinel: ImageryLayer | undefined,
+  earthAtNight: ImageryLayer | undefined,
+  detail: readonly ImageryLayer[] = []
+): boolean {
+  const before = [
+    sentinel ? layers.indexOf(sentinel) : -1,
+    earthAtNight ? layers.indexOf(earthAtNight) : -1,
+    ...detail.map((layer) => layers.indexOf(layer))
+  ];
 
-  // Linear across the same band the detail layer ramps over, so the two move
-  // together: as real imagery arrives, the coarse night texture steps back.
-  const t = (metresPerPixel - thresholds.fullMpp)
-    / Math.max(1e-6, thresholds.enterMpp - thresholds.fullMpp);
-  return floor + (full - floor) * Math.min(1, Math.max(0, t));
+  // Bottom-up: each raiseToTop puts the next layer above everything already
+  // placed, which yields exactly the intended stack regardless of how they
+  // arrived.
+  if (sentinel) layers.lowerToBottom(sentinel);
+  if (earthAtNight) layers.raiseToTop(earthAtNight);
+  for (const layer of detail) layers.raiseToTop(layer);
+
+  const after = [
+    sentinel ? layers.indexOf(sentinel) : -1,
+    earthAtNight ? layers.indexOf(earthAtNight) : -1,
+    ...detail.map((layer) => layers.indexOf(layer))
+  ];
+  return before.every((value, index) => value === after[index]);
 }

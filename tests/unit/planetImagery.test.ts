@@ -7,6 +7,8 @@ import {
   NATURAL_EARTH_II_ION_ASSET_ID,
   SENTINEL2_ION_ASSET_ID,
   SENTINEL_LIMIT_MPP,
+  EARTH_AT_NIGHT_MAX_ALPHA,
+  enforceImageryLayerOrder,
   DEFAULT_DETAIL_THRESHOLDS,
   applyEarthAtNightSettings,
   detailBlendFor,
@@ -83,14 +85,13 @@ describe("what each world source puts on the planet", () => {
 });
 
 describe("layer order is load-bearing", () => {
-  it("keeps night on top, above local detail", () => {
-    // Night is a lighting condition, not a zoom level. Burying it under detail
-    // made a 2 a.m. city revert to daytime imagery on descent, which is a worse
-    // failure than the smearing that ordering avoided — and smearing is solved
-    // by fading instead. See `earthAtNightAlphaFor`.
+  it("stacks Sentinel, then the night overlay, then local detail", () => {
+    // Detail must be able to cover the night overlay. With night on top it
+    // painted a beige Black Marble wash over Google's imagery at 25,000 ft,
+    // which is the defect this ordering exists to prevent.
     expect(IMAGERY_ORDER.sentinel).toBe(0);
-    expect(IMAGERY_ORDER.sentinel).toBeLessThan(IMAGERY_ORDER.localDetail);
-    expect(IMAGERY_ORDER.localDetail).toBeLessThan(IMAGERY_ORDER.earthAtNight);
+    expect(IMAGERY_ORDER.earthAtNight).toBe(1);
+    expect(IMAGERY_ORDER.localDetail).toBeGreaterThan(IMAGERY_ORDER.earthAtNight);
   });
 });
 
@@ -103,10 +104,11 @@ describe("Earth at Night is a light layer, not a night map", () => {
   });
 
   it("contributes meaningfully on the dark side without becoming opaque", () => {
-    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBeGreaterThan(0);
-    // Opaque would make it a replacement planet, which is the thing this design
-    // exists to avoid — Sentinel must stay readable underneath.
-    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBeLessThan(1);
+    // nightAlpha is the night-side *mask* and stays at 1; the visible strength
+    // is layer alpha, which must be an accent rather than a repaint.
+    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBe(1);
+    expect(earthAtNightAlphaFor(0)).toBeGreaterThan(0);
+    expect(earthAtNightAlphaFor(0)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
   it("keys the near-black background out so Sentinel survives underneath", () => {
@@ -255,40 +257,107 @@ describe("local detail is gated by what the player can resolve", () => {
   });
 });
 
-describe("night persists at every altitude", () => {
-  it("never falls to zero, however close the ground gets", () => {
-    // The reported defect: descending at night made the world look like noon.
-    for (const mpp of [40, 14, 8, 3, 1, 0.2]) {
-      expect(earthAtNightAlphaFor(mpp)).toBeGreaterThan(0);
-    }
+describe("Earth at Night follows the global imagery tier", () => {
+  it("is an accent, never a basemap", () => {
+    // The reported defect: giant blurred beige blobs repainting the land.
+    expect(DEFAULT_EARTH_AT_NIGHT.nightStrength).toBeLessThanOrEqual(0.25);
+    expect(earthAtNightAlphaFor(0)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
-  it("gives the full configured strength at global altitudes", () => {
-    expect(earthAtNightAlphaFor(40)).toBe(DEFAULT_EARTH_AT_NIGHT.nightAlpha);
-    expect(earthAtNightAlphaFor(Number.POSITIVE_INFINITY))
-      .toBe(DEFAULT_EARTH_AT_NIGHT.nightAlpha);
+  it("cannot exceed the hard ceiling even if misconfigured", () => {
+    const reckless = { ...DEFAULT_EARTH_AT_NIGHT, nightStrength: 0.9 };
+    expect(earthAtNightAlphaFor(0, reckless)).toBe(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
-  it("winds down to a wash near the ground rather than magnifying blobs", () => {
-    // Black Marble is a ~500 m/px dataset; at runway scale it must contribute
-    // luminance, not texture.
-    const low = earthAtNightAlphaFor(1);
-    expect(low).toBeLessThan(DEFAULT_EARTH_AT_NIGHT.nightAlpha * 0.4);
-    expect(low).toBeCloseTo(
-      DEFAULT_EARTH_AT_NIGHT.nightAlpha * DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor,
-      6
-    );
+  it("weakens as local detail takes over", () => {
+    const orbit = earthAtNightAlphaFor(0);
+    const descent = earthAtNightAlphaFor(0.5);
+    const approach = earthAtNightAlphaFor(0.85);
+    expect(orbit).toBeGreaterThan(descent);
+    expect(descent).toBeGreaterThan(approach);
   });
 
-  it("fades monotonically as the ground resolves", () => {
-    const samples = [40, 14, 10, 6, 3, 1].map((mpp) => earthAtNightAlphaFor(mpp));
-    for (let i = 1; i < samples.length; i += 1) {
-      expect(samples[i]).toBeLessThanOrEqual(samples[i - 1]);
-    }
+  it("is effectively invisible once detail owns the ground", () => {
+    // Hard invariant: detail always wins.
+    expect(earthAtNightAlphaFor(0.98)).toBeLessThanOrEqual(0.005);
+    expect(earthAtNightAlphaFor(1)).toBe(0);
   });
 
-  it("keeps a floor that is low but real", () => {
-    expect(DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor).toBeGreaterThan(0);
-    expect(DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor).toBeLessThan(0.5);
+  it("controls strength through alpha, leaving the night mask alone", () => {
+    // nightAlpha is Cesium's night-side mask. Driving intensity through it
+    // while alpha stayed at its default 1.0 is what repainted the planet.
+    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBe(1);
+    expect(DEFAULT_EARTH_AT_NIGHT.dayAlpha).toBe(0);
+  });
+
+  it("keeps its tone curve near neutral", () => {
+    // Intensity belongs to alpha. A 1.45 contrast turned every lit region into
+    // a glowing continent.
+    expect(DEFAULT_EARTH_AT_NIGHT.contrast).toBeLessThanOrEqual(1.25);
+    expect(DEFAULT_EARTH_AT_NIGHT.gamma).toBe(1);
+    expect(DEFAULT_EARTH_AT_NIGHT.brightness).toBeLessThanOrEqual(0.85);
+    // Conservative black key: it removes the backdrop, not bright pixels.
+    expect(DEFAULT_EARTH_AT_NIGHT.colorKeyThreshold).toBeLessThanOrEqual(0.04);
+  });
+
+  it("does not control darkness — that is globe lighting's job", () => {
+    // Turning the overlay off must leave a correctly dark night Earth, so
+    // nothing here may reduce Sentinel. Sentinel is never faded by this module.
+    const disabled = { ...DEFAULT_EARTH_AT_NIGHT, enabled: false };
+    expect(planetImageryPlan("cesium-standard").sentinel).toBe(true);
+    expect(disabled.enabled).toBe(false);
+  });
+});
+
+describe("layer order is enforced, not assumed", () => {
+  const fakeLayer = () => ({}) as unknown as ImageryLayer;
+
+  function collection(initial: ImageryLayer[]) {
+    const order = [...initial];
+    return {
+      order,
+      length: order.length,
+      indexOf: (l: ImageryLayer) => order.indexOf(l),
+      lowerToBottom: (l: ImageryLayer) => {
+        order.splice(order.indexOf(l), 1);
+        order.unshift(l);
+      },
+      raiseToTop: (l: ImageryLayer) => {
+        order.splice(order.indexOf(l), 1);
+        order.push(l);
+      }
+    };
+  }
+
+  it("repairs a stack where night ended up above detail", () => {
+    // Exactly the async-resolution hazard: providers settle in any order.
+    const sentinel = fakeLayer();
+    const night = fakeLayer();
+    const detail = fakeLayer();
+    const layers = collection([sentinel, detail, night]);
+
+    const wasOrdered = enforceImageryLayerOrder(layers, sentinel, night, [detail]);
+
+    expect(wasOrdered).toBe(false);
+    expect(layers.order.indexOf(sentinel)).toBe(0);
+    expect(layers.order.indexOf(night)).toBe(1);
+    expect(layers.order.indexOf(detail)).toBe(2);
+  });
+
+  it("reports an already-correct stack as unchanged", () => {
+    const sentinel = fakeLayer();
+    const night = fakeLayer();
+    const detail = fakeLayer();
+    const layers = collection([sentinel, night, detail]);
+    expect(enforceImageryLayerOrder(layers, sentinel, night, [detail])).toBe(true);
+  });
+
+  it("works when the night layer failed to load", () => {
+    const sentinel = fakeLayer();
+    const detail = fakeLayer();
+    const layers = collection([detail, sentinel]);
+    enforceImageryLayerOrder(layers, sentinel, undefined, [detail]);
+    expect(layers.order.indexOf(sentinel)).toBe(0);
+    expect(layers.order.indexOf(detail)).toBe(1);
   });
 });

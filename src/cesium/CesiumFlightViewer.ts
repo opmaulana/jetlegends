@@ -34,6 +34,7 @@ import {
   IMAGERY_ORDER,
   detailBlendFor,
   earthAtNightAlphaFor,
+  enforceImageryLayerOrder,
   groundMetresPerPixel,
   createEarthAtNightLayer,
   createSentinelLayer,
@@ -620,6 +621,22 @@ export async function createCesiumFlightViewer(
     }
   }
 
+  // Provider promises resolve independently, so insertion order is not
+  // something the code above can guarantee. Force the architectural stack and
+  // report if it had drifted — a night overlay that ends up above the detail
+  // layer is exactly how Black Marble came to cover Google's imagery.
+  {
+    const ordered = enforceImageryLayerOrder(
+      viewer.imageryLayers,
+      standardSources?.baseLayer,
+      earthAtNight,
+      detailLayer ? [detailLayer] : []
+    );
+    if (!ordered) {
+      console.warn("Imagery layers were out of order; corrected to Sentinel → night → detail.");
+    }
+  }
+
   // Real OpenStreetMap building footprints. This is what replaces the
   // procedural grey-box cityscape, and at airports it supplies genuine terminal,
   // hangar and tower outlines. Coverage is uneven — sparse or absent at small
@@ -797,14 +814,18 @@ export class CesiumFlightPerformanceController {
       this.detailLayer.show = this.detailBlend > 0.001;
     }
 
-    // Night is a lighting condition, not a zoom level: Earth at Night stays on
-    // top at every altitude and is *faded* rather than covered, so descending
-    // never makes a 2 a.m. city revert to looking like noon.
+    // Earth at Night belongs to the global imagery tier, so its strength is the
+    // inverse of how far the local-detail provider has taken over. Driven
+    // through `alpha`; `nightAlpha` stays at 1 and is Cesium's night-side mask.
+    //
+    // Night *darkness* is not this layer's job — globe lighting darkens whatever
+    // imagery is on the surface. Turning this off leaves night still night.
     if (this.earthAtNight) {
-      this.earthAtNight.nightAlpha = earthAtNightAlphaFor(
-        this.groundMpp,
+      this.earthAtNight.alpha = earthAtNightAlphaFor(
+        this.detailBlend,
         this.config.earthAtNight
       );
+      this.earthAtNight.show = this.earthAtNight.alpha > 0.002;
     }
     if (this.roadLayer) {
       // Keep roads legible in the handoff without letting map paint overwhelm
