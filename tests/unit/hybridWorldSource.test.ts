@@ -213,7 +213,7 @@ describe("the ion-proxied Google 2D route", () => {
     // dropping /v1 gives 404, and dropping the key gives 401.
     const endpoint = await fetchIonGoogleImageryEndpoint(3_830_182, "TOKEN", okFetch);
     const provider = ionGoogleImageryProvider(endpoint, async () => endpoint);
-    expect(provider.url).toContain("/v1/2dtiles/{z}/{x}/{y}");
+    expect(String((provider as unknown as { url: unknown }).url)).toContain("/v1/2dtiles/{z}/{x}/{y}");
   });
 
   it("passes ion's own attributions through rather than inventing one", async () => {

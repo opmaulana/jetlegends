@@ -1,10 +1,16 @@
 import type { CesiumWorldSource } from "./CesiumWorldSource";
+import {
+  DEFAULT_EARTH_AT_NIGHT,
+  SENTINEL2_ION_ASSET_ID,
+  type EarthAtNightSettings
+} from "./PlanetImagery";
 
 const DEFAULTS = {
   ionToken: "",
   googleMapsApiKey: "",
   googleMapType: "satellite",
   googleImageryIonAssetId: 3_830_182,
+  sentinelAssetId: SENTINEL2_ION_ASSET_ID,
   osmBuildings: true,
   imageryUrl: "/geodata/imagery/{z}/{x}/{y}.jpg",
   terrainUrl: "/geodata/terrain/",
@@ -76,6 +82,16 @@ export interface CesiumFlightConfig {
    * does.
    */
   googleImageryIonAssetId: number;
+  /**
+   * Sentinel-2 ion asset — the global Earth imagery base.
+   *
+   * Overridable, but never to Natural Earth II (3813): that asset is explicitly
+   * excluded from this design and must not appear as a base, a fallback or a
+   * night layer.
+   */
+  sentinelAssetId: number;
+  /** Earth-at-Night appearance. Development tuning, not player-facing. */
+  earthAtNight: EarthAtNightSettings;
   /** Load the Cesium OSM Buildings tileset (ion only). */
   osmBuildings: boolean;
   imageryUrl: string;
@@ -159,6 +175,29 @@ export function readCesiumFlightConfig(
       requestedMapType === "roadmap" || requestedMapType === "terrain"
         ? requestedMapType
         : "satellite",
+    sentinelAssetId: Math.round(
+      readNumber(environment.VITE_CESIUM_SENTINEL_ASSET_ID, DEFAULTS.sentinelAssetId)
+    ),
+    earthAtNight: {
+      ...DEFAULT_EARTH_AT_NIGHT,
+      enabled: readBoolean(
+        environment.VITE_EARTH_AT_NIGHT,
+        DEFAULT_EARTH_AT_NIGHT.enabled
+      ),
+      nightAlpha: clamp(
+        readNumber(environment.VITE_EARTH_AT_NIGHT_ALPHA, DEFAULT_EARTH_AT_NIGHT.nightAlpha),
+        0,
+        1
+      ),
+      colorKeyThreshold: clamp(
+        readNumber(
+          environment.VITE_EARTH_AT_NIGHT_COLOR_KEY,
+          DEFAULT_EARTH_AT_NIGHT.colorKeyThreshold
+        ),
+        0,
+        0.5
+      )
+    },
     googleImageryIonAssetId: Math.round(
       readNumber(
         environment.VITE_GOOGLE_IMAGERY_ION_ASSET_ID,

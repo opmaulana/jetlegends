@@ -1,0 +1,235 @@
+import { Color, ImageryLayer } from "cesium";
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_EARTH_AT_NIGHT,
+  EARTH_AT_NIGHT_ION_ASSET_ID,
+  IMAGERY_ORDER,
+  NATURAL_EARTH_II_ION_ASSET_ID,
+  SENTINEL2_ION_ASSET_ID,
+  DEFAULT_DETAIL_THRESHOLDS,
+  applyEarthAtNightSettings,
+  detailBlendFor,
+  groundMetresPerPixel,
+  createEarthAtNightLayer,
+  planetImageryPlan
+} from "../../src/cesium/PlanetImagery";
+import { readCesiumFlightConfig } from "../../src/cesium/CesiumFlightConfig";
+import type { CesiumWorldSource } from "../../src/cesium/CesiumWorldSource";
+
+/**
+ * The planetary imagery stack.
+ *
+ * The invariant under test: there is **one Earth**. Sentinel-2 is the planet and
+ * stays there through local midnight; Earth at Night adds human light emission
+ * to the dark side of that same planet. Sunset changes the lighting, never the
+ * dataset.
+ */
+
+const ALL: CesiumWorldSource[] = ["cesium-standard", "hybrid", "google-photorealistic"];
+
+describe("the global imagery datasets", () => {
+  it("uses Sentinel-2 as the Earth", () => {
+    expect(SENTINEL2_ION_ASSET_ID).toBe(3954);
+  });
+
+  it("uses Earth at Night for human light emission", () => {
+    expect(EARTH_AT_NIGHT_ION_ASSET_ID).toBe(3812);
+    expect(DEFAULT_EARTH_AT_NIGHT.assetId).toBe(3812);
+  });
+
+  it("never loads Natural Earth II, in any mode, for any purpose", () => {
+    // Not a base, not a fallback, not a night layer, not a transition layer.
+    for (const source of ALL) {
+      expect(planetImageryPlan(source).assetIds).not.toContain(NATURAL_EARTH_II_ION_ASSET_ID);
+    }
+    expect(readCesiumFlightConfig().sentinelAssetId)
+      .not.toBe(NATURAL_EARTH_II_ION_ASSET_ID);
+    expect(readCesiumFlightConfig().earthAtNight.assetId)
+      .not.toBe(NATURAL_EARTH_II_ION_ASSET_ID);
+  });
+});
+
+describe("what each world source puts on the planet", () => {
+  it("gives both Cesium-globe modes Sentinel plus Earth at Night", () => {
+    for (const source of ["cesium-standard", "hybrid"] as const) {
+      const plan = planetImageryPlan(source);
+      expect(plan.sentinel).toBe(true);
+      expect(plan.earthAtNight).toBe(true);
+      expect(plan.assetIds).toEqual([SENTINEL2_ION_ASSET_ID, EARTH_AT_NIGHT_ION_ASSET_ID]);
+    }
+  });
+
+  it("offers local detail only in the mode that has a detail provider", () => {
+    expect(planetImageryPlan("hybrid").localDetail).toBe(true);
+    expect(planetImageryPlan("cesium-standard").localDetail).toBe(false);
+  });
+
+  it("puts no imagery at all behind Google Photorealistic", () => {
+    // Google's 3D tiles carry their own geometry and colour. A Sentinel globe
+    // behind them is a second Earth nobody can see, paid for in bandwidth and
+    // depth conflicts.
+    const plan = planetImageryPlan("google-photorealistic");
+    expect(plan.sentinel).toBe(false);
+    expect(plan.earthAtNight).toBe(false);
+    expect(plan.localDetail).toBe(false);
+    expect(plan.assetIds).toHaveLength(0);
+  });
+});
+
+describe("layer order is load-bearing", () => {
+  it("stacks Sentinel, then night, then local detail", () => {
+    // Night above Sentinel so it can add light to it; below local detail so a
+    // descent buries the coarse night dataset under high-resolution imagery
+    // rather than smearing Black Marble across a runway.
+    expect(IMAGERY_ORDER.sentinel).toBeLessThan(IMAGERY_ORDER.earthAtNight);
+    expect(IMAGERY_ORDER.earthAtNight).toBeLessThan(IMAGERY_ORDER.localDetail);
+    expect(IMAGERY_ORDER.sentinel).toBe(0);
+  });
+});
+
+describe("Earth at Night is a light layer, not a night map", () => {
+  it("contributes nothing on the sunlit side", () => {
+    // The whole reason a single orbital frame can show daylight, terminator and
+    // city lights at once. A global "is it night for the player" boolean would
+    // be wrong for any camera seeing more than one time zone.
+    expect(DEFAULT_EARTH_AT_NIGHT.dayAlpha).toBe(0);
+  });
+
+  it("contributes meaningfully on the dark side without becoming opaque", () => {
+    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBeGreaterThan(0);
+    // Opaque would make it a replacement planet, which is the thing this design
+    // exists to avoid — Sentinel must stay readable underneath.
+    expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBeLessThan(1);
+  });
+
+  it("keys the near-black background out so Sentinel survives underneath", () => {
+    expect(DEFAULT_EARTH_AT_NIGHT.colorKeyEnabled).toBe(true);
+    // Too high and dim settlements are keyed away with the background, which is
+    // the more damaging error: small towns are most of what makes the night
+    // side read as inhabited.
+    expect(DEFAULT_EARTH_AT_NIGHT.colorKeyThreshold).toBeGreaterThan(0);
+    expect(DEFAULT_EARTH_AT_NIGHT.colorKeyThreshold).toBeLessThan(0.15);
+  });
+
+  it("writes every appearance value onto the layer", () => {
+    const layer = Object.create(ImageryLayer.prototype) as ImageryLayer;
+    applyEarthAtNightSettings(layer, DEFAULT_EARTH_AT_NIGHT);
+    expect(layer.dayAlpha).toBe(0);
+    expect(layer.nightAlpha).toBe(DEFAULT_EARTH_AT_NIGHT.nightAlpha);
+    expect(layer.brightness).toBe(DEFAULT_EARTH_AT_NIGHT.brightness);
+    expect(layer.contrast).toBe(DEFAULT_EARTH_AT_NIGHT.contrast);
+    expect(layer.gamma).toBe(DEFAULT_EARTH_AT_NIGHT.gamma);
+    expect(layer.saturation).toBe(DEFAULT_EARTH_AT_NIGHT.saturation);
+    expect((layer.colorToAlpha as Color | undefined)?.equals(Color.BLACK)).toBe(true);
+    expect(layer.colorToAlphaThreshold).toBe(DEFAULT_EARTH_AT_NIGHT.colorKeyThreshold);
+  });
+
+  it("turns colour keying off cleanly rather than leaving a stale key", () => {
+    const layer = Object.create(ImageryLayer.prototype) as ImageryLayer;
+    applyEarthAtNightSettings(layer, DEFAULT_EARTH_AT_NIGHT);
+    applyEarthAtNightSettings(layer, { ...DEFAULT_EARTH_AT_NIGHT, colorKeyEnabled: false });
+    expect(layer.colorToAlpha).toBeUndefined();
+  });
+
+  it("is a property write, not a provider rebuild", () => {
+    // Time of day must never cause providers to be recreated: a day/night scrub
+    // would otherwise thrash the network and leak layers.
+    const layer = Object.create(ImageryLayer.prototype) as ImageryLayer;
+    applyEarthAtNightSettings(layer, DEFAULT_EARTH_AT_NIGHT);
+    const before = layer.imageryProvider;
+    applyEarthAtNightSettings(layer, { ...DEFAULT_EARTH_AT_NIGHT, nightAlpha: 0.3 });
+    expect(layer.imageryProvider).toBe(before);
+    expect(layer.nightAlpha).toBe(0.3);
+  });
+});
+
+describe("a night-layer failure never blanks the Earth", () => {
+  it("returns null and reports once instead of throwing", async () => {
+    const errors: unknown[] = [];
+    // Asset id that cannot resolve without a token in the test environment.
+    const layer = await createEarthAtNightLayer(
+      { ...DEFAULT_EARTH_AT_NIGHT, assetId: -1 },
+      (error) => errors.push(error)
+    );
+    expect(layer).toBeNull();
+    expect(errors).toHaveLength(1);
+  });
+
+  it("builds nothing when the layer is disabled", async () => {
+    const layer = await createEarthAtNightLayer({
+      ...DEFAULT_EARTH_AT_NIGHT,
+      enabled: false
+    });
+    expect(layer).toBeNull();
+  });
+});
+
+describe("configuration", () => {
+  it("defaults Sentinel and Earth at Night to the intended assets", () => {
+    const config = readCesiumFlightConfig();
+    expect(config.sentinelAssetId).toBe(SENTINEL2_ION_ASSET_ID);
+    expect(config.earthAtNight.assetId).toBe(EARTH_AT_NIGHT_ION_ASSET_ID);
+    expect(config.earthAtNight.dayAlpha).toBe(0);
+  });
+});
+
+describe("local detail is gated by what the player can resolve", () => {
+  it("measures ground resolution rather than trusting altitude alone", () => {
+    // The same altitude looks completely different through a narrow FOV on a
+    // 4K display than a wide one on a laptop.
+    const high = groundMetresPerPixel(11_000, Math.PI / 3, 1080);
+    const low = groundMetresPerPixel(300, Math.PI / 3, 1080);
+    expect(high).toBeGreaterThan(low);
+    // A taller viewport resolves more ground per pixel, i.e. a smaller number.
+    expect(groundMetresPerPixel(11_000, Math.PI / 3, 2160)).toBeLessThan(high);
+    expect(groundMetresPerPixel(11_000, Math.PI / 3, 0)).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it("loads no detail at global resolutions", () => {
+    expect(detailBlendFor(40, 0)).toBe(0);
+    expect(detailBlendFor(Number.POSITIVE_INFINITY, 0)).toBe(0);
+  });
+
+  it("goes fully detailed once the ground is close enough to resolve", () => {
+    expect(detailBlendFor(DEFAULT_DETAIL_THRESHOLDS.fullMpp, 0)).toBe(1);
+    expect(detailBlendFor(1, 0)).toBe(1);
+  });
+
+  it("ramps smoothly between eligible and dominant", () => {
+    const mid = detailBlendFor(8, 0);
+    expect(mid).toBeGreaterThan(0);
+    expect(mid).toBeLessThan(1);
+    // Monotonic: getting closer never reduces coverage.
+    expect(detailBlendFor(6, 0)).toBeGreaterThan(mid);
+  });
+
+  it("does not oscillate while cruising on a threshold", () => {
+    // The defect this prevents: a single threshold placed where the aircraft is
+    // cruising fades the layer in and out once a second for as long as it sits
+    // there. Inside the hysteresis band the previous decision is held.
+    const inBand = (DEFAULT_DETAIL_THRESHOLDS.enterMpp + DEFAULT_DETAIL_THRESHOLDS.exitMpp) / 2;
+    expect(detailBlendFor(inBand, 0)).toBe(0);
+    expect(detailBlendFor(inBand, 0.8)).toBe(0.8);
+
+    let alpha = 0;
+    const seen = new Set<number>();
+    for (let frame = 0; frame < 200; frame += 1) {
+      alpha = detailBlendFor(inBand + (frame % 2 === 0 ? 0.2 : -0.2), alpha);
+      seen.add(alpha);
+    }
+    // Jitter around the band must not produce a stream of new values.
+    expect(seen.size).toBe(1);
+  });
+
+  it("drops detail completely once well above the exit threshold", () => {
+    // Otherwise a climb leaves it faintly painted over the night side.
+    expect(detailBlendFor(DEFAULT_DETAIL_THRESHOLDS.exitMpp + 1, 1)).toBe(0);
+  });
+
+  it("keeps the exit threshold above the enter threshold", () => {
+    expect(DEFAULT_DETAIL_THRESHOLDS.exitMpp)
+      .toBeGreaterThan(DEFAULT_DETAIL_THRESHOLDS.enterMpp);
+    expect(DEFAULT_DETAIL_THRESHOLDS.fullMpp)
+      .toBeLessThan(DEFAULT_DETAIL_THRESHOLDS.enterMpp);
+  });
+});

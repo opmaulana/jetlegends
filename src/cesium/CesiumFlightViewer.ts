@@ -9,6 +9,7 @@ import {
   type ImageryProvider,
   Ion,
   IonGeocodeProviderType,
+  PerspectiveFrustum,
   JulianDate,
   Math as CesiumMath,
   OpenStreetMapImageryProvider,
@@ -29,6 +30,14 @@ import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
 import { CesiumAirportLayer } from "./CesiumAirportLayer";
+import {
+  IMAGERY_ORDER,
+  detailBlendFor,
+  groundMetresPerPixel,
+  createEarthAtNightLayer,
+  createSentinelLayer,
+  planetImageryPlan
+} from "./PlanetImagery";
 import {
   createGoogleTileSession,
   fetchIonGoogleImageryEndpoint,
@@ -236,9 +245,17 @@ async function createGeodataSources(
     // colour and nothing else. Everything downstream of geometry (water
     // shading, OSM buildings, our own overlays) is therefore unaffected by the
     // choice of imagery, which is the whole point of the mode.
-    const imageryPromise = useGoogleImagery
-      ? createGoogleBaseImagery(config)
-      : createWorldImageryAsync();
+    // ── Layer zero is Sentinel-2, always ────────────────────────────────
+    // Not Cesium World Imagery, and emphatically not a night basemap: there is
+    // one Earth, and Sentinel is it. What changes after sunset is the lighting
+    // on this dataset, not the dataset. See `PlanetImagery`.
+    //
+    // Google 2D, when selected, is a *local detail* provider layered above —
+    // it is not a replacement planet.
+    const imageryPromise = createSentinelLayer(config.sentinelAssetId).then(
+      (layer) => layer.imageryProvider
+    );
+    void useGoogleImagery;
     const [imageryProvider, terrainProvider] = await Promise.all([
       imageryPromise,
       // Vertex normals give the globe real shading instead of a flat-lit
@@ -535,6 +552,43 @@ export async function createCesiumFlightViewer(
       getHeight: (position: Cartographic) => globe?.getHeight(position)
     };
 
+  // ── Earth at Night ────────────────────────────────────────────────────────
+  // Immediately above Sentinel and below any local detail. It contributes
+  // nothing on the sunlit side (dayAlpha = 0), so a single orbital frame can
+  // show daylight, the terminator and city lights at once — Cesium masks it by
+  // real illumination geometry rather than by a global "is it night for the
+  // player" flag, which would be wrong for any camera seeing more than one time
+  // zone. See `PlanetImagery`.
+  let earthAtNight: ImageryLayer | undefined;
+  if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
+    const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
+      // Once, not per frame. Losing city lights costs a flourish; Cesium's globe
+      // lighting still darkens Sentinel, so the night side stays night.
+      console.warn("Earth at Night unavailable; night keeps physical shading only.", error);
+    });
+    if (layer) {
+      earthAtNight = layer;
+      viewer.imageryLayers.add(layer, IMAGERY_ORDER.earthAtNight);
+    }
+  }
+
+  // ── Local detail imagery ──────────────────────────────────────────────────
+  // Above Earth at Night, so descending toward an airport buries the coarse
+  // night dataset under high-resolution imagery instead of smearing Black
+  // Marble across a runway. Starts fully transparent and is blended in by
+  // ground resolution — see `detailBlendFor`.
+  let detailLayer: ImageryLayer | undefined;
+  if (planetImageryPlan(worldSource).localDetail && config.useIon) {
+    try {
+      detailLayer = new ImageryLayer(await createGoogleBaseImagery(config));
+      detailLayer.alpha = 0;
+      viewer.imageryLayers.add(detailLayer, IMAGERY_ORDER.localDetail);
+    } catch (error) {
+      // Sentinel and the night layer carry the world without it.
+      console.warn("Local detail imagery unavailable; global imagery only.", error);
+    }
+  }
+
   // Real OpenStreetMap building footprints. This is what replaces the
   // procedural grey-box cityscape, and at airports it supplies genuine terminal,
   // hangar and tower outlines. Coverage is uneven — sparse or absent at small
@@ -585,7 +639,9 @@ export async function createCesiumFlightViewer(
     roadLayer,
     terrainDetails,
     googlePhotorealistic,
-    osmBuildings
+    osmBuildings,
+    detailLayer,
+    earthAtNight
   );
   performance.start();
 
@@ -623,6 +679,10 @@ export async function createCesiumFlightViewer(
  */
 export class CesiumFlightPerformanceController {
   private frameState: FlightFrameState = { altitudeMeters: 0, speedMetersPerSecond: 0 };
+  /** Current local-detail coverage, 0..1. Held for hysteresis and telemetry. */
+  private detailBlend = 0;
+  /** Ground resolution driving the detail blend, metres per screen pixel. */
+  private groundMpp = Number.POSITIVE_INFINITY;
   private frameTimeEmaMs: number;
   private previousFrameTimeMs = 0;
   private lastAdjustmentMs = 0;
@@ -635,7 +695,11 @@ export class CesiumFlightPerformanceController {
     private readonly roadLayer?: ImageryLayer,
     private readonly terrainDetails?: CesiumProceduralTerrainLayer,
     private readonly googlePhotorealistic?: Cesium3DTileset,
-    private readonly osmBuildings?: Cesium3DTileset
+    private readonly osmBuildings?: Cesium3DTileset,
+    /** Local high-resolution imagery, blended in by ground resolution. */
+    private readonly detailLayer?: ImageryLayer,
+    /** Earth-at-Night overlay, held for telemetry and live tuning. */
+    private readonly earthAtNight?: ImageryLayer
   ) {
     this.frameTimeEmaMs = 1000 / config.targetFrameRate;
   }
@@ -651,6 +715,23 @@ export class CesiumFlightPerformanceController {
     this.removePostRender = this.viewer.scene.postRender.addEventListener(() => this.onPostRender());
   }
 
+  /** Planet-imagery telemetry for the development panel. */
+  get imageryTelemetry(): {
+    groundMetresPerPixel: number;
+    detailBlend: number;
+    detailActive: boolean;
+    earthAtNightReady: boolean;
+    earthAtNightNightAlpha: number;
+  } {
+    return {
+      groundMetresPerPixel: this.groundMpp,
+      detailBlend: this.detailBlend,
+      detailActive: (this.detailLayer?.show ?? false) && this.detailBlend > 0,
+      earthAtNightReady: this.earthAtNight !== undefined,
+      earthAtNightNightAlpha: this.earthAtNight?.nightAlpha ?? 0
+    };
+  }
+
   updateFlightState(state: FlightFrameState): void {
     this.frameState = {
       altitudeMeters: Math.max(0, state.altitudeMeters),
@@ -662,6 +743,24 @@ export class CesiumFlightPerformanceController {
       this.config.proceduralTransitionEndMeters
     );
     this.terrainDetails?.setInfluence(this.proceduralOpacity);
+
+    // Blend local detail by what the player can actually resolve, not by
+    // altitude alone. Hysteresis is carried in `detailBlend` so cruising on a
+    // threshold does not fade the layer in and out once a second.
+    if (this.detailLayer) {
+      const camera = this.viewer.camera;
+      this.groundMpp = groundMetresPerPixel(
+        this.frameState.altitudeMeters,
+        (camera.frustum instanceof PerspectiveFrustum ? camera.frustum.fovy : undefined)
+          ?? Math.PI / 3,
+        this.viewer.canvas.clientHeight
+      );
+      this.detailBlend = detailBlendFor(this.groundMpp, this.detailBlend);
+      this.detailLayer.alpha = this.detailBlend;
+      // Nothing to draw at zero: skip the layer entirely rather than
+      // compositing a fully transparent globe-sized texture every frame.
+      this.detailLayer.show = this.detailBlend > 0.001;
+    }
     if (this.roadLayer) {
       // Keep roads legible in the handoff without letting map paint overwhelm
       // the clean aerial view at cruise altitude.
