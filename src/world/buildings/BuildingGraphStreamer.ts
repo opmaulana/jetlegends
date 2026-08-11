@@ -11,6 +11,7 @@ import { BuildingGraph, isSemanticBuilding, type BuildingGraphTile } from "./Bui
 export class BuildingGraphStreamer {
   readonly graph = new BuildingGraph();
   private readonly streamer: SemanticTileStreamer<BuildingGraphTile>;
+  private readonly graphKeys = new Map<string, string[]>();
 
   constructor(
     manifest: SemanticWorldManifest,
@@ -27,12 +28,19 @@ export class BuildingGraphStreamer {
         tile.buildings.every(isSemanticBuilding) &&
         Array.isArray(tile.parts),
       onActivate: (tile) => {
-        const key = semanticTileKey(tile.address);
-        for (const graphTile of tile.features) this.graph.activateTile(key, graphTile);
+        const baseKey = semanticTileKey(tile.address);
+        const keys = tile.features.map((graphTile, featureIndex) => {
+          const key = `${baseKey}:${featureIndex}`;
+          this.graph.activateTile(key, graphTile);
+          return key;
+        });
+        this.graphKeys.set(baseKey, keys);
         onActivate?.(tile);
       },
       onDeactivate: (tile) => {
-        this.graph.deactivateTile(semanticTileKey(tile.address));
+        const baseKey = semanticTileKey(tile.address);
+        for (const key of this.graphKeys.get(baseKey) ?? []) this.graph.deactivateTile(key);
+        this.graphKeys.delete(baseKey);
         onDeactivate?.(tile);
       }
     });
@@ -40,10 +48,14 @@ export class BuildingGraphStreamer {
   get stats(): SemanticTileStreamerStats {
     return this.streamer.stats;
   }
+  get activeTiles(): readonly SemanticTileEnvelope<BuildingGraphTile>[] {
+    return this.streamer.activeTiles;
+  }
   update(positions: readonly SemanticStreamPosition[], mpp: number, radius = 1): void {
     this.streamer.update(positions, mpp, radius);
   }
   destroy(): void {
     this.streamer.destroy();
+    this.graphKeys.clear();
   }
 }

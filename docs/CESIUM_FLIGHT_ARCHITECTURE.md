@@ -4,9 +4,10 @@ This is the production path for a globally streamed flight world without a Cesiu
 It keeps aircraft physics independent from world rendering: Cesium may change terrain and imagery
 LOD, but it must never rewrite aircraft position, velocity, attitude, altitude, or control state.
 
-The system targets 60 FPS. It cannot promise 60 FPS on every browser/GPU/network combination; the
-frame-budget controller deliberately sheds terrain detail and resolution before it allows long
-stalls.
+The system is refresh-aware rather than capped at 60 FPS. Auto and explicit 60/90/120/144 targets
+are translated into frame-time budgets; the shared governor adjusts Cesium refinement, resolution,
+semantic detail, and upload admission before allowing persistent stalls. Unsupported targets are
+reported as unsustainable rather than erasing semantic coverage or changing flight physics.
 
 ## Data flow
 
@@ -109,7 +110,6 @@ VITE_CESIUM_TERRAIN_CREDIT="Copernicus DEM GLO-30 © DLR e.V. 2010-2014 and © A
 VITE_CESIUM_IMAGERY_MAX_LEVEL=14
 VITE_CESIUM_TILE_CACHE_SIZE=320
 VITE_CESIUM_MAXIMUM_SSE=3.0
-VITE_CESIUM_TARGET_FPS=60
 VITE_CESIUM_MIN_RESOLUTION_SCALE=0.68
 VITE_CESIUM_MAX_RESOLUTION_SCALE=1.0
 VITE_CESIUM_MSAA_SAMPLES=2
@@ -118,6 +118,8 @@ VITE_CESIUM_PROCEDURAL_TRANSITION_END_M=26000
 VITE_SEMANTIC_WORLD=true
 VITE_SEMANTIC_WORLD_MANIFEST_URL=/data/semantic/manifest.json
 ```
+
+Frame-rate target is a persisted player setting, not a build-time Cesium environment variable.
 
 ## Hybrid surface hand-off
 

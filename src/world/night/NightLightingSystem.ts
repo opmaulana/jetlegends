@@ -10,6 +10,7 @@ export interface NightLightingState {
   dayFraction: number;
   groundMetresPerPixel: number;
   regionalEmission: number;
+  atmosphericScatter: number;
   blackMarbleWeight: number;
   cityClusterWeight: number;
   roadAggregateWeight: number;
@@ -61,12 +62,20 @@ export function civilizationLodWeights(
   | "windowWeight"
 > {
   const finiteMpp = Number.isFinite(mpp) ? Math.max(0, mpp) : 1_000_000;
+  const cityClusterWeight =
+    smoothstep(finiteMpp, 5, 45) * (1 - smoothstep(finiteMpp, 130, 240));
+  const rawBuildingAggregateWeight =
+    smoothstep(finiteMpp, 1, 8) * (1 - smoothstep(finiteMpp, 70, 140));
+  // Cluster/mass light is the proxy for the same semantic building energy,
+  // not an additive second city. Normalize the handoff so descent cannot make
+  // the city briefly twice as bright while real facade geometry resolves.
+  const buildingEnergy = Math.max(1, cityClusterWeight + rawBuildingAggregateWeight);
   return {
     blackMarbleWeight: smoothstep(finiteMpp, 90, 200),
-    cityClusterWeight: smoothstep(finiteMpp, 5, 45) * (1 - smoothstep(finiteMpp, 130, 240)),
+    cityClusterWeight: cityClusterWeight / buildingEnergy,
     roadAggregateWeight: smoothstep(finiteMpp, 8, 45) * (1 - smoothstep(finiteMpp, 100, 180)),
     roadDetailWeight: 1 - smoothstep(finiteMpp, 18, 55),
-    buildingAggregateWeight: smoothstep(finiteMpp, 1, 8) * (1 - smoothstep(finiteMpp, 70, 140)),
+    buildingAggregateWeight: rawBuildingAggregateWeight / buildingEnergy,
     floorWeight: smoothstep(finiteMpp, 3, 20) * (1 - smoothstep(finiteMpp, 38, 75)),
     windowWeight: 1 - smoothstep(finiteMpp, 5, 28)
   };
@@ -78,6 +87,7 @@ export function deriveNightLightingState(input: {
   twilightFactor?: number;
   groundMetresPerPixel: number;
   regionalEmission?: number;
+  atmosphericScatter?: number;
   quality?: NightLightingQuality;
 }): NightLightingState {
   const dayFraction = ((input.dayFraction % 1) + 1) % 1;
@@ -88,6 +98,7 @@ export function deriveNightLightingState(input: {
     dayFraction,
     groundMetresPerPixel: Math.max(0, input.groundMetresPerPixel),
     regionalEmission: clamp01(input.regionalEmission ?? 0),
+    atmosphericScatter: clamp01(input.atmosphericScatter ?? 0),
     ...civilizationLodWeights(input.groundMetresPerPixel),
     quality: input.quality ?? "high"
   };

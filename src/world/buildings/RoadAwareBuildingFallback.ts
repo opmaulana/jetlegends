@@ -1,9 +1,11 @@
-import type { GeoPoint, RoadGraphTile, RoadSegment } from "../roads";
+import { activeRoadFlags, type GeoPoint, type RoadGraphTile, type RoadSegment } from "../roads";
 import type { BuildingArchetype, SemanticBuilding } from "./BuildingGraph";
 
 export interface RoadAwareFallbackContext {
   populationDensity: number;
   realBuildingCount: number;
+  /** Real local footprints used for cell-level gap suppression. */
+  realBuildings?: readonly SemanticBuilding[];
   /** Mandatory combined water/slope/runway/airport/road-pavement mask. */
   placementAllowed(latitude: number, longitude: number): boolean;
   maximumBuildings?: number;
@@ -61,9 +63,36 @@ export function roadAwareFallbackBuildings(
   tile: RoadGraphTile,
   context: RoadAwareFallbackContext
 ): readonly SemanticBuilding[] {
-  if (context.realBuildingCount > 0 || context.populationDensity < 25) return [];
+  // A count without geometry cannot prove where a gap is, so retain the old
+  // conservative all-or-nothing behavior. Callers that provide actual local
+  // footprints opt into bounded, cell-level gap filling.
+  if (
+    (context.realBuildingCount > 0 && !context.realBuildings) ||
+    context.populationDensity < 25
+  )
+    return [];
   const maximum = context.maximumBuildings ?? 96;
   const buildings: SemanticBuilding[] = [];
+  const occupied = (context.realBuildings ?? []).map((building) => {
+    const points = building.footprint.polygons.flatMap((polygon) => polygon.outer);
+    return {
+      minLongitude: Math.min(...points.map((point) => point.longitude)),
+      maxLongitude: Math.max(...points.map((point) => point.longitude)),
+      minLatitude: Math.min(...points.map((point) => point.latitude)),
+      maxLatitude: Math.max(...points.map((point) => point.latitude))
+    };
+  });
+  const overlapsKnownFootprint = (point: GeoPoint): boolean => {
+    const latitudeMargin = 5 / 110_540;
+    const longitudeMargin = 5 / Math.max(1, 111_320 * Math.cos((point.latitude * Math.PI) / 180));
+    return occupied.some(
+      (bounds) =>
+        point.longitude >= bounds.minLongitude - longitudeMargin &&
+        point.longitude <= bounds.maxLongitude + longitudeMargin &&
+        point.latitude >= bounds.minLatitude - latitudeMargin &&
+        point.latitude <= bounds.maxLatitude + latitudeMargin
+    );
+  };
   const allowedRoads = new Set([
     "primary",
     "secondary",
@@ -75,6 +104,8 @@ export function roadAwareFallbackBuildings(
   ]);
   for (const segment of tile.segments) {
     if (!allowedRoads.has(segment.roadClass)) continue;
+    const flags = activeRoadFlags(segment);
+    if (flags.has("bridge") || flags.has("tunnel") || flags.has("indoor")) continue;
     for (let edge = 1; edge < segment.geometry.length && buildings.length < maximum; edge += 1) {
       const start = segment.geometry[edge - 1];
       const end = segment.geometry[edge];
@@ -107,7 +138,11 @@ export function roadAwareFallbackBuildings(
               (end.latitude - start.latitude) * t +
               (Math.cos(heading) * setback * side) / 110_540
           };
-          if (!context.placementAllowed(center.latitude, center.longitude)) continue;
+          if (
+            !context.placementAllowed(center.latitude, center.longitude) ||
+            overlapsKnownFootprint(center)
+          )
+            continue;
           const width = 10 + hash(`${seed}:width`) * (segment.roadClass === "service" ? 35 : 12);
           const depth = 9 + hash(`${seed}:depth`) * (segment.roadClass === "service" ? 24 : 10);
           const usage = archetypeFor(segment);
@@ -125,6 +160,12 @@ export function roadAwareFallbackBuildings(
             archetype: usage,
             numFloors: floors,
             semanticConfidence: 0.25,
+            facadeMaterial:
+              hash(`${seed}:style`) < 0.45
+                ? "brick"
+                : hash(`${seed}:style`) < 0.8
+                  ? "stucco"
+                  : "concrete",
             roof: { shape: usage === "warehouse" ? "flat" : "gabled", inferred: true }
           });
         }

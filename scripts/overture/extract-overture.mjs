@@ -31,33 +31,53 @@ if (Math.abs(maxLon - minLon) > 12 || Math.abs(maxLat - minLat) > 12) {
 }
 
 const root = `s3://overturemaps-us-west-2/release/${release}`;
+const extractionStartedAt = Date.now();
+// Road segments intersecting the requested box can terminate just outside it.
+// Pull a conservative regional connector halo, then close by exact referenced
+// ID. This retains graph topology without scanning the planet-wide connector
+// parquet set for a bounded city proof.
+const connectorMargin = Math.max(0.25, Math.max(maxLon - minLon, maxLat - minLat) * 0.5);
 const sql = `
 INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
 SET s3_region='us-west-2';
 COPY (
+  WITH road_records AS MATERIALIZED (
+    SELECT *
+    FROM read_parquet('${root}/theme=transportation/type=segment/*', filename=true, hive_partitioning=1)
+    WHERE subtype='road' AND bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon}
+      AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  ),
+  connector_ids AS MATERIALIZED (
+    SELECT DISTINCT connector.connector_id AS id
+    FROM road_records, UNNEST(connectors) AS refs(connector)
+  ),
+  connector_records AS MATERIALIZED (
+    SELECT *
+    FROM read_parquet('${root}/theme=transportation/type=connector/*', filename=true, hive_partitioning=1)
+    WHERE bbox.xmin <= ${maxLon + connectorMargin} AND bbox.xmax >= ${minLon - connectorMargin}
+      AND bbox.ymin <= ${maxLat + connectorMargin} AND bbox.ymax >= ${minLat - connectorMargin}
+  )
   SELECT 'road' AS record_group, to_json(struct_pack(
     id := id, subtype := subtype, class := class,
-    geometry := from_json(ST_AsGeoJSON(geometry), 'JSON'), sources := sources,
-    connectors := connectors, width_rules := width_rules, surface_rules := surface_rules,
+    geometry := ST_AsGeoJSON(geometry)::JSON, sources := sources,
+    connectors := connectors, width_rules := width_rules, surface_rules := road_surface,
     speed_limits := speed_limits, access_restrictions := access_restrictions,
-    road_flags := road_flags, level_rules := level_rules
+    road_flags := road_flags, level_rules := level_rules, name := names.primary
   )) AS record
-  FROM read_parquet('${root}/theme=transportation/type=segment/*', filename=true, hive_partitioning=1)
-  WHERE subtype='road' AND bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon}
-    AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  FROM road_records
   UNION ALL
-  SELECT 'connector', to_json(struct_pack(id := id, geometry := from_json(ST_AsGeoJSON(geometry), 'JSON')))
-  FROM read_parquet('${root}/theme=transportation/type=connector/*', filename=true, hive_partitioning=1)
-  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  SELECT 'connector', to_json(struct_pack(id := connector.id, geometry := ST_AsGeoJSON(connector.geometry)::JSON))
+  FROM connector_records connector
+  INNER JOIN connector_ids wanted ON wanted.id = connector.id
   UNION ALL
-  SELECT 'building', to_json(struct_pack(id := id, geometry := from_json(ST_AsGeoJSON(geometry), 'JSON'), sources := sources,
+  SELECT 'building', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON, sources := sources,
     subtype := subtype, class := class, height := height, num_floors := num_floors, min_height := min_height,
     min_floor := min_floor, facade_material := facade_material, facade_color := facade_color,
     roof_shape := roof_shape, roof_height := roof_height, roof_material := roof_material, roof_color := roof_color))
   FROM read_parquet('${root}/theme=buildings/type=building/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
-  SELECT 'part', to_json(struct_pack(id := id, building_id := building_id, geometry := from_json(ST_AsGeoJSON(geometry), 'JSON'),
+  SELECT 'part', to_json(struct_pack(id := id, building_id := building_id, geometry := ST_AsGeoJSON(geometry)::JSON,
     sources := sources, height := height, num_floors := num_floors, min_height := min_height, min_floor := min_floor,
     facade_material := facade_material, facade_color := facade_color, roof_shape := roof_shape, roof_height := roof_height))
   FROM read_parquet('${root}/theme=buildings/type=building_part/*', filename=true, hive_partitioning=1)
@@ -70,10 +90,6 @@ if (result.error?.code === "ENOENT") {
   throw new Error("DuckDB CLI is required. Install DuckDB with the spatial and httpfs extensions.");
 }
 if (result.status !== 0) process.exit(result.status ?? 1);
-await writeFile(
-  `${output}.metadata.json`,
-  `${JSON.stringify({ release, bbox: [minLon, minLat, maxLon, maxLat], generatedAt: new Date().toISOString() }, null, 2)}\n`
-);
 const grouped = { roads: [], connectors: [], buildings: [], parts: [] };
 for (const line of (await readFile(`${output}.ndjson`, "utf8")).split("\n")) {
   if (!line.trim()) continue;
@@ -91,4 +107,21 @@ for (const line of (await readFile(`${output}.ndjson`, "utf8")).split("\n")) {
   else if (row.record_group === "part") grouped.parts.push(record);
 }
 await writeFile(output, `${JSON.stringify(grouped)}\n`);
+await writeFile(
+  `${output}.metadata.json`,
+  `${JSON.stringify(
+    {
+      release,
+      overtureSchema: "v1.17.0",
+      bbox: [minLon, minLat, maxLon, maxLat],
+      generatedAt: new Date().toISOString(),
+      extractionSeconds: (Date.now() - extractionStartedAt) / 1000,
+      records: Object.fromEntries(
+        Object.entries(grouped).map(([kind, records]) => [kind, records.length])
+      )
+    },
+    null,
+    2
+  )}\n`
+);
 globalThis.console.log(`Bounded Overture extract written to ${output}`);

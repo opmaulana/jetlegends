@@ -1,68 +1,143 @@
 import { describe, expect, it } from "vitest";
-import { AdaptiveQuality } from "../../src/game/AdaptiveQuality";
+import {
+  FrameBudgetGovernor,
+  frameBudgetMs,
+  refreshRateFromIntervals
+} from "../../src/game/AdaptiveQuality";
 
-/** Run `seconds` of frames that each take `frameMs`. */
-function run(governor: AdaptiveQuality, frameMs: number, seconds: number): number {
-  const dt = frameMs / 1000;
-  for (let t = 0; t < seconds; t += dt) governor.update(dt);
-  return governor.renderScale;
+function run(
+  governor: FrameBudgetGovernor,
+  frameMs: number,
+  seconds: number,
+  cpuMs = frameMs * 0.7,
+  gpuMs: number | null = frameMs * 0.85
+): void {
+  const frames = Math.ceil((seconds * 1000) / frameMs);
+  for (let index = 0; index < frames; index += 1) {
+    governor.update({ frameMs, cpuMs, gpuMs });
+  }
 }
 
-describe("AdaptiveQuality", () => {
-  it("leaves the scale alone when the frame budget is being met", () => {
-    const governor = new AdaptiveQuality(1);
-    expect(run(governor, 8.3, 10)).toBe(1);
+describe("FrameBudgetGovernor", () => {
+  it("converts every explicit target into its own frame-time contract", () => {
+    expect(frameBudgetMs(60)).toBeCloseTo(16.667, 2);
+    expect(frameBudgetMs(90)).toBeCloseTo(11.111, 2);
+    expect(frameBudgetMs(120)).toBeCloseTo(8.333, 2);
+    expect(frameBudgetMs(144)).toBeCloseTo(6.944, 2);
   });
 
-  it("sheds resolution when frames run long", () => {
-    const governor = new AdaptiveQuality(1);
-    const scale = run(governor, 33, 10); // a steady 30 fps
-    expect(scale).toBeLessThan(0.8);
-    expect(scale).toBeGreaterThanOrEqual(0.5);
+  it("classifies a stable 144 Hz display without relying on device metadata", () => {
+    expect(refreshRateFromIntervals(Array.from({ length: 120 }, () => 1000 / 144))).toBe(144);
   });
 
-  it("never drops below the floor no matter how bad it gets", () => {
-    const governor = new AdaptiveQuality(1);
-    expect(run(governor, 200, 120)).toBe(0.5);
+  it("keeps full visual budget when a 120 Hz target is met", () => {
+    const governor = new FrameBudgetGovernor({ target: 120, quality: "high" });
+    run(governor, 8, 8);
+    expect(governor.state.qualityPressure).toBe(0);
+    expect(governor.state.budget.resolutionScale).toBe(1);
   });
 
-  it("recovers resolution once the load lifts", () => {
-    const governor = new AdaptiveQuality(1);
-    const stressed = run(governor, 33, 10);
-    const recovered = run(governor, 6, 30);
-    expect(recovered).toBeGreaterThan(stressed);
-    expect(recovered).toBeLessThanOrEqual(1);
+  it("degrades quickly and recovers slowly under target-relative pressure", () => {
+    const governor = new FrameBudgetGovernor({ target: 120, quality: "high" });
+    run(governor, 16.7, 4);
+    const stressed = governor.state.qualityPressure;
+    expect(stressed).toBeGreaterThan(0.3);
+    run(governor, 5, 4);
+    expect(governor.state.qualityPressure).toBeLessThan(stressed);
+    expect(governor.state.qualityPressure).toBeGreaterThan(0);
   });
 
-  /**
-   * The failure mode worth guarding: a load that sits right on the boundary
-   * makes a naive governor raise, miss, drop, and repeat forever. Hysteresis
-   * plus the cooldown should settle it instead.
-   */
-  it("settles instead of pumping at the boundary", () => {
-    const governor = new AdaptiveQuality(1);
-    run(governor, 8.7, 6);
-    const changes: number[] = [];
-    let previous = governor.renderScale;
-    for (let i = 0; i < 60 * 20; i += 1) {
-      governor.update(8.7 / 1000);
-      if (governor.renderScale !== previous) changes.push(governor.renderScale);
-      previous = governor.renderScale;
+  it("holds hard visual floors and reports an unsustainable selected target", () => {
+    const governor = new FrameBudgetGovernor({ target: 144, quality: "ultra" });
+    run(governor, 33, 18);
+    expect(governor.state.budget.resolutionScale).toBeGreaterThanOrEqual(0.72);
+    expect(governor.state.unsustainable).toBe(true);
+  });
+
+  it("distinguishes CPU, GPU, and streaming pressure", () => {
+    const cpu = new FrameBudgetGovernor({ target: 60 });
+    cpu.update({ frameMs: 20, cpuMs: 18, gpuMs: 5 });
+    expect(cpu.state.bottleneck).toBe("cpu");
+
+    const gpu = new FrameBudgetGovernor({ target: 60 });
+    gpu.update({ frameMs: 20, cpuMs: 5, gpuMs: 18 });
+    expect(gpu.state.bottleneck).toBe("gpu");
+
+    const streaming = new FrameBudgetGovernor({ target: 60 });
+    streaming.update({ frameMs: 20, cpuMs: 13, gpuMs: 4, streamingQueue: 20 });
+    expect(streaming.state.bottleneck).toBe("streaming");
+  });
+
+  it("uses different visual levers for CPU and GPU bottlenecks", () => {
+    const cpu = new FrameBudgetGovernor({ target: 120, quality: "high" });
+    const gpu = new FrameBudgetGovernor({ target: 120, quality: "high" });
+    run(cpu, 16, 4, 15, 4);
+    run(gpu, 16, 4, 4, 15);
+    expect(cpu.state.budget.roadDetail).toBeLessThan(gpu.state.budget.roadDetail);
+    expect(gpu.state.budget.resolutionScale).toBeLessThan(cpu.state.budget.resolutionScale);
+    expect(cpu.state.budget.maxTrafficInstances).toBeLessThan(2_000);
+    expect(cpu.state.budget.roadGlowDensity).toBeGreaterThanOrEqual(0.68);
+    expect(cpu.state.budget.streetLampDensity).toBeLessThan(cpu.state.budget.roadGlowDensity);
+    expect(cpu.state.budget.generatedMassingRadius).toBeGreaterThan(
+      cpu.state.budget.trafficIndividualRadius
+    );
+    expect(cpu.state.budget.airportLightDetailRadius).toBeGreaterThan(
+      cpu.state.budget.streetLampDetailRadius
+    );
+    expect(cpu.state.budget.artificialLightFieldQuality).toBeGreaterThanOrEqual(0.62);
+  });
+
+  it("does not impose a synthetic limiter in Unlimited mode", () => {
+    const governor = new FrameBudgetGovernor({ target: "unlimited" });
+    run(governor, 30, 10);
+    expect(governor.state.pressure).toBe(0);
+    expect(governor.state.qualityPressure).toBe(0);
+  });
+
+  it("does not degrade an explicit 60 target for an 11 ms frame", () => {
+    const governor = new FrameBudgetGovernor({ target: 60 });
+    run(governor, 11, 10);
+    expect(governor.state.qualityPressure).toBe(0);
+  });
+
+  it("changes pressure contracts immediately when the selected target changes", () => {
+    const governor = new FrameBudgetGovernor({ target: 60 });
+    run(governor, 11, 3);
+    governor.setTarget(120);
+    run(governor, 11, 3);
+    expect(governor.state.targetFrameMs).toBeCloseTo(1000 / 120);
+    expect(governor.state.qualityPressure).toBeGreaterThan(0);
+  });
+
+  it("does not pump detail during alternating near-budget frames", () => {
+    const governor = new FrameBudgetGovernor({ target: 120 });
+    for (let index = 0; index < 1_200; index += 1) {
+      const frameMs = index % 2 === 0 ? 6.5 : 9.5;
+      governor.update({ frameMs, cpuMs: 5, gpuMs: 7 });
     }
-    expect(changes.length).toBeLessThanOrEqual(2);
+    expect(governor.state.qualityPressure).toBe(0);
   });
 
-  it("ignores one-off stalls that resolution cannot fix", () => {
-    const governor = new AdaptiveQuality(1);
-    run(governor, 8.3, 3);
-    governor.update(2.0); // a 2 s shader compile / tab switch
-    run(governor, 8.3, 3);
-    expect(governor.renderScale).toBe(1);
+  it("downshifts AUTO only after a sustained unsustainable high-refresh load", () => {
+    const governor = new FrameBudgetGovernor({ target: "auto" });
+    for (let index = 0; index < 120; index += 1) governor.observeDisplayFrame(1000 / 144);
+    expect(governor.state.displayRefreshHz).toBe(120); // state publishes on the next sample
+    governor.update({ frameMs: 1000 / 144, cpuMs: 4, gpuMs: 5 });
+    expect(governor.state.targetFps).toBe(144);
+    run(governor, 24, 15, 18, 10);
+    expect(governor.state.targetFps).toBeLessThan(144);
   });
 
-  it("clamps to a lowered ceiling immediately", () => {
-    const governor = new AdaptiveQuality(1);
-    governor.setCeiling(0.75);
-    expect(governor.renderScale).toBeLessThanOrEqual(0.75);
+  it("temporarily forces a DEV target without mutating the player preference", () => {
+    const governor = new FrameBudgetGovernor({ target: 60 });
+    governor.setDebugOverride({ forceTarget: 144 });
+    governor.update({ frameMs: 8, cpuMs: 4, gpuMs: 6 });
+    expect(governor.state.target).toBe(60);
+    expect(governor.state.targetFps).toBe(144);
+
+    governor.setDebugOverride({ forceTarget: null });
+    governor.update({ frameMs: 8, cpuMs: 4, gpuMs: 6 });
+    expect(governor.state.target).toBe(60);
+    expect(governor.state.targetFps).toBe(60);
   });
 });

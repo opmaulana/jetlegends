@@ -61,29 +61,20 @@ function createOsmNightShader(): CustomShader {
   });
 }
 
-/**
- * Safe gate for Cesium's documented style/custom-shader interaction. If a
- * tileset already carries an application style, daylight wins and the night
- * shader is not attached.
- */
+/** Shared dynamic night state layered onto the loaded premium OSM geometry. */
 export class OsmBuildingsNightShader {
-  private readonly shader?: CustomShader;
+  private readonly shader: CustomShader;
 
   constructor(private readonly tileset: Cesium3DTileset) {
-    if (tileset.style) {
-      console.warn("OSM building night shader disabled because the tileset already has a style.");
-      return;
-    }
     this.shader = createOsmNightShader();
     tileset.customShader = this.shader;
   }
 
   get active(): boolean {
-    return this.shader !== undefined;
+    return true;
   }
 
   update(state: NightLightingState): void {
-    if (!this.shader) return;
     this.shader.setUniform("u_nightFactor", state.nightFactor);
     this.shader.setUniform("u_localTimeHours", state.localTimeHours);
     this.shader.setUniform("u_aggregateWeight", state.buildingAggregateWeight);
@@ -92,7 +83,6 @@ export class OsmBuildingsNightShader {
   }
 
   destroy(): void {
-    if (!this.shader) return;
     if (this.tileset.customShader === this.shader) this.tileset.customShader = undefined;
     if (!this.shader.isDestroyed()) this.shader.destroy();
   }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import process from "node:process";
 import { createManifest } from "./manifest.mjs";
@@ -22,10 +22,12 @@ function option(name, fallback) {
 const inputPath = option("input");
 const outputDir = resolve(option("output", "public/data/semantic"));
 const release = option("release", process.env.OVERTURE_RELEASE);
-const schemaVersion = option("overture-schema", process.env.OVERTURE_SCHEMA_VERSION ?? "2026-06");
+const schemaVersion = option("overture-schema", process.env.OVERTURE_SCHEMA_VERSION ?? "v1.17.0");
 const level = Number(option("level", "10"));
 const maximumLevel = Number(option("maximum-level", String(level + 4)));
 const maximumFeaturesPerTile = Number(option("maximum-features", "20000"));
+const maximumCoordinatesPerTile = Number(option("maximum-coordinates", "120000"));
+const maximumTrianglesPerTile = Number(option("maximum-triangles", "180000"));
 const format = option("format", "jlst");
 if (!inputPath) throw new Error("--input normalized-extract.json is required.");
 if (!release || release === "latest")
@@ -39,10 +41,48 @@ if (!Number.isInteger(maximumFeaturesPerTile) || maximumFeaturesPerTile < 1)
 if (format !== "json" && format !== "jlst") throw new Error("--format must be json or jlst.");
 
 const input = JSON.parse(await readFile(resolve(inputPath), "utf8"));
+const extractionMetadata = await readFile(`${resolve(inputPath)}.metadata.json`, "utf8")
+  .then(JSON.parse)
+  .catch(() => undefined);
+function pointAlongLine(coordinates, fraction) {
+  if (!Array.isArray(coordinates) || coordinates.length < 2 || !Number.isFinite(fraction)) return;
+  if (fraction <= 0) return coordinates[0];
+  if (fraction >= 1) return coordinates.at(-1);
+  const lengths = coordinates.slice(1).map((point, index) => {
+    const previous = coordinates[index];
+    return Math.hypot(point[0] - previous[0], point[1] - previous[1]);
+  });
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  let distance = total * fraction;
+  for (let index = 0; index < lengths.length; index += 1) {
+    if (distance <= lengths[index]) {
+      const start = coordinates[index];
+      const end = coordinates[index + 1];
+      const mix = distance / Math.max(Number.EPSILON, lengths[index]);
+      return [start[0] + (end[0] - start[0]) * mix, start[1] + (end[1] - start[1]) * mix];
+    }
+    distance -= lengths[index];
+  }
+  return coordinates.at(-1);
+}
+const completedConnectors = [...(input.connectors ?? [])];
+const connectorIds = new Set(completedConnectors.map((connector) => String(connector.id)));
+let derivedConnectors = 0;
+for (const road of input.roads ?? []) {
+  for (const reference of road.connectors ?? []) {
+    const id = String(reference.connector_id ?? "");
+    if (!id || connectorIds.has(id)) continue;
+    const position = pointAlongLine(road.geometry, reference.at);
+    if (!position) continue;
+    completedConnectors.push({ id, longitude: position[0], latitude: position[1] });
+    connectorIds.add(id);
+    derivedConnectors += 1;
+  }
+}
 const report = { skippedRoads: 0, skippedBuildings: 0, skippedParts: 0 };
 const normalized = {
   roads: (input.roads ?? []).map((record) => normalizeRoad(record, report)).filter(Boolean),
-  connectors: (input.connectors ?? [])
+  connectors: completedConnectors
     .filter(
       (record) => record.id && Number.isFinite(record.longitude) && Number.isFinite(record.latitude)
     )
@@ -58,6 +98,14 @@ const normalized = {
 };
 const generatedAt = new Date().toISOString();
 await mkdir(outputDir, { recursive: true });
+// A regional rebuild is authoritative. Leaving children from an older split
+// beside a new parent manifest makes the directory lie about its available
+// levels and can render duplicate geometry when operators switch manifests.
+await Promise.all(
+  ["roads", "buildings"].map((kind) =>
+    rm(resolve(outputDir, kind), { recursive: true, force: true })
+  )
+);
 const tiles = await writeSemanticTiles({
   normalized,
   outputDir,
@@ -66,8 +114,26 @@ const tiles = await writeSemanticTiles({
   level,
   maximumLevel,
   maximumFeaturesPerTile,
+  maximumCoordinatesPerTile,
+  maximumTrianglesPerTile,
   format
 });
+async function directoryBytes(path) {
+  let bytes = 0;
+  const entries = await readdir(path, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const child = resolve(path, entry.name);
+    bytes += entry.isDirectory() ? await directoryBytes(child) : (await stat(child)).size;
+  }
+  return bytes;
+}
+const semanticBytes =
+  (await directoryBytes(resolve(outputDir, "roads"))) +
+  (await directoryBytes(resolve(outputDir, "buildings")));
+const osmSourced = normalized.buildings.filter((building) =>
+  building.sources.some((source) => /openstreetmap|\bosm\b/i.test(source.dataset))
+).length;
+const buildingsWithParts = new Set(normalized.parts.map((part) => part.buildingId)).size;
 const manifest = createManifest({
   release,
   schemaVersion,
@@ -81,7 +147,10 @@ await writeFile(
   `${JSON.stringify(
     {
       release,
+      overtureSchema: schemaVersion,
       generatedAt,
+      bbox: extractionMetadata?.bbox,
+      extractionSeconds: extractionMetadata?.extractionSeconds,
       input: {
         roads: input.roads?.length ?? 0,
         connectors: input.connectors?.length ?? 0,
@@ -94,8 +163,32 @@ await writeFile(
         buildings: normalized.buildings.length,
         parts: normalized.parts.length
       },
+      semantics: {
+        roadsWithWidth: normalized.roads.filter((road) => road.widthRules?.length).length,
+        roadsWithSurface: normalized.roads.filter((road) => road.surfaceRules?.length).length,
+        roadsWithSpeed: normalized.roads.filter((road) => road.speedRules?.length).length,
+        roadsWithAccess: normalized.roads.filter((road) => road.accessRules?.length).length,
+        roadsWithFlags: normalized.roads.filter((road) => road.flagRules?.length).length,
+        roadsWithLevels: normalized.roads.filter((road) => road.levelRules?.length).length,
+        derivedConnectors,
+        buildingsWithHeight: normalized.buildings.filter(
+          (building) => building.heightMeters != null
+        ).length,
+        buildingsWithFloors: normalized.buildings.filter((building) => building.numFloors != null)
+          .length,
+        buildingsWithRoof: normalized.buildings.filter((building) => building.roof != null).length,
+        buildingsWithNeitherHeightNorFloors: normalized.buildings.filter(
+          (building) => building.heightMeters == null && building.numFloors == null
+        ).length,
+        buildingsWithParts,
+        osmSourcedBuildings: osmSourced,
+        nonOsmSourcedBuildings: normalized.buildings.length - osmSourced,
+        buildingsWithProvenance: normalized.buildings.filter(
+          (building) => building.sources.length > 0
+        ).length
+      },
       skipped: report,
-      tiles
+      tiles: { ...tiles, semanticBytes }
     },
     null,
     2

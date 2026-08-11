@@ -1,8 +1,17 @@
 import { X } from "lucide-react";
 import type { ControlLawMode } from "../aircraft/FlyByWire";
 import { useGameStore, type QualityPreset } from "../game/store";
+import type { FrameRateTarget } from "../game/AdaptiveQuality";
 
 const QUALITY: QualityPreset[] = ["low", "medium", "high", "ultra"];
+const FRAME_RATE_TARGETS: readonly FrameRateTarget[] = [
+  "auto",
+  60,
+  90,
+  120,
+  144,
+  "unlimited"
+];
 
 /**
  * The two laws a player chooses between.
@@ -96,6 +105,26 @@ export function SettingsMenu(): JSX.Element {
             >
               Google 3D
             </button>
+          </div>
+        </div>
+
+        <div className="field">
+          <div>
+            <div className="field__label">Frame rate target</div>
+            <span className="field__hint">
+              Auto follows the display and adapts visual work. This never changes flight physics.
+            </span>
+          </div>
+          <div className="segmented">
+            {FRAME_RATE_TARGETS.map((target) => (
+              <button
+                key={target}
+                data-active={(settings.frameRateTarget ?? "auto") === target}
+                onClick={() => updateSettings({ frameRateTarget: target })}
+              >
+                {typeof target === "number" ? target : target === "auto" ? "Auto" : "Unlimited"}
+              </button>
+            ))}
           </div>
         </div>
 

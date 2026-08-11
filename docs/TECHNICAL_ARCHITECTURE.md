@@ -31,7 +31,7 @@ World visuals are procedural and lightweight. Repeated scenery uses instanced me
 
 ## Performance
 
-The target is 120 FPS on capable desktop browsers. The game avoids per-frame React rerenders by pushing HUD snapshots at a controlled interval. Projectiles and explosions use object pools. The world uses simple geometry, frustum-cullable groups, and a pixel-ratio cap.
+Rendering is refresh-aware with independent Auto/60/90/120/144/Unlimited targets. A target-relative governor scales visual work without changing flight integration. The game avoids per-frame React rerenders by pushing HUD snapshots at a controlled interval. Projectiles and explosions use object pools. The world uses batched/instanced geometry, bounded streaming uploads, culling, and an adaptive pixel ratio.
 
 ## Extensibility
 

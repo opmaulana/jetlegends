@@ -151,11 +151,9 @@ export function Hud(): JSX.Element | null {
 
   if (phase !== "flying") return null;
 
-  // Colour-code against the two targets this build is aimed at: 120 fps is the
-  // goal, 60 the floor. A bare number tells you nothing at a glance about which
-  // side of the floor you are on.
-  const fpsClass = hud.fps >= 120 ? " hud__fps--good"
-    : hud.fps >= 60 ? " hud__fps--ok"
+  const targetFps = hud.fpsTarget;
+  const fpsClass = hud.fps >= targetFps * 0.95 ? " hud__fps--good"
+    : hud.fps >= targetFps * 0.72 ? " hud__fps--ok"
       : " hud__fps--poor";
 
   // Convert m/s to knots for airspeed — the unit a pilot would actually read.

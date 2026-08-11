@@ -68,10 +68,51 @@ export function normalizeSource(source = {}) {
   return {
     dataset: String(source.dataset ?? "Overture"),
     ...(source.record_id ? { recordId: String(source.record_id) } : {}),
+    ...(source.license ? { license: String(source.license) } : {}),
     ...(Number.isFinite(source.confidence) ? { confidence: source.confidence } : {}),
     ...(source.update_time ? { updateTime: String(source.update_time) } : {}),
     ...(source.property ? { property: String(source.property) } : {})
   };
+}
+
+function speedRules(speedLimits) {
+  if (!Array.isArray(speedLimits)) return [];
+  return speedLimits.flatMap((entry) => {
+    const speed =
+      entry.max_speed ??
+      entry.min_speed ??
+      (Number.isFinite(entry.value) ? { value: entry.value, unit: entry.unit } : undefined);
+    if (!Number.isFinite(speed?.value)) return [];
+    return [
+      {
+        value: Number(speed.value),
+        unit: String(speed.unit ?? "km/h"),
+        kind: entry.min_speed && !entry.max_speed ? "minimum" : "maximum",
+        ...(entry.is_max_speed_variable ? { variable: true } : {}),
+        ...(Array.isArray(entry.between) && entry.between.length === 2
+          ? { between: [Number(entry.between[0]), Number(entry.between[1])] }
+          : {}),
+        ...(entry.when ? { when: entry.when } : {})
+      }
+    ];
+  });
+}
+
+function accessRules(accessRestrictions) {
+  if (!Array.isArray(accessRestrictions)) return [];
+  return accessRestrictions.flatMap((entry) =>
+    (entry?.access_type ?? entry?.value)
+      ? [
+          {
+            value: String(entry.access_type ?? entry.value),
+            ...(Array.isArray(entry.between) && entry.between.length === 2
+              ? { between: [Number(entry.between[0]), Number(entry.between[1])] }
+              : {}),
+            ...(entry.when ? { when: entry.when } : {})
+          }
+        ]
+      : []
+  );
 }
 
 function rule(ruleValue, normalizer = (value) => value) {
@@ -96,6 +137,8 @@ export function normalizeRoad(input, report) {
   const widths = (input.width_rules ?? [])
     .map((entry) => rule(entry, Number))
     .filter((entry) => entry.value > 0);
+  const speeds = speedRules(input.speed_limits);
+  const access = accessRules(input.access_restrictions);
   return {
     id: String(input.id),
     geometry: input.geometry.map(([longitude, latitude, elevationMeters]) => ({
@@ -113,12 +156,8 @@ export function normalizeRoad(input, report) {
     ...(input.surface_rules?.length
       ? { surfaceRules: input.surface_rules.map((entry) => rule(entry)) }
       : {}),
-    ...(input.speed_limits?.length
-      ? { speedRules: input.speed_limits.map((entry) => rule(entry, Number)) }
-      : {}),
-    ...(input.access_restrictions?.length
-      ? { accessRules: input.access_restrictions.map((entry) => rule(entry, String)) }
-      : {}),
+    ...(speeds.length ? { speedRules: speeds } : {}),
+    ...(access.length ? { accessRules: access } : {}),
     ...(input.road_flags?.length
       ? {
           flagRules: input.road_flags.map((entry) => rule(entry, (values) => values.map(roadFlag)))
@@ -263,8 +302,65 @@ export async function writeSemanticTiles({
   level,
   maximumLevel,
   maximumFeaturesPerTile,
+  maximumCoordinatesPerTile = 120000,
+  maximumTrianglesPerTile = 180000,
   format
 }) {
+  const featureComplexity = (feature, kind) => {
+    if (kind === "roads") {
+      const coordinates = feature.geometry.length;
+      return {
+        coordinates,
+        roadVertices: coordinates,
+        connectors: feature.connectorRefs.length,
+        ringVertices: 0,
+        holes: 0,
+        multiPolygons: 0,
+        parts: 0,
+        roadTriangles: Math.max(0, coordinates - 1) * 2,
+        buildingTriangles: 0
+      };
+    }
+    const polygons = feature.footprint.polygons;
+    const ringVertices = polygons.reduce(
+      (sum, polygon) =>
+        sum + polygon.outer.length + polygon.holes.reduce((holeSum, hole) => holeSum + hole.length, 0),
+      0
+    );
+    const holes = polygons.reduce((sum, polygon) => sum + polygon.holes.length, 0);
+    // Roof triangulation plus wall quads; conservative enough to catch pathological rings.
+    const buildingTriangles = Math.max(2, ringVertices - 2) + Math.max(0, ringVertices - polygons.length) * 2;
+    return {
+      coordinates: ringVertices,
+      roadVertices: 0,
+      connectors: 0,
+      ringVertices,
+      holes,
+      multiPolygons: polygons.length > 1 ? 1 : 0,
+      parts: 0,
+      roadTriangles: 0,
+      buildingTriangles
+    };
+  };
+  const sumComplexity = (features, kind) =>
+    features.reduce(
+      (total, feature) => {
+        const next = featureComplexity(feature, kind);
+        for (const key of Object.keys(total)) total[key] += next[key];
+        return total;
+      },
+      {
+        coordinates: 0,
+        roadVertices: 0,
+        connectors: 0,
+        ringVertices: 0,
+        holes: 0,
+        multiPolygons: 0,
+        parts: 0,
+        roadTriangles: 0,
+        buildingTriangles: 0
+      }
+    );
   const adaptiveGroups = (features, kind) => {
     const pending = [{ features, level }];
     const finished = new Map();
@@ -280,10 +376,16 @@ export async function writeSemanticTiles({
         groups.set(key, tile);
       }
       for (const [key, tile] of groups) {
-        if (tile.features.length > maximumFeaturesPerTile && batch.level < maximumLevel) {
+        const complexity = sumComplexity(tile.features, kind);
+        if (
+          (tile.features.length > maximumFeaturesPerTile ||
+            complexity.coordinates > maximumCoordinatesPerTile ||
+            complexity.roadTriangles + complexity.buildingTriangles > maximumTrianglesPerTile) &&
+          batch.level < maximumLevel
+        ) {
           pending.push({ features: tile.features, level: batch.level + 1 });
         } else {
-          finished.set(key, tile);
+          finished.set(key, { ...tile, complexity });
         }
       }
     }
@@ -294,12 +396,21 @@ export async function writeSemanticTiles({
   const connectorIndex = new Map(
     normalized.connectors.map((connector) => [connector.id, connector])
   );
+  const referencedConnectorIds = new Set(
+    normalized.roads.flatMap((segment) =>
+      segment.connectorRefs.map((reference) => reference.connectorId)
+    )
+  );
+  const missingConnectorRefs = [...referencedConnectorIds].filter(
+    (id) => !connectorIndex.has(id)
+  ).length;
   const roads = new Map(
     [...roadGroups].map(([key, tile]) => [
       key,
       {
         address: tile.address,
         segments: tile.features,
+        complexity: tile.complexity,
         connectors: [
           ...new Set(
             tile.features.flatMap((segment) =>
@@ -317,17 +428,29 @@ export async function writeSemanticTiles({
   const buildings = new Map(
     [...buildingGroups].map(([key, tile]) => [
       key,
-      { address: tile.address, buildings: tile.features, parts: [] }
+      { address: tile.address, buildings: tile.features, parts: [], complexity: tile.complexity }
     ])
   );
   const buildingTileById = new Map();
   for (const [key, tile] of buildings)
     for (const building of tile.buildings) buildingTileById.set(building.id, key);
+  let orphanParts = 0;
+  let attachedParts = 0;
   for (const part of normalized.parts) {
     const key = buildingTileById.get(part.buildingId);
-    if (key) buildings.get(key).parts.push(part);
+    if (key) {
+      buildings.get(key).parts.push(part);
+      const partComplexity = featureComplexity(part, "buildings");
+      const complexity = buildings.get(key).complexity;
+      for (const field of Object.keys(complexity)) complexity[field] += partComplexity[field];
+      complexity.parts += 1;
+      attachedParts += 1;
+    } else {
+      orphanParts += 1;
+    }
   }
 
+  const tileDiagnostics = { roads: [], buildings: [] };
   for (const [kind, collection] of [
     ["roads", roads],
     ["buildings", buildings]
@@ -355,15 +478,32 @@ export async function writeSemanticTiles({
         `${tile.address.y}.${extension}`
       );
       await mkdir(dirname(path), { recursive: true });
-      await writeFile(
-        path,
-        format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope)
-      );
+      const encoded = format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope);
+      await writeFile(path, encoded);
+      tileDiagnostics[kind].push({
+        address: tile.address,
+        features: kind === "roads" ? tile.segments.length : tile.buildings.length,
+        bytes:
+          typeof encoded === "string" ? new TextEncoder().encode(encoded).byteLength : encoded.byteLength,
+        ...tile.complexity
+      });
     }
   }
   return {
     roadTiles: roads.size,
     buildingTiles: buildings.size,
+    missingConnectorRefs,
+    attachedParts,
+    orphanParts,
+    complexity: {
+      limits: {
+        maximumFeaturesPerTile,
+        maximumCoordinatesPerTile,
+        maximumTrianglesPerTile
+      },
+      roads: tileDiagnostics.roads,
+      buildings: tileDiagnostics.buildings
+    },
     availableLevels: [
       ...new Set([...roads.values(), ...buildings.values()].map((tile) => tile.address.z))
     ].sort((a, b) => a - b)

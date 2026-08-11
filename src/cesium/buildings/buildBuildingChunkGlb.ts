@@ -60,6 +60,7 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
   const rotations = new Float32Array(buildings.length * 4);
   const scales = new Float32Array(buildings.length * 3);
   const featureParams = new Float32Array(buildings.length * 4);
+  const featureIds = new Uint32Array(buildings.length);
   buildings.forEach((building, index) => {
     const translationOffset = index * 3;
     translations[translationOffset] = building.eastMeters;
@@ -84,6 +85,7 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
     featureParams[parameterOffset + 2] =
       building.numFloors ?? Math.max(1, Math.round(building.heightMeters / 3.2));
     featureParams[parameterOffset + 3] = building.styleCode ?? 0;
+    featureIds[index] = Math.floor((building.stableSeed ?? index) % 16_777_216);
   });
 
   const sources: ArrayBufferView[] = [
@@ -94,7 +96,8 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
     translations,
     rotations,
     scales,
-    featureParams
+    featureParams,
+    featureIds
   ];
   const slices: BinarySlice[] = [];
   let binaryLength = 0;
@@ -132,10 +135,16 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
         mesh: 0,
         extensions: {
           EXT_mesh_gpu_instancing: {
-            attributes: { TRANSLATION: 4, ROTATION: 5, SCALE: 6, _FEATURE_PARAMS: 7 }
+            attributes: {
+              TRANSLATION: 4,
+              ROTATION: 5,
+              SCALE: 6,
+              _FEATURE_PARAMS: 7,
+              _FEATURE_ID_0: 8
+            }
           },
           EXT_instance_features: {
-            featureIds: [{ featureCount: buildings.length, label: "building" }]
+            featureIds: [{ featureCount: 16_777_216, attribute: 0, label: "building" }]
           }
         }
       }
@@ -198,7 +207,8 @@ export function buildBuildingChunkGlb(buildings: BuildingInstance[]): ArrayBuffe
         min: scaleRange.minimum,
         max: scaleRange.maximum
       },
-      { bufferView: 7, componentType: 5126, count: buildings.length, type: "VEC4" }
+      { bufferView: 7, componentType: 5126, count: buildings.length, type: "VEC4" },
+      { bufferView: 8, componentType: 5125, count: buildings.length, type: "SCALAR" }
     ],
     bufferViews,
     buffers: [{ byteLength: binaryLength }]

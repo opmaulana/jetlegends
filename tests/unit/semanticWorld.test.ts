@@ -7,6 +7,7 @@ import {
   assertCompatibleManifest,
   neighboringTiles,
   semanticTileKey,
+  semanticTileUrl,
   webMercatorTileFor,
   type SemanticTileEnvelope,
   type SemanticWorldManifest
@@ -16,7 +17,7 @@ const manifest: SemanticWorldManifest = {
   schemaVersion: 1,
   tileFormatVersion: 1,
   overtureRelease: "2026-06-17.0",
-  overtureSchemaVersion: "2026-06",
+  overtureSchemaVersion: "v1.17.0",
   generatedAt: "2026-08-11T00:00:00.000Z",
   tileAddressing: "web-mercator-zxy",
   availableLevels: [10],
@@ -43,6 +44,18 @@ describe("semantic world contract", () => {
     expect(neighboringTiles({ z: 10, x: 301, y: 385 }, 1)).toHaveLength(9);
   });
 
+  it("substitutes URL-encoded manifest template tokens", () => {
+    expect(
+      semanticTileUrl(
+        {
+          template: "https://world.test/roads/%7Bz%7D/%7Bx%7D/%7By%7D.jlst",
+          format: "jlst"
+        },
+        { z: 14, x: 4825, y: 6157 }
+      )
+    ).toBe("https://world.test/roads/14/4825/6157.jlst");
+  });
+
   it("encodes deterministic, forward-checkable worker payloads", () => {
     const tile: SemanticTileEnvelope<{ id: string }> = {
       schemaVersion: JET_LEGENDS_SEMANTIC_SCHEMA_VERSION,
@@ -65,7 +78,7 @@ describe("semantic world contract", () => {
     let requests = 0;
     const streamer = new SemanticTileStreamer<{ id: string }>({
       kind: "roads",
-      endpoint: { template: "/roads/{z}/{x}/{y}.json", format: "json" },
+      endpoint: { template: "/roads/{z}/{x}/{y}.jlst", format: "jlst" },
       overtureRelease: manifest.overtureRelease,
       availableLevels: [10],
       fetchImpl: async () => {

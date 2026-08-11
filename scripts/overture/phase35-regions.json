@@ -1,0 +1,19 @@
+{
+  "release": "2026-06-17.0",
+  "overtureSchema": "v1.17.0",
+  "regions": [
+    { "id": "tokyo", "kind": "primary-city", "bbox": [139.73, 35.66, 139.79, 35.72] },
+    { "id": "dubai", "kind": "primary-city", "bbox": [55.25, 25.18, 55.31, 25.24] },
+    { "id": "mumbai", "kind": "primary-city", "bbox": [72.82, 18.93, 72.88, 18.99] },
+    { "id": "london", "kind": "primary-city", "bbox": [-0.15, 51.49, -0.09, 51.55] },
+    { "id": "setagaya", "kind": "dense-suburb", "bbox": [139.62, 35.63, 139.66, 35.67] },
+    { "id": "croydon", "kind": "ordinary-suburb", "bbox": [-0.12, 51.35, -0.08, 51.39] },
+    { "id": "marfa", "kind": "small-town-desert", "bbox": [-104.04, 30.29, -104.01, 30.32] },
+    { "id": "lititz", "kind": "rural-agricultural", "bbox": [-76.33, 40.13, -76.27, 40.18] },
+    { "id": "zermatt", "kind": "mountain-settlement", "bbox": [7.72, 46.0, 7.77, 46.04] },
+    { "id": "monterey", "kind": "coastal-settlement", "bbox": [-121.91, 36.58, -121.86, 36.62] },
+    { "id": "rotterdam-port", "kind": "industrial-port", "bbox": [4.35, 51.88, 4.43, 51.94] },
+    { "id": "heathrow-outskirts", "kind": "airport-outskirts", "bbox": [-0.48, 51.45, -0.4, 51.51] },
+    { "id": "al-ain", "kind": "desert-settlement", "bbox": [55.72, 24.19, 55.78, 24.25] }
+  ]
+}

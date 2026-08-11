@@ -26,19 +26,44 @@ export interface BuildingChunkDescriptor {
   /** Ellipsoid height of the local ENU origin. */
   originHeightMeters: number;
   buildings: BuildingInstance[];
+  /** Arbitrary real footprints generated into one worker-built mesh. */
+  irregularBuildings?: IrregularBuildingInstance[];
   maximumDrawDistanceMeters?: number;
+  /** Persistent low-cost generated city massing, protected ahead of facade detail. */
+  generatedMassing?: boolean;
+}
+
+export interface IrregularBuildingInstance {
+  building: SemanticBuilding;
+  /** Terrain-sampled base relative to the chunk ENU origin. */
+  baseHeightMeters: number;
+  stableSeed: number;
+  archetypeCode: number;
+  styleCode: number;
 }
 
 export interface BuildingChunkWorkerRequest {
   requestId: number;
   chunkId: string;
   buildings: BuildingInstance[];
+  irregularBuildings?: IrregularBuildingInstance[];
+  longitudeDegrees: number;
+  latitudeDegrees: number;
+}
+
+export interface BuildingChunkMetrics {
+  /** Logical vertices submitted after GPU instancing is expanded. */
+  vertices: number;
+  triangles: number;
+  instances: number;
+  glbBytes: number;
 }
 
 export interface BuildingChunkWorkerSuccess {
   requestId: number;
   chunkId: string;
   glb: ArrayBuffer;
+  metrics: BuildingChunkMetrics;
 }
 
 export interface BuildingChunkWorkerFailure {
@@ -48,3 +73,4 @@ export interface BuildingChunkWorkerFailure {
 }
 
 export type BuildingChunkWorkerResponse = BuildingChunkWorkerSuccess | BuildingChunkWorkerFailure;
+import type { SemanticBuilding } from "../../world/buildings";

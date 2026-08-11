@@ -107,6 +107,8 @@ export interface GameSettings {
   /** Visual Earth source selected on the launch screen. */
   worldSource: CesiumWorldSource;
   quality: QualityPreset;
+  /** Visual frame budget. Independent of the graphics quality preset. */
+  frameRateTarget: import("./AdaptiveQuality").FrameRateTarget;
   volume: number;
   muted: boolean;
   /**
@@ -193,6 +195,7 @@ export interface HudSnapshot {
   /** Set briefly after a touchdown so the HUD can grade it. */
   landingReport: string;
   fps: number;
+  fpsTarget: number;
   clock: string;
   weatherLabel: string;
   /** Prevailing wind, e.g. "270° / 18 kt". */
@@ -458,21 +461,92 @@ export interface DevTelemetry {
     nightAlpha: number;
   }[];
 
+  renderProfile: {
+    /** Whole game update + both render passes, exponentially smoothed. */
+    frameCpuMs: number;
+    cesiumCpuMs: number;
+    threeCpuMs: number;
+    /** Null when EXT_disjoint_timer_query_webgl2 is unavailable. */
+    cesiumGpuMs: number | null;
+    threeGpuMs: number | null;
+    threeDrawCalls: number;
+    threeTriangles: number;
+    renderScale: number;
+    cesiumResolutionScale: number;
+    terrainSse: number;
+    osmBuildingSse: number;
+    devicePixelRatio: number;
+    cssViewportWidth: number;
+    cssViewportHeight: number;
+    threeDrawingBufferWidth: number;
+    threeDrawingBufferHeight: number;
+    cesiumDrawingBufferWidth: number;
+    cesiumDrawingBufferHeight: number;
+    frameBudget: import("./AdaptiveQuality").FrameBudgetState;
+  };
+
   // ── Semantic civilization ────────────────────────────────────────────────
   civilization: {
     release: string;
+    streamLatitude: number;
+    streamLongitude: number;
     roadTiles: number;
+    roadTilesLoaded: number;
+    roadTilesPending: number;
+    roadTilesFailed: number;
+    roadActivationPending: number;
+    roadFetchMaxMs: number;
+    roadDecodeMaxMs: number;
+    roadActivationMaxMs: number;
     roadSegments: number;
     connectors: number;
     roadVertices: number;
+    roadRenderedSegments: number;
+    roadRenderedVertices: number;
+    roadTriangles: number;
+    roadDrawBatches: number;
     roadLightInstances: number;
+    roadGlowVertices: number;
+    trafficStreams: number;
+    trafficInstances: number;
     buildingTiles: number;
+    buildingTilesLoaded: number;
+    buildingTilesPending: number;
+    buildingTilesFailed: number;
+    buildingActivationPending: number;
+    buildingFetchMaxMs: number;
+    buildingDecodeMaxMs: number;
+    buildingActivationMaxMs: number;
     buildings: number;
     buildingParts: number;
     proceduralBuildings: number;
     irregularBuildings: number;
+    generatedBuildings: number;
+    buildingDrawBatches: number;
+    buildingChunksResident: number;
+    buildingChunksPending: number;
+    buildingWorkerQueue: number;
+    buildingUploadQueue: number;
+    buildingVertices: number;
+    buildingTriangles: number;
+    buildingGlbBytes: number;
+    buildingWorkerMaxMs: number;
+    buildingUploadMaxMs: number;
+    buildingTransferredBytes: number;
+    obstructionLights: number;
+    airportLights: number;
+    airportSurfaceDeltaMeters: number;
     premium3dActive: boolean;
     osmNightActive: boolean;
+    premiumMatchedIdentities: number;
+    premiumPendingRepresentations: number;
+    proceduralRecoveryRepresentations: number;
+    cesiumCommands: number;
+    cesiumPrimitives: number;
+    cesiumTilesSelected: number;
+    cesiumTilesReady: number;
+    cesiumTriangles: number;
+    debugMode: string;
     cityClusters: number;
     lod: {
       localTimeHours: number;
@@ -605,6 +679,7 @@ const defaultHud: HudSnapshot = {
   crashed: false,
   landingReport: "",
   fps: 0,
+  fpsTarget: 120,
   terrainZoom: -1,
   terrainTiles: 0,
   terrainProvider: "",
@@ -653,6 +728,7 @@ const defaultHud: HudSnapshot = {
 const defaultSettings: GameSettings = {
   worldSource: "cesium-standard",
   quality: "high",
+  frameRateTarget: "auto",
   volume: 0.7,
   muted: false,
   flyByWire: true,
@@ -676,10 +752,7 @@ const defaultSettings: GameSettings = {
 };
 
 /** Exactly what `partialize` writes to localStorage. */
-type PersistedState = Pick<
-  GameState,
-  "settings" | "stuntPoints" | "stuntsLogged" | "flightsFlown"
->;
+type PersistedState = Pick<GameState, "settings" | "stuntPoints" | "stuntsLogged" | "flightsFlown">;
 
 const defaultTraining: TrainingUiState = {
   active: false,
@@ -775,29 +848,32 @@ export const useGameStore = create<GameState>()(
         airportCommandCounter += 1;
         set({
           airportCommand: { nonce: airportCommandCounter, kind, airport },
-          airportLoading: kind === "takeoff"
-            ? {
-                active: true,
-                iata: airport.iata || airport.icao,
-                name: airport.name,
-                stage: "Preparing destination",
-                detail: "Reading airport and runway engineering data",
-                progress: 0.03
-              }
-            : {
-                active: false,
-                iata: "",
-                name: "",
-                stage: "",
-                detail: "",
-                progress: 0
-              }
+          airportLoading:
+            kind === "takeoff"
+              ? {
+                  active: true,
+                  iata: airport.iata || airport.icao,
+                  name: airport.name,
+                  stage: "Preparing destination",
+                  detail: "Reading airport and runway engineering data",
+                  progress: 0.03
+                }
+              : {
+                  active: false,
+                  iata: "",
+                  name: "",
+                  stage: "",
+                  detail: "",
+                  progress: 0
+                }
         });
       },
       updateAirportLoading: (loading) =>
         set((state) => ({ airportLoading: { ...state.airportLoading, ...loading } })),
       finishAirportLoading: () =>
-        set((state) => ({ airportLoading: { ...state.airportLoading, active: false, progress: 1 } })),
+        set((state) => ({
+          airportLoading: { ...state.airportLoading, active: false, progress: 1 }
+        })),
       startZenFlight: (target) => {
         zenCommandCounter += 1;
         set({
@@ -874,11 +950,11 @@ export const useGameStore = create<GameState>()(
         // the interface that could explain or undo it. Realistic is what "I want
         // to fly it myself" now means, so that is where such a save lands.
         const legacyAssist = (saved.settings as { assist?: boolean } | undefined)?.assist;
-        const preferredLaw: ControlLawMode = version < 6 && legacyAssist === false
-          ? "realistic"
-          : saved.settings?.controlLaw ?? "assisted";
-        const migratedLaw: ControlLawMode =
-          preferredLaw === "direct" ? "realistic" : preferredLaw;
+        const preferredLaw: ControlLawMode =
+          version < 6 && legacyAssist === false
+            ? "realistic"
+            : (saved.settings?.controlLaw ?? "assisted");
+        const migratedLaw: ControlLawMode = preferredLaw === "direct" ? "realistic" : preferredLaw;
         return {
           settings: {
             ...defaultSettings,
@@ -895,8 +971,8 @@ export const useGameStore = create<GameState>()(
             // pinned Direct Law on. Saves are brought back to the protected
             // default; the pin stays available to development builds.
             flyByWire: true,
-            mouseFlight: version < 7 ? false : saved.settings?.mouseFlight ?? false,
-            startOnRunway: version < 4 ? true : saved.settings?.startOnRunway ?? true,
+            mouseFlight: version < 7 ? false : (saved.settings?.mouseFlight ?? false),
+            startOnRunway: version < 4 ? true : (saved.settings?.startOnRunway ?? true),
             weather: "auto"
           },
           stuntPoints: saved.stuntPoints ?? 0,

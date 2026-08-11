@@ -11,6 +11,7 @@ import { RoadGraph, isRoadSegment, type RoadGraphTile } from "./RoadGraph";
 export class RoadGraphStreamer {
   readonly graph = new RoadGraph();
   private readonly streamer: SemanticTileStreamer<RoadGraphTile>;
+  private readonly graphKeys = new Map<string, string[]>();
 
   constructor(
     manifest: SemanticWorldManifest,
@@ -27,12 +28,19 @@ export class RoadGraphStreamer {
         tile.segments.every(isRoadSegment) &&
         Array.isArray(tile.connectors),
       onActivate: (tile) => {
-        const key = semanticTileKey(tile.address);
-        for (const graphTile of tile.features) this.graph.activateTile(key, graphTile);
+        const baseKey = semanticTileKey(tile.address);
+        const keys = tile.features.map((graphTile, featureIndex) => {
+          const key = `${baseKey}:${featureIndex}`;
+          this.graph.activateTile(key, graphTile);
+          return key;
+        });
+        this.graphKeys.set(baseKey, keys);
         onActivate?.(tile);
       },
       onDeactivate: (tile) => {
-        this.graph.deactivateTile(semanticTileKey(tile.address));
+        const baseKey = semanticTileKey(tile.address);
+        for (const key of this.graphKeys.get(baseKey) ?? []) this.graph.deactivateTile(key);
+        this.graphKeys.delete(baseKey);
         onDeactivate?.(tile);
       }
     });
@@ -46,5 +54,6 @@ export class RoadGraphStreamer {
   }
   destroy(): void {
     this.streamer.destroy();
+    this.graphKeys.clear();
   }
 }

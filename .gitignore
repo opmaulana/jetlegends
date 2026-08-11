@@ -14,5 +14,6 @@ test-results
 # fixture under public/data/semantic is intentionally tracked.
 *.parquet
 tmp/overture-*
+tmp/phase35/
 public/world/
 world/v*/

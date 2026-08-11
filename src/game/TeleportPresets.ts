@@ -15,6 +15,12 @@ export const TELEPORT_PRESETS: TeleportPreset[] = [
     coord: { latitude: 40.6413, longitude: -73.7781, altitude: 500 }
   },
   {
+    id: "nyc",
+    name: "Midtown Manhattan (New York)",
+    description: "Semantic civilization and metropolitan LOD acceptance corridor",
+    coord: { latitude: 40.7527, longitude: -73.9772, altitude: 11_846 }
+  },
+  {
     id: "everest",
     name: "Mount Everest (Himalayas)",
     description: "Extreme high-altitude alpine terrain",
@@ -52,9 +58,51 @@ export const TELEPORT_PRESETS: TeleportPreset[] = [
   },
   {
     id: "tokyo",
-    name: "Tokyo Bay (Japan)",
-    description: "Metropolitan coastal island archipelago",
-    coord: { latitude: 35.6762, longitude: 139.6503, altitude: 800 }
+    name: "Central Tokyo (Japan)",
+    description: "Dense low/mid-rise semantic stress region",
+    coord: { latitude: 35.69, longitude: 139.76, altitude: 610 }
+  },
+  {
+    id: "dubai",
+    name: "Central Dubai (UAE)",
+    description: "Supertall clusters, motorways and sparse urban gaps",
+    coord: { latitude: 25.21, longitude: 55.28, altitude: 610 }
+  },
+  {
+    id: "mumbai",
+    name: "South Mumbai (India)",
+    description: "Dense irregular coastal morphology",
+    coord: { latitude: 18.96, longitude: 72.85, altitude: 610 }
+  },
+  {
+    id: "london",
+    name: "Central London (United Kingdom)",
+    description: "Non-grid roads, irregular blocks and pitched roofs",
+    coord: { latitude: 51.52, longitude: -0.12, altitude: 610 }
+  },
+  {
+    id: "setagaya",
+    name: "Setagaya (Tokyo suburb)",
+    description: "Dense small-building suburb",
+    coord: { latitude: 35.65, longitude: 139.64, altitude: 300 }
+  },
+  {
+    id: "marfa",
+    name: "Marfa (Texas)",
+    description: "Small desert town",
+    coord: { latitude: 30.305, longitude: -104.025, altitude: 250 }
+  },
+  {
+    id: "zermatt",
+    name: "Zermatt (Switzerland)",
+    description: "Mountain settlement and pitched-roof QA",
+    coord: { latitude: 46.02, longitude: 7.745, altitude: 350 }
+  },
+  {
+    id: "rotterdam_port",
+    name: "Port of Rotterdam (Netherlands)",
+    description: "Industrial port and coastal infrastructure",
+    coord: { latitude: 51.91, longitude: 4.39, altitude: 400 }
   },
   {
     id: "greenland",

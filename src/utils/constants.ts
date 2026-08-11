@@ -16,5 +16,6 @@ export const PLAYER_START = {
 
 export const HUD_UPDATE_INTERVAL = 0.08;
 export const MAX_DELTA_SECONDS = 1 / 30;
-export const TARGET_FPS = 120;
+/** Fallback before refresh detection; it is a default, never a ceiling. */
+export const DEFAULT_TARGET_FPS = 120;
 export const SAVE_KEY = "jet-legends-academy-save";

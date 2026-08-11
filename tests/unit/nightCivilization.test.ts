@@ -35,7 +35,8 @@ describe("living night civilization", () => {
     const lod = civilizationLodWeights(17.3);
     expect(lod.blackMarbleWeight).toBe(0);
     expect(lod.cityClusterWeight).toBeGreaterThan(0.15);
-    expect(lod.buildingAggregateWeight).toBeGreaterThan(0.9);
+    expect(lod.buildingAggregateWeight).toBeGreaterThan(0.7);
+    expect(lod.cityClusterWeight + lod.buildingAggregateWeight).toBeLessThanOrEqual(1);
     expect(lod.floorWeight).toBeGreaterThan(0.7);
     expect(lod.windowWeight).toBeGreaterThan(0.1);
     expect(lod.windowWeight).toBeLessThan(0.8);
@@ -47,6 +48,8 @@ describe("living night civilization", () => {
         expect(weight).toBeGreaterThanOrEqual(0);
         expect(weight).toBeLessThanOrEqual(1);
       }
+      const lod = civilizationLodWeights(mpp);
+      expect(lod.cityClusterWeight + lod.buildingAggregateWeight).toBeLessThanOrEqual(1.000001);
     }
     expect(civilizationLodWeights(250).blackMarbleWeight).toBe(1);
     expect(civilizationLodWeights(5).windowWeight).toBe(1);

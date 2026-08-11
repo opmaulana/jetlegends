@@ -36,11 +36,12 @@ crossing alone never creates adjacency. Linear width, surface, speed, access, fl
 are preserved. Missing widths use conservative class inference with a non-authoritative confidence
 tag.
 
-The renderer batches one ground-polyline primitive and one connector-patch primitive per active
-tile. Surface roads conform through Cesium ground geometry. Bridge flags select a separate elevated
-deck batch; tunnels are suppressed rather than painted on terrain. Screen-space projected meter
-width chooses hidden/far/mid/near representation. Road lights are deterministic arc-length samples
-rendered as one GPU sprite collection, not point lights or per-source-vertex objects.
+The renderer batches ground-polyline surface, shoulder and marking layers per active tile. Rounded
+overlapping ribbons cover junctions without a separate terrain-classified circle for every
+connector. Bridge flags select a separate elevated deck batch; tunnels are suppressed rather than
+painted on terrain. Screen-space projected meter width chooses hidden/far/mid/near representation.
+Road lights are deterministic arc-length samples rendered as one GPU sprite collection, not point
+lights or per-source-vertex objects.
 
 ## BuildingGraph
 
@@ -90,19 +91,48 @@ clusters, and every civilization LOD weight.
 
 ## Current data-build status
 
-The code and schemas are global-capable through explicit regional batches. This repository contains
-only deterministic NYC, suburban, small-town and rural fixtures. No full-planet Overture artifacts
-were generated or committed. The extraction CLI requires DuckDB Spatial/httpfs; DuckDB was not
-installed in the implementation environment, so live GeoParquet extraction was not executed here.
+The code and schemas remain global-capable through explicit regional batches, but production builds
+are deliberately regional. DuckDB Spatial/httpfs was installed and the pinned Overture
+`2026-06-17.0` / schema `v1.17.0` release was extracted live for the Manhattan proof box. The first
+bounded run produced 25,432 roads, 41,001 connectors, 28,523 buildings, and 13,131 building parts;
+the ignored `public/world/` output emitted adaptive JLST road/building tiles at levels 11–14 with
+zero malformed-feature skips. Only deterministic fixtures belong in Git; live extracts and runtime
+tiles remain build artifacts.
 
-## Known first-generation limits
+## Phase 2 runtime status
 
-The v1 road renderer uses Cesium ground-polyline batches rather than a bespoke near-field ribbon and
-marking mesh. Bridge decks preserve separation but are deliberately plain; tunnels are suppressed.
-The building schema retains five roof families, but the current procedural GPU output is flat-roofed.
-Irregular runtime geometry is tile-batched, although its richer pure polygon generator is not yet
-wired into the existing worker GLB upload path. Debug telemetry is implemented; the full requested
-set of isolation/debug render modes is not. Premium/procedural suppression is provenance-first and
-only approximately spatial where provenance is missing, so feature-level Cesium coverage gaps can
-still suppress a procedural candidate. Black Marble remains visual imagery; no numerical radiance
-dataset was built in this pass.
+Real Polygon/MultiPolygon footprints, holes, courtyards, building parts, and flat/gabled/hipped/
+pyramidal/skillion roofs now enter the same worker-built GLB and bounded GPU upload path as the
+instanced rectangular fast path. Dense irregular tiles are deterministically split below the worker
+safety cap. Near roads use batched ground-conforming ribbons, optional shoulders, center markings,
+and rounded overlap at junctions; the GPU path remains tile-batched at every LOD. Bridge decks remain
+deliberately plain and tunnels stay suppressed.
+
+Premium suppression now waits for stable loaded Cesium OSM `elementType + elementId` matches;
+unknown or unloaded coverage stays procedural, preferring a duplicate over a hole. The NYC live run
+observed 13,134 loaded premium identities. F4 exposes final, imagery, RoadGraph, procedural roads,
+footprints, premium, procedural fill, fallback, cluster, aggregate, floor, window, road-light, and
+no-lighting isolation modes. Both premium and procedural buildings consume the same dynamic night
+state. Black Marble remains visual imagery; a separately preprocessed numerical NASA radiance field
+is still future data work and is not inferred from displayed pixels.
+
+## Phase 3 performance and representation status
+
+F2 now exposes asynchronous WebGL GPU queries, whole-frame/Cesium/Three CPU timing, Cesium commands,
+primitives, selected/ready OSM tiles and triangles, Three draw calls/triangles, submitted road
+geometry, and worker-produced building GLB chunks/bytes/vertices/triangles. The stabilized F4 matrix
+identified near-road terrain classification as the 2,000-foot GPU bottleneck; premium-only and
+procedural-building-only modes both remained above 75 fps.
+
+Quality-aware batched road submission held HIGH at a measured 60 fps median by day and night in
+the Phase 3 reference capture,
+and ULTRA at a 46 fps nighttime median on the reference machine. HIGH keeps ordinary drivable
+streets; ULTRA restores service/pedestrian/track coverage and a separate shoulder layer. Both omit
+sub-pixel non-drivable micro-network geometry at aircraft scale.
+
+Premium identity coverage is reference-counted per loaded Cesium content and removed on
+`tileUnload`. Per-feature state moves procedural → premium-pending → premium, and immediately back
+to procedural-recovery when premium coverage disappears. Admission delay and re-admission cooldown
+provide asymmetric hysteresis. Candidate signatures prevent unchanged coverage revisions from
+rebuilding a procedural tile. Detailed measurements are recorded in
+`docs/SEMANTIC_EARTH_PHASE_3_PERFORMANCE_RESULTS.md`.

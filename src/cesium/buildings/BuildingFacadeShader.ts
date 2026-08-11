@@ -116,7 +116,6 @@ export function createBuildingFacadeShader(): CustomShader {
 
         material.diffuse = surface;
         material.roughness = mix(0.84, 0.28, windowMask);
-        material.metallic = mix(0.03, 0.22, windowMask);
         float aggregate = u_buildingAggregateWeight * occupancyLevel * 0.08 * (1.0 - roof);
         float floors = u_floorWeight * floorState * windowMask * 0.45;
         float windowsDetail = u_windowWeight * paneState * windowMask;

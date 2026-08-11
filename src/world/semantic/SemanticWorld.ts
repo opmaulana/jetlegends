@@ -7,6 +7,7 @@ export type SemanticTileKind = "roads" | "buildings";
 export interface SourceIdentity {
   dataset: string;
   recordId?: string;
+  license?: string;
   confidence?: number;
   updateTime?: string;
   property?: string;
@@ -57,10 +58,15 @@ export function semanticTileUrl(
   endpoint: SemanticTileEndpoint,
   address: SemanticTileAddress
 ): string {
-  return endpoint.template
-    .replace("{z}", String(address.z))
-    .replace("{x}", String(address.x))
-    .replace("{y}", String(address.y));
+  return (
+    endpoint.template
+      // URL() correctly escapes braces in a relative manifest template. Accept
+      // both forms so resolving a manifest against its source URL cannot disable
+      // all tile requests by turning `{z}` into the literal `%7Bz%7D`.
+      .replace(/\{z\}|%7Bz%7D/gi, String(address.z))
+      .replace(/\{x\}|%7Bx%7D/gi, String(address.x))
+      .replace(/\{y\}|%7By%7D/gi, String(address.y))
+  );
 }
 
 export function assertCompatibleManifest(value: unknown): asserts value is SemanticWorldManifest {

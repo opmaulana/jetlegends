@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BuildingGraph,
+  BuildingRepresentationResolver,
   approximateBuildingOverlap,
   buildingScale,
   classifyBuilding,
@@ -82,8 +83,15 @@ describe("BuildingGraph and procedural geometry", () => {
   it("uses provenance for premium/procedural dedup and fails over with the tileset", () => {
     const osm = building({ sources: [{ dataset: "OpenStreetMap", recordId: "w1" }] });
     expect(
-      representationForBuilding(osm, { osmTilesetHealthy: true, proceduralEnabled: true })
+      representationForBuilding(osm, {
+        osmTilesetHealthy: true,
+        proceduralEnabled: true,
+        premiumMatched: true
+      })
     ).toBe("premium");
+    expect(
+      representationForBuilding(osm, { osmTilesetHealthy: true, proceduralEnabled: true })
+    ).toBe("procedural");
     expect(
       representationForBuilding(osm, { osmTilesetHealthy: false, proceduralEnabled: true })
     ).toBe("procedural");
@@ -91,6 +99,21 @@ describe("BuildingGraph and procedural geometry", () => {
       representationForBuilding(building(), { osmTilesetHealthy: true, proceduralEnabled: true })
     ).toBe("procedural");
     expect(approximateBuildingOverlap(building(), building({ id: "copy" }))).toBeCloseTo(1);
+  });
+
+  it("hands representation to premium only after stable coverage and recovers immediately", () => {
+    const resolver = new BuildingRepresentationResolver(100, 200);
+    expect(resolver.resolve("building", true, 0)).toBe("procedural");
+    expect(resolver.stateFor("building")).toBe("premium-pending");
+    expect(resolver.resolve("building", true, 99)).toBe("procedural");
+    expect(resolver.resolve("building", true, 100)).toBe("premium");
+
+    expect(resolver.resolve("building", false, 110)).toBe("procedural");
+    expect(resolver.stateFor("building")).toBe("procedural-recovery");
+    expect(resolver.resolve("building", true, 250)).toBe("procedural");
+    expect(resolver.resolve("building", true, 310)).toBe("procedural");
+    expect(resolver.stateFor("building")).toBe("premium-pending");
+    expect(resolver.resolve("building", true, 410)).toBe("premium");
   });
 
   it("keeps the rectangular instancing fast path and triangulates irregular courtyards", () => {
@@ -128,6 +151,26 @@ describe("BuildingGraph and procedural geometry", () => {
     expect(geometry.positions.length / 3).toBe(geometry.normals.length / 3);
     expect([...geometry.featureIds].every((value) => value === 17)).toBe(true);
     expect(geometry.minHeightMeters).toBe(3);
+    expect(geometry.roofShape).toBe("gabled");
+    const roofNormals = [...geometry.normals].filter((_, index) => index % 3 !== 2);
+    expect(roofNormals.some((value) => Math.abs(value) > 0.05)).toBe(true);
+  });
+
+  it("generates every supported roof family instead of flattening it", () => {
+    for (const shape of ["flat", "gabled", "hipped", "pyramidal", "skillion"] as const) {
+      const geometry = generateProceduralBuilding(
+        building({ id: `roof-${shape}`, heightMeters: 18, roof: { shape, heightMeters: 3 } }),
+        4
+      );
+      expect(geometry.roofShape).toBe(shape);
+      expect(geometry.indices.length).toBeGreaterThan(0);
+      expect(Math.max(...geometry.positions.filter((_, index) => index % 3 === 2))).toBeCloseTo(18);
+      if (shape !== "flat") {
+        expect(
+          geometry.normals.some((value, index) => index % 3 !== 2 && Math.abs(value) > 0.05)
+        ).toBe(true);
+      }
+    }
   });
 
   it("attaches building parts to their stable parent GERS identity", () => {

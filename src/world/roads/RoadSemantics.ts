@@ -46,7 +46,7 @@ export function resolveRoadWidth(segment: RoadSegment, at = 0.5): number {
     const [start, end] = rule.between ?? [0, 1];
     return at >= start && at <= end;
   });
-  return explicit?.value ?? CLASS_WIDTHS[segment.roadClass];
+  return explicit?.value ?? CLASS_WIDTHS[segment.roadClass] ?? CLASS_WIDTHS.unknown;
 }
 
 export function activeRoadFlags(segment: RoadSegment, at = 0.5): ReadonlySet<RoadFlag> {
@@ -59,7 +59,7 @@ export function activeRoadFlags(segment: RoadSegment, at = 0.5): ReadonlySet<Roa
 }
 
 export function roadSurfaceAt(segment: RoadSegment, at = 0.5): RoadSurface {
-  return (
+  return normalizeRoadSurface(
     segment.surfaceRules?.find((rule) => {
       const [start, end] = rule.between ?? [0, 1];
       return at >= start && at <= end;

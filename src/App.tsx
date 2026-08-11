@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Game } from "./game/Game";
+import type { FrameRateTarget } from "./game/AdaptiveQuality";
 import { useGameStore } from "./game/store";
 import { ControlsPanel } from "./ui/ControlsPanel";
 import { DevTelemetryPanel } from "./ui/DevTelemetryPanel";
@@ -15,10 +16,7 @@ import { AirportMenu } from "./ui/AirportMenu";
 import { AirportLoadingScreen } from "./ui/AirportLoadingScreen";
 import { ZenFlightMenu } from "./ui/ZenFlightMenu";
 import { TrainingMenu } from "./ui/TrainingMenu";
-import {
-  FlightLaunchScreen,
-  type FlightLaunchRequest
-} from "./ui/FlightLaunchScreen";
+import { FlightLaunchScreen, type FlightLaunchRequest } from "./ui/FlightLaunchScreen";
 import {
   REAL_SURFACE_ATTRIBUTION,
   REAL_SURFACE_ATTRIBUTION_URL
@@ -49,9 +47,10 @@ export function App(): JSX.Element {
     useGameStore.getState().setWorldSourceStatus({
       requested: initialWorldSource,
       state: "loading",
-      detail: initialWorldSource === "google-photorealistic"
-        ? "Connecting to Google Photorealistic 3D Tiles · asset 2275207"
-        : "Preparing Cesium World Terrain"
+      detail:
+        initialWorldSource === "google-photorealistic"
+          ? "Connecting to Google Photorealistic 3D Tiles · asset 2275207"
+          : "Preparing Cesium World Terrain"
     });
 
     // A WebGL context is bound to its canvas for the canvas's whole lifetime —
@@ -87,42 +86,91 @@ export function App(): JSX.Element {
       void booting.menuReady.then(() => {
         if (!cancelled) setReady(true);
       });
-      void booting.ready.then(() => {
-        if (cancelled) return;
-        setFlightReady(true);
-        if (import.meta.env.DEV) {
-          // Apply visual-regression poses only after boot has installed the
-          // final airport. Previously boot's last runway launch silently
-          // overwrote high-altitude query poses before they could be inspected.
-          const params = new URLSearchParams(window.location.search);
-          const teleportPreset = params.get("teleport");
-          const altitudeParam = Number(params.get("altitude"));
-          const captureMode = params.get("capture") === "1";
-          if (captureMode) useGameStore.getState().startFlight();
-          if (teleportPreset) {
-            booting.teleportPreset(
-              teleportPreset,
-              Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
-            );
+      void booting.ready
+        .then(() => {
+          if (cancelled) return;
+          setFlightReady(true);
+          if (import.meta.env.DEV) {
+            // Apply visual-regression poses only after boot has installed the
+            // final airport. Previously boot's last runway launch silently
+            // overwrote high-altitude query poses before they could be inspected.
+            const params = new URLSearchParams(window.location.search);
+            const teleportPreset = params.get("teleport");
+            const altitudeParam = Number(params.get("altitude"));
+            const captureMode = params.get("capture") === "1";
+            const liveQaMode = params.get("liveQa") === "1";
+            if (captureMode || liveQaMode) useGameStore.getState().startFlight();
+            // Arm the capture before teleporting or applying scene overrides. A
+            // destination provider may still be settling here; benchmark warmup
+            // intentionally absorbs that work, while the capture itself can no
+            // longer be skipped by a later QA setup failure.
+            const benchmark = params.get("benchmark");
+            if (benchmark) {
+              const rawTarget = params.get("perfTarget") ?? "auto";
+              const target: FrameRateTarget = ["60", "90", "120", "144"].includes(rawTarget)
+                ? (Number(rawTarget) as 60 | 90 | 120 | 144)
+                : rawTarget === "unlimited"
+                  ? "unlimited"
+                  : "auto";
+              booting.startPerformanceBenchmark({
+                benchmark,
+                target,
+                warmupSeconds: Number(params.get("perfWarmup")) || 3,
+                durationSeconds: Number(params.get("perfDuration")) || 10
+              });
+            }
+            if (teleportPreset) {
+              booting.teleportPreset(
+                teleportPreset,
+                Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
+              );
+            }
+            if (captureMode) booting.prepareDebugCapture();
+            // Let a handful of real flight frames seed telemetry, then hold the
+            // aircraft inside the finite QA extract. Short later one-frame pulses
+            // refresh diagnostics after Cesium and the semantic workers settle.
+            if (liveQaMode) {
+              window.setTimeout(() => booting.setDebugFrozen(true), 250);
+              for (const delay of [5_000, 15_000, 30_000]) {
+                window.setTimeout(() => {
+                  booting.setDebugFrozen(false);
+                  window.setTimeout(() => booting.setDebugFrozen(true), 80);
+                }, delay);
+              }
+            }
+            const pressureParam = params.get("govPressure");
+            const forcedPressure = pressureParam === null ? Number.NaN : Number(pressureParam);
+            if (
+              params.get("govOff") === "1" ||
+              params.get("govFreeze") === "1" ||
+              Number.isFinite(forcedPressure)
+            ) {
+              booting.setGovernorDebug({
+                disabled: params.get("govOff") === "1",
+                frozen: params.get("govFreeze") === "1",
+                forcePressure: Number.isFinite(forcedPressure) ? forcedPressure : null
+              });
+            }
+            const timeParam = Number(params.get("time"));
+            if (Number.isFinite(timeParam)) booting.setDebugTime(timeParam);
+            const weatherPreset = params.get("weather");
+            if (weatherPreset) booting.setDebugWeather(weatherPreset);
+            const cloudProfile = params.get("clouds");
+            if (cloudProfile) booting.setDebugCloudProfile(cloudProfile);
+            if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
+            const cameraMode = params.get("camera");
+            if (cameraMode) booting.setDebugCamera(cameraMode);
           }
-          if (captureMode) booting.prepareDebugCapture();
-          const weatherPreset = params.get("weather");
-          if (weatherPreset) booting.setDebugWeather(weatherPreset);
-          const cloudProfile = params.get("clouds");
-          if (cloudProfile) booting.setDebugCloudProfile(cloudProfile);
-          if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
-          const cameraMode = params.get("camera");
-          if (cameraMode) booting.setDebugCamera(cameraMode);
-        }
-      }).catch((caught) => {
-        if (cancelled) return;
-        console.warn("World preparation completed in fallback mode", caught);
-        useGameStore.getState().setWorldSourceStatus({
-          state: "fallback",
-          detail: "Optional scenery unavailable · runway flight is ready"
+        })
+        .catch((caught) => {
+          if (cancelled) return;
+          console.warn("World preparation completed in fallback mode", caught);
+          useGameStore.getState().setWorldSourceStatus({
+            state: "fallback",
+            detail: "Optional scenery unavailable · runway flight is ready"
+          });
+          setFlightReady(true);
         });
-        setFlightReady(true);
-      });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     }
@@ -148,10 +196,7 @@ export function App(): JSX.Element {
     const delay = (milliseconds: number): Promise<void> =>
       new Promise((resolve) => window.setTimeout(resolve, milliseconds));
     void (async () => {
-      await Promise.all([
-        gameRef.current?.prepareLaunchView() ?? Promise.resolve(),
-        delay(900)
-      ]);
+      await Promise.all([gameRef.current?.prepareLaunchView() ?? Promise.resolve(), delay(900)]);
       if (cancelled) return;
       setLaunchSceneReady(true);
       await delay(300);
@@ -221,9 +266,9 @@ export function App(): JSX.Element {
         <FlightLaunchScreen request={launchRequest} ready={launchSceneReady} />
       ) : null}
 
-      {ready
-      && activeWorldSource !== "google-photorealistic"
-      && import.meta.env.VITE_DISABLE_REAL_SURFACE !== "true" ? (
+      {ready &&
+      activeWorldSource !== "google-photorealistic" &&
+      import.meta.env.VITE_DISABLE_REAL_SURFACE !== "true" ? (
         <a
           className="surfaceAttribution"
           href={REAL_SURFACE_ATTRIBUTION_URL}

@@ -1221,7 +1221,7 @@ input[type="range"] {
   font-size: 11px;
 }
 
-/* Always-on frame counter, graded against the 60 floor / 120 target. */
+/* Frame counter colour is graded against the player's effective target. */
 .hud__fps {
   margin-top: 4px;
   font-size: 13px;

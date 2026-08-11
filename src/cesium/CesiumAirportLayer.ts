@@ -1,5 +1,6 @@
 import {
   Cartesian3,
+  Cartographic,
   ClassificationType,
   Color,
   DistanceDisplayCondition,
@@ -7,12 +8,81 @@ import {
   HeightReference,
   LabelStyle,
   NearFarScalar,
+  PointPrimitiveCollection,
   PolylineDashMaterialProperty,
   VerticalOrigin,
   type Viewer
 } from "cesium";
 import type { AirportCatalogEntry, CatalogRunway } from "../data/AirportCatalog";
-import type { AirportElevationFix } from "./CesiumRunwayElevations";
+import type { AirportElevationFix, RunwayElevationFix } from "./CesiumRunwayElevations";
+
+export const RUNWAY_SURFACE_LIGHT_OFFSET_METERS = 0.08;
+export const APPROACH_LIGHT_SUPPORT_HEIGHT_METERS = 0.35;
+
+export type AirportLightKind =
+  | "edge"
+  | "centerline"
+  | "threshold"
+  | "runway-end"
+  | "approach"
+  | "beacon";
+
+export interface AirportLightProfile {
+  kind: AirportLightKind;
+  color: Color;
+  pixelSize: number;
+  nearScale: number;
+  farScale: number;
+}
+
+export const AIRPORT_LIGHT_PROFILES: Readonly<Record<AirportLightKind, AirportLightProfile>> = {
+  edge: { kind: "edge", color: Color.fromBytes(236, 244, 242), pixelSize: 2.2, nearScale: 0.9, farScale: 0.55 },
+  centerline: { kind: "centerline", color: Color.fromBytes(225, 238, 235), pixelSize: 1.45, nearScale: 0.85, farScale: 0.5 },
+  threshold: { kind: "threshold", color: Color.fromBytes(0, 255, 74), pixelSize: 2.9, nearScale: 1, farScale: 0.72 },
+  "runway-end": { kind: "runway-end", color: Color.fromBytes(255, 18, 20), pixelSize: 3, nearScale: 1, farScale: 0.74 },
+  approach: { kind: "approach", color: Color.fromBytes(240, 248, 245), pixelSize: 1.9, nearScale: 0.9, farScale: 0.58 },
+  beacon: { kind: "beacon", color: Color.fromBytes(40, 255, 100), pixelSize: 3.5, nearScale: 1.05, farScale: 0.7 }
+};
+
+export interface RunwayFixtureAnchor {
+  surfaceHeightMeters: number;
+  fixtureHeightMeters: number;
+  verticalDeltaMeters: number;
+}
+
+export function runwaySurfaceHeightAt(
+  runway: CatalogRunway,
+  t: number,
+  surveyed?: Pick<RunwayElevationFix, "leHeight" | "heHeight">
+): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  const low = surveyed?.leHeight ?? runway.leElevationM;
+  const high = surveyed?.heHeight ?? runway.heElevationM;
+  return low + (high - low) * clamped;
+}
+
+export function runwayFixtureAnchor(
+  runway: CatalogRunway,
+  t: number,
+  surveyed?: Pick<RunwayElevationFix, "leHeight" | "heHeight">,
+  offsetMeters = RUNWAY_SURFACE_LIGHT_OFFSET_METERS
+): RunwayFixtureAnchor {
+  const surfaceHeightMeters = runwaySurfaceHeightAt(runway, t, surveyed);
+  const fixtureHeightMeters = surfaceHeightMeters + offsetMeters;
+  return {
+    surfaceHeightMeters,
+    fixtureHeightMeters,
+    verticalDeltaMeters: fixtureHeightMeters - surfaceHeightMeters
+  };
+}
+
+export function runwayLightFixtureCount(runway: CatalogRunway): number {
+  if (!runway.lighted || !validRunway(runway)) return 0;
+  const steps = Math.max(2, Math.floor(Math.max(1, runway.lengthM) / 60));
+  let centerline = 0;
+  for (let index = 1; index < steps; index += 1) if (index % 2 === 0) centerline += 1;
+  return (steps + 1) * 2 + centerline + 12 + 12;
+}
 
 /**
  * Clearance between the graded runway plane and the painted centreline.
@@ -31,8 +101,15 @@ export class CesiumAirportLayer {
   private catalog: readonly AirportCatalogEntry[] = [];
   private focusAirport: AirportCatalogEntry | null = null;
   private buildingBucket: Set<string> | null = null;
+  private buildingLights: PointPrimitiveCollection | null = null;
+  private readonly lightCollections = new Map<string, PointPrimitiveCollection>();
+  private nightFactor = 0;
+  private lightVisibility = true;
+  private lightDetailRadius = 90_000;
+  private atmosphericScatter = 0;
   private lastLatitude = Number.NaN;
   private lastLongitude = Number.NaN;
+  private maximumSurfaceFixtureDelta = 0;
 
   constructor(private readonly viewer: Viewer) {}
 
@@ -113,23 +190,59 @@ export class CesiumAirportLayer {
     const bucket = new Set<string>();
     this.airportEntities.set(airport.id, bucket);
     this.buildingBucket = bucket;
+    const lights = new PointPrimitiveCollection();
+    this.viewer.scene.primitives.add(lights);
+    this.lightCollections.set(airport.id, lights);
+    this.buildingLights = lights;
 
     for (let index = 0; index < airport.runways.length; index += 1) {
       const runway = airport.runways[index];
       if (!validRunway(runway)) continue;
       this.addRunway(airport, runway, index);
     }
+    if (airport.runways.some((runway) => runway.lighted && validRunway(runway))) {
+      this.addAirportBeacon(airport);
+    }
     this.buildingBucket = null;
+    this.buildingLights = null;
+    this.updateLightCollection(lights);
   }
 
   clear(): void {
     for (const id of this.entityIds) this.viewer.entities.removeById(id);
     this.entityIds.clear();
     this.airportEntities.clear();
+    for (const lights of this.lightCollections.values()) {
+      this.viewer.scene.primitives.remove(lights);
+    }
+    this.lightCollections.clear();
+    this.maximumSurfaceFixtureDelta = 0;
     this.focusAirport = null;
     this.elevations = null;
     this.lastLatitude = Number.NaN;
     this.lastLongitude = Number.NaN;
+  }
+
+  setNightState(nightFactor: number, detailRadius = 90_000, atmosphericScatter = 0): void {
+    this.nightFactor = Math.max(0, Math.min(1, nightFactor));
+    this.lightDetailRadius = Math.max(10_000, detailRadius);
+    this.atmosphericScatter = Math.max(0, Math.min(1, atmosphericScatter));
+    for (const lights of this.lightCollections.values()) this.updateLightCollection(lights);
+  }
+
+  setLightVisibility(visible: boolean): void {
+    this.lightVisibility = visible;
+    for (const lights of this.lightCollections.values()) this.updateLightCollection(lights);
+  }
+
+  get lightCount(): number {
+    let count = 0;
+    for (const lights of this.lightCollections.values()) count += lights.length;
+    return count;
+  }
+
+  get surfaceFixtureMaxDeltaMeters(): number {
+    return this.maximumSurfaceFixtureDelta;
   }
 
   destroy(): void {
@@ -228,6 +341,172 @@ export class CesiumAirportLayer {
     const names = runwayNames(runway.id);
     this.addThresholdLabel(`${prefix}-le`, names[0], runway.leLon, runway.leLat, surveyed?.leHeight);
     this.addThresholdLabel(`${prefix}-he`, names[1], runway.heLon, runway.heLat, surveyed?.heHeight);
+    if (runway.lighted) this.addRunwayLights(runway, surveyed);
+  }
+
+  private addRunwayLights(
+    runway: CatalogRunway,
+    surveyed?: RunwayElevationFix
+  ): void {
+    const collection = this.buildingLights;
+    if (!collection) return;
+    const length = Math.max(1, runway.lengthM);
+    const steps = Math.max(2, Math.floor(length / 60));
+    const meanLat = ((runway.leLat + runway.heLat) * 0.5 * Math.PI) / 180;
+    const east = (runway.heLon - runway.leLon) * 111_320 * Math.cos(meanLat);
+    const north = (runway.heLat - runway.leLat) * 110_540;
+    const magnitude = Math.max(1, Math.hypot(east, north));
+    const sideEast = (-north / magnitude) * runway.widthM * 0.5;
+    const sideNorth = (east / magnitude) * runway.widthM * 0.5;
+    const add = (
+      longitude: number,
+      latitude: number,
+      height: number,
+      profile: AirportLightProfile
+    ) =>
+      collection.add({
+        id: profile.kind,
+        position: Cartesian3.fromDegrees(longitude, latitude, height),
+        color: profile.color,
+        pixelSize: profile.pixelSize,
+        outlineColor: Color.BLACK.withAlpha(0.35),
+        outlineWidth: 0.5,
+        scaleByDistance: new NearFarScalar(
+          250,
+          profile.nearScale,
+          this.lightDetailRadius,
+          profile.farScale
+        ),
+        distanceDisplayCondition: new DistanceDisplayCondition(0, this.lightDetailRadius)
+      });
+    const addSurface = (
+      longitude: number,
+      latitude: number,
+      t: number,
+      profile: AirportLightProfile,
+      lateralSurfaceHeight?: number
+    ) => {
+      const anchor = runwayFixtureAnchor(runway, t, surveyed);
+      const residentSurface = surveyed
+        ? undefined
+        : this.viewer.scene.globe.getHeight(Cartographic.fromDegrees(longitude, latitude));
+      const surfaceHeight = lateralSurfaceHeight ?? residentSurface ?? anchor.surfaceHeightMeters;
+      const fixtureHeight = surfaceHeight + RUNWAY_SURFACE_LIGHT_OFFSET_METERS;
+      this.maximumSurfaceFixtureDelta = Math.max(
+        this.maximumSurfaceFixtureDelta,
+        Math.abs(fixtureHeight - surfaceHeight)
+      );
+      add(longitude, latitude, fixtureHeight, profile);
+    };
+    for (let index = 0; index <= steps; index += 1) {
+      const t = index / steps;
+      const longitude = runway.leLon + (runway.heLon - runway.leLon) * t;
+      const latitude = runway.leLat + (runway.heLat - runway.leLat) * t;
+      for (const side of [-1, 1]) {
+        addSurface(
+          longitude + (sideEast * side) / Math.max(1, 111_320 * Math.cos(meanLat)),
+          latitude + (sideNorth * side) / 110_540,
+          t,
+          AIRPORT_LIGHT_PROFILES.edge
+        );
+      }
+      if (index > 0 && index < steps && index % 2 === 0) {
+        addSurface(longitude, latitude, t, AIRPORT_LIGHT_PROFILES.centerline);
+      }
+    }
+    for (const endpoint of [
+      { longitude: runway.leLon, latitude: runway.leLat, t: 0, direction: -1 },
+      { longitude: runway.heLon, latitude: runway.heLat, t: 1, direction: 1 }
+    ]) {
+      for (const across of [-0.75, 0, 0.75]) {
+        const acrossEast = sideEast * 2 * across;
+        const acrossNorth = sideNorth * 2 * across;
+        addSurface(
+          endpoint.longitude + acrossEast / Math.max(1, 111_320 * Math.cos(meanLat)),
+          endpoint.latitude + acrossNorth / 110_540,
+          endpoint.t,
+          AIRPORT_LIGHT_PROFILES.threshold
+        );
+        const endEast = (east / magnitude) * endpoint.direction * 2.5;
+        const endNorth = (north / magnitude) * endpoint.direction * 2.5;
+        addSurface(
+          endpoint.longitude +
+            (acrossEast + endEast) / Math.max(1, 111_320 * Math.cos(meanLat)),
+          endpoint.latitude + (acrossNorth + endNorth) / 110_540,
+          endpoint.t,
+          AIRPORT_LIGHT_PROFILES["runway-end"]
+        );
+      }
+    }
+    // Conservative symmetric approach bars: the catalogue identifies the
+    // runway axis but not a certified ALS family, so no standard is claimed.
+    for (const direction of [-1, 1]) {
+      const origin = direction < 0
+        ? { longitude: runway.leLon, latitude: runway.leLat, height: runwaySurfaceHeightAt(runway, 0, surveyed) }
+        : { longitude: runway.heLon, latitude: runway.heLat, height: runwaySurfaceHeightAt(runway, 1, surveyed) };
+      for (let index = 1; index <= 6; index += 1) {
+        const alongEast = (east / magnitude) * 50 * index * direction;
+        const alongNorth = (north / magnitude) * 50 * index * direction;
+        const longitude = origin.longitude + alongEast / Math.max(1, 111_320 * Math.cos(meanLat));
+        const latitude = origin.latitude + alongNorth / 110_540;
+        const terrainHeight = this.viewer.scene.globe.getHeight(
+          Cartographic.fromDegrees(longitude, latitude)
+        );
+        add(
+          longitude,
+          latitude,
+          (terrainHeight ?? origin.height) + APPROACH_LIGHT_SUPPORT_HEIGHT_METERS,
+          AIRPORT_LIGHT_PROFILES.approach
+        );
+      }
+    }
+  }
+
+  private addAirportBeacon(airport: AirportCatalogEntry): void {
+    const collection = this.buildingLights;
+    if (!collection) return;
+    const surfaceHeight =
+      (airport.id === this.focusAirport?.id ? this.elevations?.fieldHeight : undefined) ??
+      this.viewer.scene.globe.getHeight(
+        Cartographic.fromDegrees(airport.longitude, airport.latitude)
+      ) ??
+      airport.elevationM;
+    const profile = AIRPORT_LIGHT_PROFILES.beacon;
+    collection.add({
+      id: profile.kind,
+      position: Cartesian3.fromDegrees(airport.longitude, airport.latitude, surfaceHeight + 22),
+      color: profile.color,
+      pixelSize: profile.pixelSize,
+      outlineColor: Color.BLACK.withAlpha(0.35),
+      outlineWidth: 0.5,
+      scaleByDistance: new NearFarScalar(
+        250,
+        profile.nearScale,
+        this.lightDetailRadius,
+        profile.farScale
+      ),
+      distanceDisplayCondition: new DistanceDisplayCondition(0, this.lightDetailRadius)
+    });
+  }
+
+  private updateLightCollection(lights: PointPrimitiveCollection): void {
+    lights.show = this.lightVisibility && this.nightFactor > 0.16;
+    for (let index = 0; index < lights.length; index += 1) {
+      const point = lights.get(index);
+      const kind = point.id as AirportLightKind | undefined;
+      const profile = kind ? AIRPORT_LIGHT_PROFILES[kind] : undefined;
+      if (profile) {
+        point.color = profile.color;
+        point.pixelSize = profile.pixelSize * (1 + this.atmosphericScatter * 0.12);
+        point.scaleByDistance = new NearFarScalar(
+          250,
+          profile.nearScale,
+          this.lightDetailRadius,
+          profile.farScale * (1 + this.atmosphericScatter * 0.08)
+        );
+      }
+      point.distanceDisplayCondition = new DistanceDisplayCondition(0, this.lightDetailRadius);
+    }
   }
 
   /**
@@ -284,6 +563,9 @@ export class CesiumAirportLayer {
       this.entityIds.delete(id);
     }
     this.airportEntities.delete(airportId);
+    const lights = this.lightCollections.get(airportId);
+    if (lights) this.viewer.scene.primitives.remove(lights);
+    this.lightCollections.delete(airportId);
   }
 }
 

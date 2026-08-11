@@ -14,6 +14,7 @@ export interface ProceduralBuildingVertexData {
   indices: Uint32Array;
   heightMeters: number;
   minHeightMeters: number;
+  roofShape: ReturnType<typeof resolveRoof>["shape"];
 }
 
 export interface SimpleBuildingFit {
@@ -31,8 +32,11 @@ interface LocalPoint {
   y: number;
 }
 
-function localize(polygon: BuildingPolygon): { outer: LocalPoint[]; holes: LocalPoint[][] } {
-  const origin = polygon.outer[0];
+function localize(
+  polygon: BuildingPolygon,
+  referenceOrigin = polygon.outer[0]
+): { outer: LocalPoint[]; holes: LocalPoint[][] } {
+  const origin = referenceOrigin;
   const cosLat = Math.cos((origin.latitude * Math.PI) / 180);
   const convert = (point: { latitude: number; longitude: number }): LocalPoint => ({
     x: (point.longitude - origin.longitude) * 111_320 * cosLat,
@@ -109,13 +113,15 @@ export function fitSimpleBuilding(building: SemanticBuilding): SimpleBuildingFit
 /** Worker-safe arbitrary polygon extrusion with courtyards and stable facade coordinates. */
 export function generateProceduralBuilding(
   building: SemanticBuilding,
-  featureId = 0
+  featureId = 0,
+  referenceOrigin?: { longitude: number; latitude: number }
 ): ProceduralBuildingVertexData {
   const footprint = normalizeBuildingFootprint(building.footprint);
   if (!footprint) throw new Error(`Building ${building.id} has no usable footprint.`);
   const dimensions = inferBuildingDimensions(building);
   const minHeight = Math.max(0, building.minHeightMeters ?? (building.minFloor ?? 0) * 3.1);
   const height = Math.max(minHeight + 1, dimensions.heightMeters);
+  const roof = resolveRoof(building);
   const positions: number[] = [];
   const normals: number[] = [];
   const facade: number[] = [];
@@ -140,17 +146,102 @@ export function generateProceduralBuilding(
     return index;
   };
 
-  for (const polygon of footprint.polygons) {
-    const local = localize(polygon);
+  const localPolygons = footprint.polygons.map((polygon) =>
+    localize(polygon, referenceOrigin ?? footprint.polygons[0].outer[0])
+  );
+  const footprintPoints = localPolygons.flatMap((polygon) => polygon.outer);
+  const minX = Math.min(...footprintPoints.map((point) => point.x));
+  const maxX = Math.max(...footprintPoints.map((point) => point.x));
+  const minY = Math.min(...footprintPoints.map((point) => point.y));
+  const maxY = Math.max(...footprintPoints.map((point) => point.y));
+  const width = Math.max(1, maxX - minX);
+  const depth = Math.max(1, maxY - minY);
+  const roofHeight =
+    roof.shape === "flat"
+      ? 0
+      : Math.min(
+          Math.max(0.8, height - minHeight - 1),
+          roof.heightMeters ?? Math.max(1.2, Math.min(6, Math.min(width, depth) * 0.28))
+        );
+  const eaveHeight = height - roofHeight;
+  const direction =
+    roof.directionDegrees === undefined
+      ? width >= depth
+        ? 0
+        : Math.PI * 0.5
+      : (roof.directionDegrees * Math.PI) / 180;
+  const alongX = Math.cos(direction);
+  const alongY = Math.sin(direction);
+  const acrossX = -alongY;
+  const acrossY = alongX;
+  const project = (point: LocalPoint, x: number, y: number): number => point.x * x + point.y * y;
+  const along = footprintPoints.map((point) => project(point, alongX, alongY));
+  const across = footprintPoints.map((point) => project(point, acrossX, acrossY));
+  const alongMin = Math.min(...along);
+  const alongSpan = Math.max(1e-6, Math.max(...along) - alongMin);
+  const acrossMin = Math.min(...across);
+  const acrossSpan = Math.max(1e-6, Math.max(...across) - acrossMin);
+  const roofFactor = (point: LocalPoint): number => {
+    const u = Math.max(0, Math.min(1, (project(point, alongX, alongY) - alongMin) / alongSpan));
+    const v = Math.max(0, Math.min(1, (project(point, acrossX, acrossY) - acrossMin) / acrossSpan));
+    if (roof.shape === "skillion") return u;
+    if (roof.shape === "gabled") return 1 - Math.abs(v * 2 - 1);
+    if (roof.shape === "pyramidal") {
+      return Math.max(0, 1 - Math.max(Math.abs(u * 2 - 1), Math.abs(v * 2 - 1)));
+    }
+    if (roof.shape === "hipped") {
+      const aspect = Math.max(1, alongSpan / acrossSpan);
+      return Math.max(0, Math.min(1 - Math.abs(v * 2 - 1), (1 - Math.abs(u * 2 - 1)) * aspect));
+    }
+    return 0;
+  };
+
+  const midpoint = (left: LocalPoint, right: LocalPoint): LocalPoint => ({
+    x: (left.x + right.x) * 0.5,
+    y: (left.y + right.y) * 0.5
+  });
+  const subdivide = (triangles: LocalPoint[][]): LocalPoint[][] =>
+    triangles.flatMap(([a, b, c]) => {
+      const ab = midpoint(a, b);
+      const bc = midpoint(b, c);
+      const ca = midpoint(c, a);
+      return [
+        [a, ab, ca],
+        [ab, b, bc],
+        [ca, bc, c],
+        [ab, bc, ca]
+      ];
+    });
+
+  for (const local of localPolygons) {
     const contour = local.outer.map((point) => new THREE.Vector2(point.x, point.y));
     const holes = local.holes.map((ring) =>
       ring.map((point) => new THREE.Vector2(point.x, point.y))
     );
-    const roofBase = positions.length / 3;
     const roofPoints = [...local.outer, ...local.holes.flat()];
-    for (const point of roofPoints) vertex(point.x, point.y, height, 0, 0, 1, point.x, point.y);
-    for (const triangle of THREE.ShapeUtils.triangulateShape(contour, holes)) {
-      indices.push(roofBase + triangle[0], roofBase + triangle[1], roofBase + triangle[2]);
+    let roofTriangles = THREE.ShapeUtils.triangulateShape(contour, holes).map((triangle) =>
+      triangle.map((index) => roofPoints[index])
+    );
+    if (roofHeight > 0) roofTriangles = subdivide(subdivide(roofTriangles));
+    for (const [a, b, c] of roofTriangles) {
+      const az = eaveHeight + roofHeight * roofFactor(a);
+      const bz = eaveHeight + roofHeight * roofFactor(b);
+      const cz = eaveHeight + roofHeight * roofFactor(c);
+      const ab = { x: b.x - a.x, y: b.y - a.y, z: bz - az };
+      const ac = { x: c.x - a.x, y: c.y - a.y, z: cz - az };
+      const nx = ab.y * ac.z - ab.z * ac.y;
+      const ny = ab.z * ac.x - ab.x * ac.z;
+      const nz = ab.x * ac.y - ab.y * ac.x;
+      const normalLength = Math.max(1e-9, Math.hypot(nx, ny, nz));
+      const roofNormal = {
+        x: nx / normalLength,
+        y: ny / normalLength,
+        z: Math.abs(nz / normalLength)
+      };
+      const ia = vertex(a.x, a.y, az, roofNormal.x, roofNormal.y, roofNormal.z, a.x, a.y);
+      const ib = vertex(b.x, b.y, bz, roofNormal.x, roofNormal.y, roofNormal.z, b.x, b.y);
+      const ic = vertex(c.x, c.y, cz, roofNormal.x, roofNormal.y, roofNormal.z, c.x, c.y);
+      indices.push(ia, ib, ic);
     }
 
     const wallRings = [local.outer, ...local.holes];
@@ -165,14 +256,22 @@ export function generateProceduralBuilding(
         const ny = -(end.x - start.x) / length;
         const a = vertex(start.x, start.y, minHeight, nx, ny, 0, distance, 0);
         const b = vertex(end.x, end.y, minHeight, nx, ny, 0, distance + length, 0);
-        const c = vertex(end.x, end.y, height, nx, ny, 0, distance + length, height - minHeight);
-        const d = vertex(start.x, start.y, height, nx, ny, 0, distance, height - minHeight);
+        const c = vertex(
+          end.x,
+          end.y,
+          eaveHeight,
+          nx,
+          ny,
+          0,
+          distance + length,
+          eaveHeight - minHeight
+        );
+        const d = vertex(start.x, start.y, eaveHeight, nx, ny, 0, distance, eaveHeight - minHeight);
         indices.push(a, b, c, a, c, d);
         distance += length;
       }
     }
   }
-  void resolveRoof(building); // roof descriptor is retained for the richer mesh stage.
   return {
     positions: new Float32Array(positions),
     normals: new Float32Array(normals),
@@ -180,6 +279,7 @@ export function generateProceduralBuilding(
     featureIds: new Float32Array(featureIds),
     indices: new Uint32Array(indices),
     heightMeters: height,
-    minHeightMeters: minHeight
+    minHeightMeters: minHeight,
+    roofShape: roof.shape
   };
 }

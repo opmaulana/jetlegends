@@ -1,6 +1,7 @@
 import type { Cesium3DTileset, Viewer } from "cesium";
 import { ProceduralBuildingRenderer } from "./buildings/ProceduralBuildingRenderer";
 import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
+import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
 import { CesiumCityLightClusterLayer } from "./CesiumCityLightClusterLayer";
 import {
   assertCompatibleManifest,
@@ -9,9 +10,16 @@ import {
   type SemanticStreamPosition,
   type SemanticWorldManifest
 } from "../world/semantic";
-import { BuildingGraphStreamer, type BuildingGraphTile } from "../world/buildings";
+import {
+  BuildingGraphStreamer,
+  roadAwareFallbackBuildings,
+  type BuildingGraphTile,
+  type SemanticBuilding
+} from "../world/buildings";
+import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
+import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 
 export interface SemanticCivilizationFrame {
   latitude: number;
@@ -19,27 +27,187 @@ export interface SemanticCivilizationFrame {
   groundMetresPerPixel: number;
   dayFraction: number;
   nightFactor: number;
+  atmosphericScatter?: number;
   quality?: NightLightingQuality;
+  renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly SemanticStreamPosition[];
 }
 
 export interface SemanticCivilizationTelemetry {
   release: string;
   attribution: readonly string[];
+  streamLatitude: number;
+  streamLongitude: number;
   roadTiles: number;
+  roadTilesLoaded: number;
+  roadTilesPending: number;
+  roadTilesFailed: number;
+  roadActivationPending: number;
+  roadFetchMaxMs: number;
+  roadDecodeMaxMs: number;
+  roadActivationMaxMs: number;
   roadSegments: number;
   connectors: number;
   roadVertices: number;
+  roadRenderedSegments: number;
+  roadRenderedVertices: number;
+  roadTriangles: number;
+  roadDrawBatches: number;
   roadLightInstances: number;
+  roadGlowVertices: number;
+  trafficStreams: number;
+  trafficInstances: number;
   buildingTiles: number;
+  buildingTilesLoaded: number;
+  buildingTilesPending: number;
+  buildingTilesFailed: number;
+  buildingActivationPending: number;
+  buildingFetchMaxMs: number;
+  buildingDecodeMaxMs: number;
+  buildingActivationMaxMs: number;
   buildings: number;
   buildingParts: number;
   proceduralBuildings: number;
   irregularBuildings: number;
+  generatedBuildings: number;
+  buildingDrawBatches: number;
+  buildingChunksResident: number;
+  buildingChunksPending: number;
+  buildingWorkerQueue: number;
+  buildingUploadQueue: number;
+  buildingVertices: number;
+  buildingTriangles: number;
+  buildingGlbBytes: number;
+  buildingWorkerMaxMs: number;
+  buildingUploadMaxMs: number;
+  buildingTransferredBytes: number;
+  obstructionLights: number;
   premium3dActive: boolean;
   osmNightActive: boolean;
+  premiumMatchedIdentities: number;
+  premiumPendingRepresentations: number;
+  proceduralRecoveryRepresentations: number;
+  cesiumCommands: number;
+  cesiumPrimitives: number;
+  cesiumTilesSelected: number;
+  cesiumTilesReady: number;
+  cesiumTriangles: number;
+  debugMode: CivilizationDebugMode;
   cityClusters: number;
   lod: ReturnType<NightLightingSystem["update"]>;
+}
+
+interface CesiumRenderStatistics {
+  selected?: number;
+  numberOfCommands?: number;
+  numberOfTilesWithContentReady?: number;
+  numberOfTrianglesSelected?: number;
+}
+
+const MAX_BUILDINGS_PER_ADMISSION = 1_024;
+
+function splitBuildingAdmissions(
+  baseKey: string,
+  feature: BuildingGraphTile,
+  featureIndex: number
+): Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> {
+  if (feature.buildings.length <= MAX_BUILDINGS_PER_ADMISSION) {
+    return [{ baseKey, key: `${baseKey}:${featureIndex}:0`, feature }];
+  }
+  const jobs: Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> = [];
+  for (
+    let offset = 0, chunkIndex = 0;
+    offset < feature.buildings.length;
+    offset += MAX_BUILDINGS_PER_ADMISSION, chunkIndex += 1
+  ) {
+    const buildings = feature.buildings.slice(offset, offset + MAX_BUILDINGS_PER_ADMISSION);
+    const parentIds = new Set(buildings.map((building) => building.id));
+    jobs.push({
+      baseKey,
+      key: `${baseKey}:${featureIndex}:${chunkIndex}`,
+      feature: {
+        buildings,
+        parts: feature.parts.filter((part) => parentIds.has(part.buildingId))
+      }
+    });
+  }
+  return jobs;
+}
+
+function tilesetRenderStatistics(tileset?: Cesium3DTileset): CesiumRenderStatistics {
+  if (!tileset) return {};
+  // Cesium's own 3D Tiles inspector reads this per-pass counter. It is not in
+  // the public TypeScript surface, so the narrow adapter keeps the dependency
+  // explicit and gives zeroes if a Cesium upgrade changes the field.
+  return (
+    (tileset as unknown as { _statisticsPerPass?: CesiumRenderStatistics[] })
+      ._statisticsPerPass?.[0] ?? {}
+  );
+}
+
+function roadTileBounds(tile: RoadGraphTile): {
+  minLongitude: number;
+  minLatitude: number;
+  maxLongitude: number;
+  maxLatitude: number;
+} | undefined {
+  let minLongitude = Number.POSITIVE_INFINITY;
+  let minLatitude = Number.POSITIVE_INFINITY;
+  let maxLongitude = Number.NEGATIVE_INFINITY;
+  let maxLatitude = Number.NEGATIVE_INFINITY;
+  for (const segment of tile.segments) {
+    for (const point of segment.geometry) {
+      minLongitude = Math.min(minLongitude, point.longitude);
+      minLatitude = Math.min(minLatitude, point.latitude);
+      maxLongitude = Math.max(maxLongitude, point.longitude);
+      maxLatitude = Math.max(maxLatitude, point.latitude);
+    }
+  }
+  if (!Number.isFinite(minLongitude)) return undefined;
+  return { minLongitude, minLatitude, maxLongitude, maxLatitude };
+}
+
+function buildingIntersectsBounds(
+  building: SemanticBuilding,
+  bounds: NonNullable<ReturnType<typeof roadTileBounds>>
+): boolean {
+  return building.footprint.polygons.some((polygon) =>
+    polygon.outer.some(
+      (point) =>
+        point.longitude >= bounds.minLongitude &&
+        point.longitude <= bounds.maxLongitude &&
+        point.latitude >= bounds.minLatitude &&
+        point.latitude <= bounds.maxLatitude
+    )
+  );
+}
+
+export const CIVILIZATION_DEBUG_MODES = [
+  "final",
+  "imagery-only",
+  "roadgraph",
+  "procedural-roads",
+  "building-footprints",
+  "premium-only",
+  "procedural-only",
+  "fallback-only",
+  "clusters-only",
+  "aggregate-only",
+  "floors-only",
+  "windows-only",
+  "road-lights-only",
+  "road-glow-only",
+  "streetlamps-only",
+  "traffic-only",
+  "airport-lights-only",
+  "obstruction-lights-only",
+  "no-lighting"
+] as const;
+export type CivilizationDebugMode = (typeof CIVILIZATION_DEBUG_MODES)[number];
+
+export function nextCivilizationDebugMode(mode: CivilizationDebugMode): CivilizationDebugMode {
+  const index = CIVILIZATION_DEBUG_MODES.indexOf(mode);
+  return CIVILIZATION_DEBUG_MODES[(index + 1) % CIVILIZATION_DEBUG_MODES.length];
 }
 
 /** Complete runtime composition; imagery remains a display-only sibling. */
@@ -53,8 +221,35 @@ export class SemanticCivilizationSystem {
   private readonly clusters: CesiumCityLightClusterLayer;
   private readonly night = new NightLightingSystem();
   private readonly osmNight?: OsmBuildingsNightShader;
+  private readonly osmCoverage?: OsmBuildingCoverageIndex;
+  private readonly representationResolver = new BuildingRepresentationResolver();
   private readonly attributionElement: HTMLDivElement;
   private destroyed = false;
+  private osmCoverageRevision = 0;
+  private lastRepresentationEvaluationMs = 0;
+  private readonly representationQueue: Array<{
+    baseKey: string;
+    key: string;
+    feature: BuildingGraphTile;
+  }> = [];
+  private readonly buildingAdmissionQueue: Array<{
+    baseKey: string;
+    key: string;
+    feature: BuildingGraphTile;
+  }> = [];
+  private readonly buildingRenderKeys = new Map<string, string[]>();
+  private readonly roadRenderKeys = new Map<string, string[]>();
+  private readonly roadFeatures = new Map<string, RoadGraphTile>();
+  private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
+  private generatedRefreshQueue: string[] = [];
+  private generatedRefreshDirty = false;
+  private readonly buildingSpatialIndex = new Map<string, SemanticBuilding[]>();
+  private buildingSpatialIndexDirty = true;
+  private clustersDirty = false;
+  private lastClusterMutationMs = 0;
+  private debugMode: CivilizationDebugMode = "final";
+  private streamLatitude = Number.NaN;
+  private streamLongitude = Number.NaN;
 
   static async create(input: {
     viewer: Viewer;
@@ -76,8 +271,21 @@ export class SemanticCivilizationSystem {
           template: new URL(manifest.buildings.template, base).toString()
         }
       };
+      if (import.meta.env.DEV) {
+        console.info(`Semantic world ${resolved.overtureRelease}: ${base.toString()}`);
+      }
       return new SemanticCivilizationSystem(input.viewer, resolved, input.osmBuildings);
     } catch (error) {
+      if (import.meta.env.DEV) {
+        let diagnostic = document.querySelector<HTMLPreElement>("[data-jl-semantic-error]");
+        if (!diagnostic) {
+          diagnostic = document.createElement("pre");
+          diagnostic.dataset.jlSemanticError = "true";
+          diagnostic.hidden = true;
+          document.body.appendChild(diagnostic);
+        }
+        diagnostic.textContent = error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ""}` : String(error);
+      }
       console.warn(
         "Semantic world unavailable; retaining imagery/premium geometry and sparse fallback.",
         error
@@ -89,36 +297,85 @@ export class SemanticCivilizationSystem {
   private constructor(
     private readonly viewer: Viewer,
     manifest: SemanticWorldManifest,
-    osmBuildings?: Cesium3DTileset
+    private readonly osmBuildings?: Cesium3DTileset
   ) {
     this.manifest = manifest;
+    if (import.meta.env.DEV) {
+      const requestedMode = new URLSearchParams(window.location.search).get("civilizationDebug");
+      if (CIVILIZATION_DEBUG_MODES.includes(requestedMode as CivilizationDebugMode)) {
+        this.debugMode = requestedMode as CivilizationDebugMode;
+      }
+    }
     this.attributions.addManifest(manifest);
     this.roadRenderer = new ProceduralRoadRenderer(viewer);
     this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
     this.clusters = new CesiumCityLightClusterLayer(viewer);
+    if (osmBuildings) this.osmCoverage = new OsmBuildingCoverageIndex(osmBuildings);
     this.roads = new RoadGraphStreamer(
       manifest,
-      (tile) =>
-        tile.features.forEach((feature: RoadGraphTile) =>
-          this.roadRenderer.activateTile(
-            semanticTileKey(tile.address),
-            feature,
-            this.night.state.groundMetresPerPixel
-          )
-        ),
-      (tile) => this.roadRenderer.deactivateTile(semanticTileKey(tile.address))
+      (tile) => {
+        const baseKey = semanticTileKey(tile.address);
+        const keys = tile.features.map((feature: RoadGraphTile, featureIndex) => {
+          const key = `${baseKey}:${featureIndex}`;
+          this.roadFeatures.set(key, feature);
+          this.roadRenderer.activateTile(key, feature, this.night.state.groundMetresPerPixel);
+          return key;
+        });
+        this.roadRenderKeys.set(baseKey, keys);
+        this.scheduleGeneratedRefresh();
+      },
+      (tile) => {
+        const baseKey = semanticTileKey(tile.address);
+        for (const key of this.roadRenderKeys.get(baseKey) ?? []) {
+          this.roadRenderer.deactivateTile(key);
+          this.roadFeatures.delete(key);
+          this.generatedBuildings.delete(key);
+          this.buildingRenderer.deactivateTile(`generated:${key}`);
+        }
+        this.roadRenderKeys.delete(baseKey);
+        this.scheduleGeneratedRefresh();
+      }
     );
     this.buildings = new BuildingGraphStreamer(
       manifest,
       (tile) => {
-        tile.features.forEach((feature: BuildingGraphTile) =>
-          this.buildingRenderer.activateTile(semanticTileKey(tile.address), feature, !!osmBuildings)
+        const baseKey = semanticTileKey(tile.address);
+        const jobs = tile.features.flatMap((feature, featureIndex) =>
+          splitBuildingAdmissions(baseKey, feature, featureIndex)
         );
-        this.clusters.setBuildings(this.buildings.graph.values());
+        this.buildingRenderKeys.set(baseKey, jobs.map((job) => job.key));
+        this.buildingAdmissionQueue.push(...jobs);
+        this.clustersDirty = true;
+        this.lastClusterMutationMs = performance.now();
+        this.buildingSpatialIndexDirty = true;
+        this.scheduleGeneratedRefresh();
       },
       (tile) => {
-        this.buildingRenderer.deactivateTile(semanticTileKey(tile.address));
-        queueMicrotask(() => this.clusters.setBuildings(this.buildings.graph.values()));
+        const baseKey = semanticTileKey(tile.address);
+        const keys = new Set(this.buildingRenderKeys.get(baseKey) ?? []);
+        for (const key of keys) this.buildingRenderer.deactivateTile(key);
+        this.buildingRenderKeys.delete(baseKey);
+        for (let index = this.buildingAdmissionQueue.length - 1; index >= 0; index -= 1) {
+          if (this.buildingAdmissionQueue[index].baseKey === baseKey) {
+            this.buildingAdmissionQueue.splice(index, 1);
+          }
+        }
+        for (let index = this.representationQueue.length - 1; index >= 0; index -= 1) {
+          if (this.representationQueue[index].baseKey === baseKey) {
+            this.representationQueue.splice(index, 1);
+          }
+        }
+        for (const feature of tile.features) {
+          for (const building of feature.buildings) {
+            this.representationResolver.forget(building.id);
+            for (const part of building.parts ?? []) this.representationResolver.forget(part.id);
+          }
+          for (const part of feature.parts) this.representationResolver.forget(part.id);
+        }
+        this.clustersDirty = true;
+        this.lastClusterMutationMs = performance.now();
+        this.buildingSpatialIndexDirty = true;
+        this.scheduleGeneratedRefresh();
       }
     );
     if (osmBuildings) this.osmNight = new OsmBuildingsNightShader(osmBuildings);
@@ -143,6 +400,8 @@ export class SemanticCivilizationSystem {
 
   update(frame: SemanticCivilizationFrame): void {
     if (this.destroyed) return;
+    this.streamLatitude = frame.latitude;
+    this.streamLongitude = frame.longitude;
     const positions: SemanticStreamPosition[] = [
       { latitude: frame.latitude, longitude: frame.longitude, priority: 0 },
       ...(frame.predictedPositions ?? []).slice(0, 5)
@@ -155,15 +414,199 @@ export class SemanticCivilizationSystem {
         1,
         Math.log1p(this.buildings.graph.buildingCount) / Math.log(5_001)
       ),
+      atmosphericScatter: frame.atmosphericScatter,
       quality: frame.quality
     });
     const radius = frame.groundMetresPerPixel > 100 ? 1 : frame.groundMetresPerPixel > 12 ? 1 : 0;
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
     this.buildings.update(positions, frame.groundMetresPerPixel, radius);
-    this.roadRenderer.update(state, state.regionalEmission);
-    this.buildingRenderer.updateNight(state);
-    this.clusters.update(state);
-    this.osmNight?.update(state);
+    const nowMs = performance.now();
+    const admission = this.buildingAdmissionQueue.shift();
+    if (admission) {
+      this.buildingRenderer.activateTile(
+        admission.key,
+        admission.feature,
+        !!this.osmBuildings,
+        (building) =>
+          this.representationResolver.resolve(
+            building.id,
+            this.osmCoverage?.matches(building) ?? false,
+            nowMs
+          ) === "premium"
+      );
+    }
+    // Cluster generation is global over the active BuildingGraph. Rebuilding it
+    // once for every arriving tile caused repeated remove/add storms during a
+    // city teleport. Coalesce the burst after the staged admissions settle.
+    if (this.clustersDirty && nowMs - this.lastClusterMutationMs >= 250) {
+      this.clusters.setBuildings([
+        ...this.buildings.graph.values(),
+        ...[...this.generatedBuildings.values()].flat()
+      ]);
+      this.clustersDirty = false;
+    }
+    if (
+      this.generatedRefreshDirty &&
+      this.buildingAdmissionQueue.length === 0 &&
+      nowMs - this.lastClusterMutationMs >= 300
+    ) {
+      if (this.buildingSpatialIndexDirty) this.rebuildBuildingSpatialIndex();
+      this.generatedRefreshQueue = [...this.roadFeatures.keys()];
+      this.generatedRefreshDirty = false;
+    }
+    const generatedKey = this.generatedRefreshQueue.shift();
+    if (generatedKey) this.refreshGeneratedBuildings(generatedKey);
+    const coverageChanged =
+      this.osmCoverage !== undefined && this.osmCoverage.revision !== this.osmCoverageRevision;
+    const representationTimerDue =
+      this.representationResolver.hasPendingTransitions &&
+      nowMs - this.lastRepresentationEvaluationMs >= 125;
+    if (
+      this.osmCoverage &&
+      (coverageChanged || representationTimerDue) &&
+      this.representationQueue.length === 0
+    ) {
+      this.osmCoverageRevision = this.osmCoverage.revision;
+      this.lastRepresentationEvaluationMs = nowMs;
+      for (const tile of this.buildings.activeTiles) {
+        const baseKey = semanticTileKey(tile.address);
+        for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
+          this.representationQueue.push(
+            ...splitBuildingAdmissions(baseKey, tile.features[featureIndex], featureIndex)
+          );
+        }
+      }
+    }
+    const representation = admission ? undefined : this.representationQueue.shift();
+    if (representation) {
+      this.buildingRenderer.activateTile(
+        representation.key,
+        representation.feature,
+        true,
+        (building) =>
+          this.representationResolver.resolve(
+            building.id,
+            this.osmCoverage?.matches(building) ?? false,
+            nowMs
+          ) === "premium"
+      );
+    }
+    const isolatedLighting = [
+      "clusters-only",
+      "aggregate-only",
+      "floors-only",
+      "windows-only",
+      "road-lights-only",
+      "road-glow-only",
+      "streetlamps-only",
+      "traffic-only",
+      "airport-lights-only",
+      "obstruction-lights-only"
+    ].includes(this.debugMode);
+    const renderState = {
+      ...state,
+      nightFactor: isolatedLighting ? 1 : state.nightFactor,
+      cityClusterWeight:
+        this.debugMode === "clusters-only"
+          ? 1
+          : this.debugMode === "final"
+            ? state.cityClusterWeight
+            : 0,
+      roadAggregateWeight:
+        this.debugMode === "road-lights-only" || this.debugMode === "road-glow-only"
+          ? 1
+          : this.debugMode === "final"
+            ? state.roadAggregateWeight
+            : 0,
+      roadDetailWeight:
+        this.debugMode === "road-lights-only" ||
+        this.debugMode === "streetlamps-only" ||
+        this.debugMode === "traffic-only"
+          ? 1
+          : this.debugMode === "final"
+            ? state.roadDetailWeight
+            : 0,
+      buildingAggregateWeight:
+        this.debugMode === "aggregate-only"
+          ? 1
+          : this.debugMode === "final"
+            ? state.buildingAggregateWeight
+            : 0,
+      floorWeight:
+        this.debugMode === "floors-only" ? 1 : this.debugMode === "final" ? state.floorWeight : 0,
+      windowWeight:
+        this.debugMode === "windows-only" ? 1 : this.debugMode === "final" ? state.windowWeight : 0
+    };
+    if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
+    const budget = frame.renderBudget;
+    this.roadRenderer.setRepresentation(this.debugMode === "roadgraph" ? "semantics" : "surface");
+    this.roadRenderer.update(renderState, renderState.regionalEmission, budget);
+    this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
+    this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
+    this.buildingRenderer.setGeneratedMassingRadius(budget?.generatedMassingRadius ?? 160_000);
+    this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
+    this.buildingRenderer.updateNight({
+      ...renderState,
+      buildingAggregateWeight:
+        renderState.buildingAggregateWeight * (budget?.buildingDetail ?? 1),
+      floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
+      windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
+    });
+    this.clusters.update({
+      ...renderState,
+      cityClusterWeight: renderState.cityClusterWeight * (budget?.cityClusterDensity ?? 1)
+    });
+    this.osmNight?.update(renderState);
+
+    const roadsVisible = ["final", "roadgraph", "procedural-roads", "no-lighting"].includes(
+      this.debugMode
+    );
+    const roadLightsVisible = ["final", "road-lights-only", "streetlamps-only"].includes(
+      this.debugMode
+    );
+    const roadGlowVisible = ["final", "road-lights-only", "road-glow-only"].includes(
+      this.debugMode
+    );
+    const trafficVisible = ["final", "traffic-only"].includes(this.debugMode);
+    const proceduralVisible = [
+      "final",
+      "building-footprints",
+      "procedural-only",
+      "aggregate-only",
+      "floors-only",
+      "windows-only",
+      "no-lighting",
+      "fallback-only"
+    ].includes(this.debugMode);
+    const premiumVisible = [
+      "final",
+      "premium-only",
+      "aggregate-only",
+      "floors-only",
+      "windows-only",
+      "no-lighting"
+    ].includes(this.debugMode);
+    this.roadRenderer.setVisibility(
+      roadsVisible,
+      roadLightsVisible,
+      roadGlowVisible,
+      trafficVisible
+    );
+    this.buildingRenderer.setVisibility(
+      proceduralVisible,
+      proceduralVisible,
+      ["final", "obstruction-lights-only"].includes(this.debugMode)
+    );
+    this.clusters.setVisible(["final", "clusters-only"].includes(this.debugMode));
+    if (this.osmBuildings) this.osmBuildings.show = premiumVisible;
+  }
+
+  get civilizationDebugMode(): CivilizationDebugMode {
+    return this.debugMode;
+  }
+
+  setCivilizationDebugMode(mode: CivilizationDebugMode): void {
+    this.debugMode = mode;
   }
 
   get telemetry(): SemanticCivilizationTelemetry {
@@ -171,21 +614,75 @@ export class SemanticCivilizationSystem {
     const buildingStream = this.buildings.stats;
     const roadRender = this.roadRenderer.stats;
     const buildingRender = this.buildingRenderer.stats;
+    const representationCounts = this.representationResolver.counts;
+    const premium = tilesetRenderStatistics(this.osmBuildings);
+    const frameState = this.viewer.scene as unknown as {
+      frameState?: { commandList?: unknown[] };
+    };
     return {
       release: this.manifest.overtureRelease,
       attribution: this.attributions.list(),
+      streamLatitude: this.streamLatitude,
+      streamLongitude: this.streamLongitude,
       roadTiles: roadStream.active,
+      roadTilesLoaded: roadStream.loaded,
+      roadTilesPending: roadStream.pending,
+      roadTilesFailed: roadStream.failed,
+      roadActivationPending: roadStream.activationPending,
+      roadFetchMaxMs: roadStream.fetchMaxMs,
+      roadDecodeMaxMs: roadStream.decodeMaxMs,
+      roadActivationMaxMs: roadStream.activationMaxMs,
       roadSegments: this.roads.graph.segmentCount,
       connectors: this.roads.graph.connectorCount,
       roadVertices: roadRender.roadVertices,
+      roadRenderedSegments: roadRender.renderedSegments,
+      roadRenderedVertices: roadRender.renderedVertices,
+      roadTriangles: roadRender.roadTriangles,
+      roadDrawBatches: roadRender.drawBatches,
       roadLightInstances: roadRender.roadLightInstances,
+      roadGlowVertices: roadRender.roadGlowVertices,
+      trafficStreams: roadRender.trafficStreams,
+      trafficInstances: roadRender.trafficInstances,
       buildingTiles: buildingStream.active,
+      buildingTilesLoaded: buildingStream.loaded,
+      buildingTilesPending: buildingStream.pending,
+      buildingTilesFailed: buildingStream.failed,
+      buildingActivationPending:
+        buildingStream.activationPending +
+        this.buildingAdmissionQueue.length +
+        this.representationQueue.length,
+      buildingFetchMaxMs: buildingStream.fetchMaxMs,
+      buildingDecodeMaxMs: buildingStream.decodeMaxMs,
+      buildingActivationMaxMs: buildingStream.activationMaxMs,
       buildings: this.buildings.graph.buildingCount,
       buildingParts: this.buildings.graph.partCount,
       proceduralBuildings: buildingRender.buildings,
       irregularBuildings: buildingRender.irregularBuildings,
+      generatedBuildings: buildingRender.generatedBuildings,
+      buildingDrawBatches: buildingRender.drawBatches,
+      buildingChunksResident: buildingRender.residentChunks,
+      buildingChunksPending: buildingRender.pendingChunks,
+      buildingWorkerQueue: buildingRender.workerQueue,
+      buildingUploadQueue: buildingRender.gpuUploadQueue,
+      buildingVertices: buildingRender.vertices,
+      buildingTriangles: buildingRender.triangles,
+      buildingGlbBytes: buildingRender.glbBytes,
+      buildingWorkerMaxMs: buildingRender.workerMaxMs,
+      buildingUploadMaxMs: buildingRender.uploadMaxMs,
+      buildingTransferredBytes: buildingRender.transferredBytes,
+      obstructionLights: buildingRender.obstructionLights,
       premium3dActive: this.osmNight !== undefined,
       osmNightActive: this.osmNight?.active ?? false,
+      premiumMatchedIdentities: this.osmCoverage?.matchedIdentityCount ?? 0,
+      premiumPendingRepresentations: representationCounts["premium-pending"],
+      proceduralRecoveryRepresentations: representationCounts["procedural-recovery"],
+      cesiumCommands: frameState.frameState?.commandList?.length ?? 0,
+      cesiumPrimitives:
+        this.viewer.scene.primitives.length + this.viewer.scene.groundPrimitives.length,
+      cesiumTilesSelected: premium.selected ?? 0,
+      cesiumTilesReady: premium.numberOfTilesWithContentReady ?? 0,
+      cesiumTriangles: premium.numberOfTrianglesSelected ?? 0,
+      debugMode: this.debugMode,
       cityClusters: this.clusters.clusterCount,
       lod: this.night.state
     };
@@ -200,6 +697,81 @@ export class SemanticCivilizationSystem {
     this.buildingRenderer.destroy();
     this.clusters.destroy();
     this.osmNight?.destroy();
+    this.osmCoverage?.destroy();
+    this.representationResolver.clear();
+    this.buildingAdmissionQueue.length = 0;
+    this.representationQueue.length = 0;
+    this.buildingRenderKeys.clear();
+    this.roadRenderKeys.clear();
+    this.roadFeatures.clear();
+    this.generatedBuildings.clear();
+    this.buildingSpatialIndex.clear();
+    this.generatedRefreshQueue.length = 0;
     this.attributionElement.remove();
+  }
+
+  private scheduleGeneratedRefresh(): void {
+    this.generatedRefreshDirty = true;
+    this.generatedRefreshQueue.length = 0;
+  }
+
+  private refreshGeneratedBuildings(key: string): void {
+    const roadTile = this.roadFeatures.get(key);
+    if (!roadTile) return;
+    const bounds = roadTileBounds(roadTile);
+    if (!bounds) return;
+    const localReal = this.localBuildingsForBounds(bounds);
+    const totalReal = this.buildings.graph.buildingCount;
+    const roadSupportedPopulation =
+      roadTile.segments.length >= 180 ? Math.min(10_000, roadTile.segments.length * 12) : 0;
+    const generated = roadAwareFallbackBuildings(roadTile, {
+      populationDensity:
+        totalReal < 25 ? roadSupportedPopulation : Math.min(25_000, totalReal * 1.5),
+      realBuildingCount: localReal.length,
+      realBuildings: localReal,
+      maximumBuildings: localReal.length === 0 ? 96 : localReal.length < 20 ? 48 : 16,
+      // The generator independently rejects bridge/tunnel/indoor corridors and
+      // known-footprint cells. Dedicated hydrology/slope/airport masks are not
+      // available in the Cesium semantic runtime, so keep the fill deliberately
+      // bounded rather than pretending those authorities exist here.
+      placementAllowed: () => true
+    });
+    this.generatedBuildings.set(key, generated);
+    this.buildingRenderer.activateTile(
+      `generated:${key}`,
+      { buildings: generated, parts: [] },
+      false
+    );
+    if (this.generatedRefreshQueue.length === 0) {
+      this.clustersDirty = true;
+      this.lastClusterMutationMs = performance.now();
+    }
+  }
+
+  private rebuildBuildingSpatialIndex(): void {
+    this.buildingSpatialIndex.clear();
+    for (const building of this.buildings.graph.values()) {
+      const point = building.footprint.polygons[0]?.outer[0];
+      if (!point) continue;
+      const cell = `${Math.floor(point.longitude * 100)}:${Math.floor(point.latitude * 100)}`;
+      const buildings = this.buildingSpatialIndex.get(cell) ?? [];
+      buildings.push(building);
+      this.buildingSpatialIndex.set(cell, buildings);
+    }
+    this.buildingSpatialIndexDirty = false;
+  }
+
+  private localBuildingsForBounds(
+    bounds: NonNullable<ReturnType<typeof roadTileBounds>>
+  ): SemanticBuilding[] {
+    const result = new Map<string, SemanticBuilding>();
+    for (let x = Math.floor(bounds.minLongitude * 100) - 1; x <= Math.floor(bounds.maxLongitude * 100) + 1; x += 1) {
+      for (let y = Math.floor(bounds.minLatitude * 100) - 1; y <= Math.floor(bounds.maxLatitude * 100) + 1; y += 1) {
+        for (const building of this.buildingSpatialIndex.get(`${x}:${y}`) ?? []) {
+          if (buildingIntersectsBounds(building, bounds)) result.set(building.id, building);
+        }
+      }
+    }
+    return [...result.values()];
   }
 }

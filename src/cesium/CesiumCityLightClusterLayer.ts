@@ -23,6 +23,7 @@ function clusterSprite(): HTMLCanvasElement {
 export class CesiumCityLightClusterLayer {
   private readonly collection: BillboardCollection;
   private intensities: number[] = [];
+  private visible = true;
 
   constructor(private readonly viewer: Viewer) {
     this.collection = new BillboardCollection({ scene: viewer.scene });
@@ -51,15 +52,27 @@ export class CesiumCityLightClusterLayer {
     const alpha = state.nightFactor * state.cityClusterWeight;
     for (let index = 0; index < this.collection.length; index += 1) {
       const billboard = this.collection.get(index);
-      billboard.show = alpha > 0.004;
+      billboard.show = this.visible && alpha > 0.004;
+      billboard.scale = 1 + state.atmosphericScatter * 0.32;
       billboard.color = Color.WHITE.withAlpha(
-        alpha * (0.28 + (this.intensities[index] ?? 0) * 0.72)
+        alpha *
+          (0.28 + (this.intensities[index] ?? 0) * 0.72) *
+          (1 + state.atmosphericScatter * 0.18)
       );
     }
   }
 
   get clusterCount(): number {
     return this.collection.length;
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    if (!visible) {
+      for (let index = 0; index < this.collection.length; index += 1) {
+        this.collection.get(index).show = false;
+      }
+    }
   }
 
   destroy(): void {

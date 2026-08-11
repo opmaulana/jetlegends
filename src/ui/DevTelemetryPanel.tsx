@@ -68,6 +68,11 @@ export function DevTelemetryPanel(): JSX.Element | null {
         window.dispatchEvent(new CustomEvent("jla-imagery-debug"));
         return;
       }
+      if (event.code === "F4") {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("jla-civilization-debug"));
+        return;
+      }
       if (event.code !== "F2") return;
       event.preventDefault();
       updateSettings({ devTelemetry: !useGameStore.getState().settings.devTelemetry });
@@ -101,7 +106,10 @@ export function DevTelemetryPanel(): JSX.Element | null {
         telemetry ? (
           <div className="devPanel__grid">
             <Row label="law" value={telemetry.law} />
-            <Row label="regime / source" value={`${telemetry.regime} · ${telemetry.maneuverSource}`} />
+            <Row
+              label="regime / source"
+              value={`${telemetry.regime} · ${telemetry.maneuverSource}`}
+            />
             <Row
               label="raw p/r/y"
               value={`${axis(telemetry.raw.pitch)} ${axis(telemetry.raw.roll)} ${axis(telemetry.raw.yaw)}`}
@@ -255,24 +263,33 @@ export function DevTelemetryPanel(): JSX.Element | null {
               value={`${telemetry.throttle.toFixed(2)} / ${telemetry.afterburner.toFixed(2)}`}
             />
             <Row label="plume" value={`${telemetry.plumeLength.toFixed(1)} m`} />
-            <Row label="soot / heat" value={`${telemetry.smokeParticles} / ${telemetry.heatIntensity.toFixed(2)}`} />
+            <Row
+              label="soot / heat"
+              value={`${telemetry.smokeParticles} / ${telemetry.heatIntensity.toFixed(2)}`}
+            />
             <Row
               label="ground res"
-              value={Number.isFinite(telemetry.imageryGroundMpp)
-                ? `${telemetry.imageryGroundMpp.toFixed(1)} m/px`
-                : "—"}
+              value={
+                Number.isFinite(telemetry.imageryGroundMpp)
+                  ? `${telemetry.imageryGroundMpp.toFixed(1)} m/px`
+                  : "—"
+              }
             />
             <Row
               label="earth layer"
-              value={telemetry.imageryDetailActive
-                ? `SENTINEL + DETAIL ${(telemetry.imageryDetailBlend * 100).toFixed(0)}%`
-                : "SENTINEL 3954"}
+              value={
+                telemetry.imageryDetailActive
+                  ? `SENTINEL + DETAIL ${(telemetry.imageryDetailBlend * 100).toFixed(0)}%`
+                  : "SENTINEL 3954"
+              }
             />
             <Row
               label="night 3812"
-              value={telemetry.imageryNightReady
-                ? `${telemetry.imageryNightAlpha.toFixed(3)} α · night ${telemetry.imageryNightFactor.toFixed(2)}`
-                : "unavailable"}
+              value={
+                telemetry.imageryNightReady
+                  ? `${telemetry.imageryNightAlpha.toFixed(3)} α · night ${telemetry.imageryNightFactor.toFixed(2)}`
+                  : "unavailable"
+              }
             />
             {/* The imagery stack, bottom to top. Index order is the whole
                 point: a night overlay above the detail layer is the fault this
@@ -281,9 +298,11 @@ export function DevTelemetryPanel(): JSX.Element | null {
               <>
                 <Row
                   label="imagery mode (F3)"
-                  value={telemetry.imageryDebugMode === "composite"
-                    ? "COMPOSITE · normal"
-                    : `ISOLATED: ${telemetry.imageryDebugMode.toUpperCase()}`}
+                  value={
+                    telemetry.imageryDebugMode === "composite"
+                      ? "COMPOSITE · normal"
+                      : `ISOLATED: ${telemetry.imageryDebugMode.toUpperCase()}`
+                  }
                 />
                 <Row
                   label="imagery stack"
@@ -294,11 +313,11 @@ export function DevTelemetryPanel(): JSX.Element | null {
                     key={layer.index}
                     label={`  ${layer.index} ${layer.name}`}
                     value={
-                      `${layer.show ? "on " : "OFF"}`
-                      + ` α${layer.alpha.toFixed(3)}`
-                      + ` d${layer.dayAlpha.toFixed(2)}`
-                      + ` n${layer.nightAlpha.toFixed(2)}`
-                      + `${layer.ready ? "" : " · LOADING"}`
+                      `${layer.show ? "on " : "OFF"}` +
+                      ` α${layer.alpha.toFixed(3)}` +
+                      ` d${layer.dayAlpha.toFixed(2)}` +
+                      ` n${layer.nightAlpha.toFixed(2)}` +
+                      `${layer.ready ? "" : " · LOADING"}`
                     }
                   />
                 ))}
@@ -306,18 +325,86 @@ export function DevTelemetryPanel(): JSX.Element | null {
             ) : null}
             {telemetry.civilization ? (
               <>
+                <Row
+                  label="CPU frame / Cesium / Three"
+                  value={`${telemetry.renderProfile.frameCpuMs.toFixed(1)} / ${telemetry.renderProfile.cesiumCpuMs.toFixed(1)} / ${telemetry.renderProfile.threeCpuMs.toFixed(1)} ms`}
+                />
+                <Row
+                  label="GPU Cesium / Three"
+                  value={`${telemetry.renderProfile.cesiumGpuMs?.toFixed(1) ?? "n/a"} / ${telemetry.renderProfile.threeGpuMs?.toFixed(1) ?? "n/a"} ms`}
+                />
+                <Row
+                  label="resolution Cesium / Three"
+                  value={`${telemetry.renderProfile.cesiumResolutionScale.toFixed(2)} / ${telemetry.renderProfile.renderScale.toFixed(2)}×`}
+                />
+                <Row
+                  label="CSS / DPR"
+                  value={`${telemetry.renderProfile.cssViewportWidth}×${telemetry.renderProfile.cssViewportHeight} / ${telemetry.renderProfile.devicePixelRatio.toFixed(2)}`}
+                />
+                <Row
+                  label="buffers Cesium / Three"
+                  value={`${telemetry.renderProfile.cesiumDrawingBufferWidth}×${telemetry.renderProfile.cesiumDrawingBufferHeight} / ${telemetry.renderProfile.threeDrawingBufferWidth}×${telemetry.renderProfile.threeDrawingBufferHeight}`}
+                />
+                <Row
+                  label="frame target / display"
+                  value={`${String(telemetry.renderProfile.frameBudget.target).toUpperCase()} · ${telemetry.renderProfile.frameBudget.targetFps} fps / ${telemetry.renderProfile.frameBudget.displayRefreshHz} Hz`}
+                />
+                <Row
+                  label="frame ms avg / p95 / p99"
+                  value={`${telemetry.renderProfile.frameBudget.shortAverageMs.toFixed(1)} / ${telemetry.renderProfile.frameBudget.p95Ms.toFixed(1)} / ${telemetry.renderProfile.frameBudget.p99Ms.toFixed(1)}`}
+                />
+                <Row
+                  label="governor pressure / level"
+                  value={`${telemetry.renderProfile.frameBudget.pressure.toFixed(2)}× / ${telemetry.renderProfile.frameBudget.governorLevel} · ${telemetry.renderProfile.frameBudget.bottleneck.toUpperCase()}${telemetry.renderProfile.frameBudget.unsustainable ? " · UNSUSTAINABLE" : ""}`}
+                />
+                <Row
+                  label="detail road / building / windows"
+                  value={`${telemetry.renderProfile.frameBudget.budget.roadDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.buildingDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.windowDetail.toFixed(2)}`}
+                />
+                <Row
+                  label="GPU uploads / frame"
+                  value={telemetry.renderProfile.frameBudget.budget.maxGpuUploadsPerFrame.toString()}
+                />
+                <Row
+                  label="terrain / OSM SSE"
+                  value={`${telemetry.renderProfile.terrainSse.toFixed(1)} / ${telemetry.renderProfile.osmBuildingSse.toFixed(1)}`}
+                />
                 <Row label="semantic world" value={`OVERTURE ${telemetry.civilization.release}`} />
+                <Row
+                  label="semantic stream camera"
+                  value={`${telemetry.civilization.streamLatitude.toFixed(5)} ${telemetry.civilization.streamLongitude.toFixed(5)}`}
+                />
+                <Row
+                  label="civilization debug (F4)"
+                  value={telemetry.civilization.debugMode.toUpperCase()}
+                />
                 <Row
                   label="road tiles / segments"
                   value={`${telemetry.civilization.roadTiles} / ${telemetry.civilization.roadSegments}`}
+                />
+                <Row
+                  label="road resident / pending / failed"
+                  value={`${telemetry.civilization.roadTilesLoaded} / ${telemetry.civilization.roadTilesPending} / ${telemetry.civilization.roadTilesFailed}`}
                 />
                 <Row
                   label="connectors / vertices"
                   value={`${telemetry.civilization.connectors} / ${telemetry.civilization.roadVertices}`}
                 />
                 <Row
+                  label="road rendered seg / vertices / triangles"
+                  value={`${telemetry.civilization.roadRenderedSegments} / ${telemetry.civilization.roadRenderedVertices} / ${telemetry.civilization.roadTriangles}`}
+                />
+                <Row
+                  label="road draw batches"
+                  value={telemetry.civilization.roadDrawBatches.toString()}
+                />
+                <Row
                   label="building tiles / features"
                   value={`${telemetry.civilization.buildingTiles} / ${telemetry.civilization.buildings}`}
+                />
+                <Row
+                  label="building resident / pending / failed"
+                  value={`${telemetry.civilization.buildingTilesLoaded} / ${telemetry.civilization.buildingTilesPending} / ${telemetry.civilization.buildingTilesFailed}`}
                 />
                 <Row
                   label="parts / procedural"
@@ -328,8 +415,84 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.irregularBuildings} / ${telemetry.civilization.premium3dActive ? "ACTIVE" : "off"}`}
                 />
                 <Row
+                  label="GLB resident / pending / batches"
+                  value={`${telemetry.civilization.buildingChunksResident} / ${telemetry.civilization.buildingChunksPending} / ${telemetry.civilization.buildingDrawBatches}`}
+                />
+                <Row
+                  label="worker / GPU upload queue"
+                  value={`${telemetry.civilization.buildingWorkerQueue} / ${telemetry.civilization.buildingUploadQueue}`}
+                />
+                <Row
+                  label="building vertices / triangles"
+                  value={`${telemetry.civilization.buildingVertices.toLocaleString()} / ${telemetry.civilization.buildingTriangles.toLocaleString()}`}
+                />
+                <Row
+                  label="building GLB resident"
+                  value={`${(telemetry.civilization.buildingGlbBytes / 1_048_576).toFixed(1)} MiB`}
+                />
+                <Row
+                  label="worker / upload max"
+                  value={`${telemetry.civilization.buildingWorkerMaxMs.toFixed(1)} / ${telemetry.civilization.buildingUploadMaxMs.toFixed(1)} ms`}
+                />
+                <Row
+                  label="premium ID matches"
+                  value={telemetry.civilization.premiumMatchedIdentities.toString()}
+                />
+                <Row
+                  label="premium pending / recovery"
+                  value={`${telemetry.civilization.premiumPendingRepresentations} / ${telemetry.civilization.proceduralRecoveryRepresentations}`}
+                />
+                <Row
+                  label="Cesium commands / primitives"
+                  value={`${telemetry.civilization.cesiumCommands} / ${telemetry.civilization.cesiumPrimitives}`}
+                />
+                <Row
+                  label="OSM tiles selected / ready"
+                  value={`${telemetry.civilization.cesiumTilesSelected} / ${telemetry.civilization.cesiumTilesReady}`}
+                />
+                <Row
+                  label="OSM / Three triangles"
+                  value={`${telemetry.civilization.cesiumTriangles.toLocaleString()} / ${telemetry.renderProfile.threeTriangles.toLocaleString()}`}
+                />
+                <Row
+                  label="Three draw calls"
+                  value={telemetry.renderProfile.threeDrawCalls.toString()}
+                />
+                <Row
                   label="clusters / road lights"
                   value={`${telemetry.civilization.cityClusters} / ${telemetry.civilization.roadLightInstances}`}
+                />
+                <Row
+                  label="road glow vertices"
+                  value={telemetry.civilization.roadGlowVertices.toLocaleString()}
+                />
+                <Row
+                  label="traffic streams / instances"
+                  value={`${telemetry.civilization.trafficStreams} / ${telemetry.civilization.trafficInstances}`}
+                />
+                <Row
+                  label="procedural / generated buildings"
+                  value={`${telemetry.civilization.proceduralBuildings.toLocaleString()} / ${telemetry.civilization.generatedBuildings.toLocaleString()}`}
+                />
+                <Row
+                  label="airport / obstruction lights"
+                  value={`${telemetry.civilization.airportLights} / ${telemetry.civilization.obstructionLights}`}
+                />
+                <Row
+                  label="airport surface-light max Δ"
+                  value={`${telemetry.civilization.airportSurfaceDeltaMeters.toFixed(3)} m`}
+                />
+                <Row
+                  label="semantic admission queue"
+                  value={`${telemetry.civilization.roadActivationPending} road / ${telemetry.civilization.buildingActivationPending} building`}
+                />
+                <Row
+                  label="road fetch/decode/activate max"
+                  value={`${telemetry.civilization.roadFetchMaxMs.toFixed(1)} / ${telemetry.civilization.roadDecodeMaxMs.toFixed(1)} / ${telemetry.civilization.roadActivationMaxMs.toFixed(1)} ms`}
+                />
+                <Row
+                  label="building fetch/decode/activate max"
+                  value={`${telemetry.civilization.buildingFetchMaxMs.toFixed(1)} / ${telemetry.civilization.buildingDecodeMaxMs.toFixed(1)} / ${telemetry.civilization.buildingActivationMaxMs.toFixed(1)} ms`}
                 />
                 <Row
                   label="civilization LOD"
@@ -347,7 +510,10 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   label="night time / emission"
                   value={`${telemetry.civilization.lod.localTimeHours.toFixed(2)} / ${telemetry.civilization.lod.regionalEmission.toFixed(2)}`}
                 />
-                <Row label="OSM/procedural night" value={`${telemetry.civilization.osmNightActive ? "ACTIVE" : "off"} / ACTIVE`} />
+                <Row
+                  label="OSM/procedural night"
+                  value={`${telemetry.civilization.osmNightActive ? "ACTIVE" : "off"} / ACTIVE`}
+                />
               </>
             ) : null}
             {telemetry.traffic ? (

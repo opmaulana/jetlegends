@@ -54,6 +54,17 @@ export interface RoadConnectorReference {
   at: number;
 }
 
+export interface RoadSpeedRule extends LinearRule<number> {
+  unit: string;
+  kind: "maximum" | "minimum";
+  variable?: boolean;
+  when?: unknown;
+}
+
+export interface RoadAccessRule extends LinearRule<string> {
+  when?: unknown;
+}
+
 export interface RoadSegment {
   id: string;
   geometry: readonly GeoPoint[];
@@ -62,8 +73,8 @@ export interface RoadSegment {
   connectorRefs: readonly RoadConnectorReference[];
   widthRules?: readonly LinearRule<number>[];
   surfaceRules?: readonly LinearRule<RoadSurface>[];
-  speedRules?: readonly LinearRule<number>[];
-  accessRules?: readonly LinearRule<string>[];
+  speedRules?: readonly RoadSpeedRule[];
+  accessRules?: readonly RoadAccessRule[];
   flagRules?: readonly LinearRule<readonly RoadFlag[]>[];
   levelRules?: readonly LinearRule<number>[];
   direction?: "forward" | "backward" | "both" | "unknown";

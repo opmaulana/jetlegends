@@ -1,125 +1,408 @@
-import { TARGET_FPS } from "../utils/constants";
+import { DEFAULT_TARGET_FPS } from "../utils/constants";
+
+export type FrameRateTarget = "auto" | 60 | 90 | 120 | 144 | "unlimited";
+export type FrameBottleneck = "cpu" | "gpu" | "streaming" | "balanced" | "unknown";
+
+type VisualQuality = "low" | "medium" | "high" | "ultra";
+
+export interface CivilizationRenderBudget {
+  qualityPressure: number;
+  resolutionScale: number;
+  cesiumResolutionScale: number;
+  terrainSseMultiplier: number;
+  premiumBuildingSseMultiplier: number;
+  roadDetail: number;
+  roadShoulderDetail: number;
+  roadMarkingDetail: number;
+  roadLightDensity: number;
+  roadGlowDensity: number;
+  roadGlowRadius: number;
+  streetLampDensity: number;
+  streetLampDetailRadius: number;
+  trafficFlowDensity: number;
+  trafficIndividualRadius: number;
+  maxTrafficInstances: number;
+  airportLightDetailRadius: number;
+  obstructionLightRadius: number;
+  generatedMassingRadius: number;
+  semanticBuildingLightRadius: number;
+  artificialLightFieldQuality: number;
+  buildingDetail: number;
+  windowDetail: number;
+  cityClusterDensity: number;
+  maxGpuUploadsPerFrame: number;
+}
+
+export interface FrameBudgetState {
+  target: FrameRateTarget;
+  targetFps: number;
+  targetFrameMs: number;
+  displayRefreshHz: number;
+  instantaneousFrameMs: number;
+  cpuFrameMs: number;
+  gpuFrameMs: number | null;
+  shortAverageMs: number;
+  longAverageMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  pressure: number;
+  bottleneck: FrameBottleneck;
+  qualityPressure: number;
+  governorLevel: number;
+  unsustainable: boolean;
+  budget: CivilizationRenderBudget;
+}
+
+export interface FrameBudgetSample {
+  frameMs: number;
+  cpuMs?: number;
+  gpuMs?: number | null;
+  streamingQueue?: number;
+}
+
+export interface FrameGovernorDebugOverride {
+  disabled?: boolean;
+  frozen?: boolean;
+  forcePressure?: number | null;
+  forceTarget?: FrameRateTarget | null;
+}
+
+const AUTO_BUCKETS = [60, 90, 120, 144] as const;
+const MAX_FRAME_SAMPLES = 600;
+const DEGRADE_EVIDENCE_SECONDS = 0.35;
+const RECOVERY_EVIDENCE_SECONDS = 2.5;
+const UNSUSTAINABLE_EVIDENCE_SECONDS = 2;
+
+const QUALITY_FLOORS: Record<VisualQuality, number> = {
+  low: 0.55,
+  medium: 0.6,
+  high: 0.65,
+  ultra: 0.72
+};
+
+export function frameBudgetMs(targetFps: number): number {
+  return 1000 / Math.max(1, targetFps);
+}
+
+/** Stable refresh classes; odd panel modes map to the nearest useful budget. */
+export function refreshClassFor(hertz: number): number {
+  if (!Number.isFinite(hertz) || hertz <= 0) return 120;
+  if (hertz >= 216) return 240;
+  if (hertz >= 154) return 165;
+  if (hertz >= 132) return 144;
+  if (hertz >= 105) return 120;
+  if (hertz >= 82) return 90;
+  if (hertz >= 68) return 75;
+  return 60;
+}
+
+export function refreshRateFromIntervals(intervalsMs: readonly number[]): number {
+  const valid = intervalsMs.filter((value) => value >= 2.5 && value <= 40).sort((a, b) => a - b);
+  if (valid.length < 30) return 120;
+  const lower = Math.floor(valid.length * 0.2);
+  const upper = Math.max(lower + 1, Math.ceil(valid.length * 0.55));
+  const representative = valid.slice(lower, upper);
+  const average = representative.reduce((sum, value) => sum + value, 0) / representative.length;
+  return refreshClassFor(1000 / average);
+}
+
+function percentile(values: readonly number[], fraction: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * fraction))];
+}
+
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function budgetFor(
+  quality: VisualQuality,
+  qualityPressure: number,
+  bottleneck: FrameBottleneck
+): CivilizationRenderBudget {
+  const pressure = clamp01(qualityPressure);
+  const floor = QUALITY_FLOORS[quality];
+  const gpuPressure =
+    pressure * (bottleneck === "gpu" ? 1 : bottleneck === "balanced" ? 0.78 : 0.38);
+  const cpuPressure =
+    pressure *
+    (bottleneck === "cpu" || bottleneck === "streaming"
+      ? 1
+      : bottleneck === "balanced"
+        ? 0.82
+        : 0.48);
+  const detail = 1 - cpuPressure;
+  return {
+    qualityPressure: pressure,
+    resolutionScale: 1 - gpuPressure * (1 - floor),
+    // Cesium owns the full-screen terrain/imagery/premium-building pass and is
+    // the dominant Retina fill cost. Let that world buffer move farther than
+    // the transparent Three aircraft/HUD layer under proven GPU pressure.
+    cesiumResolutionScale: 1 - gpuPressure * (1 - Math.max(0.56, floor - 0.08)),
+    terrainSseMultiplier: 1 + gpuPressure * 0.8,
+    premiumBuildingSseMultiplier: 1 + Math.max(cpuPressure, gpuPressure) * 1.5,
+    roadDetail: 0.35 + detail * 0.65,
+    roadShoulderDetail: (quality === "ultra" ? 0.3 : 0.05) + detail * 0.7,
+    roadMarkingDetail: 0.2 + detail * 0.8,
+    roadLightDensity: 0.35 + detail * 0.65,
+    roadGlowDensity: 0.68 + detail * 0.32,
+    roadGlowRadius: 45_000 + detail * 105_000,
+    streetLampDensity: 0.12 + detail * 0.88,
+    streetLampDetailRadius: 4_000 + detail * 26_000,
+    trafficFlowDensity: 0.42 + detail * 0.58,
+    trafficIndividualRadius: 5_000 + detail * 35_000,
+    maxTrafficInstances: Math.round(240 + detail * 1_760),
+    airportLightDetailRadius: 35_000 + detail * 55_000,
+    obstructionLightRadius: 12_000 + detail * 58_000,
+    generatedMassingRadius: 120_000 + detail * 60_000,
+    semanticBuildingLightRadius: 90_000 + detail * 90_000,
+    artificialLightFieldQuality: 0.62 + detail * 0.38,
+    buildingDetail: 0.48 + detail * 0.52,
+    windowDetail: (quality === "ultra" ? 0.22 : quality === "high" ? 0.12 : 0.04) + detail * 0.78,
+    cityClusterDensity: 0.5 + detail * 0.5,
+    maxGpuUploadsPerFrame:
+      bottleneck === "streaming" ? 0 : pressure < 0.15 ? 3 : pressure < 0.62 ? 1 : 0
+  };
+}
 
 /**
- * Target frame time, milliseconds. This engine is tuned for a 120 Hz display.
+ * One target-relative visual governor for both renderers.
  *
- * The governor works in frame *time*, not frame rate. Frame rate is a
- * reciprocal, so averaging it weights fast frames far too heavily and a run of
- * 15 ms frames punctuated by a 60 ms hitch reads as a comfortable 55 fps — the
- * hitch you actually feel disappears into the average.
+ * It never paces rAF and never touches simulation frequency. It only decides
+ * how much visual work the next rendered frame may admit.
  */
-const TARGET_MS = 1000 / TARGET_FPS;
+export class FrameBudgetGovernor {
+  private quality: VisualQuality;
+  private target: FrameRateTarget;
+  private displayRefreshHz = DEFAULT_TARGET_FPS;
+  private autoTargetFps = DEFAULT_TARGET_FPS;
+  private readonly refreshIntervals: number[] = [];
+  private refreshLocked = false;
+  private readonly frameSamples: number[] = [];
+  private shortAverageMs = 0;
+  private longAverageMs = 0;
+  private p95Ms = 0;
+  private p99Ms = 0;
+  private statsElapsed = 0;
+  private qualityPressure = 0;
+  private degradeEvidence = 0;
+  private recoveryEvidence = 0;
+  private unsustainableEvidence = 0;
+  private autoDownshiftEvidence = 0;
+  private autoUpshiftEvidence = 0;
+  private debugOverride: FrameGovernorDebugOverride = {};
+  private stateValue: FrameBudgetState;
 
-/**
- * Frame time we act on. Sitting exactly at 16.67 means missing vsync regularly,
- * so the governor aims for a little headroom before it declares things fine.
- */
-const RELAX_MS = TARGET_MS * 0.82;
-const STRESS_MS = TARGET_MS * 1.04;
-
-/**
- * Render scale bounds. Below 0.5 the image is soft enough that the frame rate
- * is no longer the thing hurting the experience, so the governor stops there
- * and lets other levers (shadows, post) take over.
- */
-const MIN_SCALE = 0.5;
-
-/** Seconds of sustained evidence before a step, and the cooldown after one. */
-const EVIDENCE_SECONDS = 0.4;
-const COOLDOWN_SECONDS = 0.8;
-
-/** How far one step moves the render scale. */
-const STEP_DOWN = 0.1;
-const STEP_UP = 0.04;
-
-/**
- * Keeps the frame inside its budget by trading resolution for time.
- *
- * Resolution is the right first lever for this renderer: it is the only one
- * that is continuous, instantly reversible, and scales the cost of every
- * fragment-bound stage at once — terrain shading, the bloom chain, SMAA and the
- * vignette all shrink together. Dropping shadows or post-processing is a visible
- * cliff; a few percent of resolution is not.
- *
- * The asymmetry is deliberate. It gives back resolution three times slower than
- * it takes it, because a stutter is far more noticeable than a slightly soft
- * frame, and because climbing back too eagerly produces a pump: raise scale,
- * miss the budget, drop it, repeat, once a second, forever.
- */
-export class AdaptiveQuality {
-  private scale: number;
-  private maxScale: number;
-  /** Median-tracking accumulator over the current evidence window. */
-  private windowSeconds = 0;
-  private windowFrames = 0;
-  private windowMs = 0;
-  private cooldown = 0;
-
-  constructor(maxScale: number) {
-    this.maxScale = Math.max(MIN_SCALE, maxScale);
-    this.scale = this.maxScale;
+  constructor(options: { quality?: VisualQuality; target?: FrameRateTarget } = {}) {
+    this.quality = options.quality ?? "high";
+    this.target = options.target ?? "auto";
+    this.stateValue = this.createState(0, 0, null, "unknown", false);
   }
 
-  /** Current multiplier to apply to the device pixel ratio, MIN_SCALE..max. */
-  get renderScale(): number {
-    return this.scale;
+  observeDisplayFrame(frameMs: number): void {
+    if (this.refreshLocked || frameMs <= 0 || frameMs > 40) return;
+    this.refreshIntervals.push(frameMs);
+    if (this.refreshIntervals.length < 120) return;
+    this.displayRefreshHz = refreshRateFromIntervals(this.refreshIntervals);
+    this.autoTargetFps = this.maximumAutoBucket();
+    this.refreshLocked = true;
+    this.resetEvidence();
   }
 
-  /**
-   * Raise or lower the ceiling — the user changing the quality preset. The
-   * current scale is pulled inside the new bound immediately rather than being
-   * left to converge, so the setting takes effect on the next frame.
-   */
-  setCeiling(maxScale: number): void {
-    const bounded = Math.max(MIN_SCALE, maxScale);
-    this.maxScale = bounded;
-    this.scale = Math.min(this.scale, bounded);
-    this.reset();
+  setTarget(target: FrameRateTarget): void {
+    if (target === this.target) return;
+    this.target = target;
+    if (target === "auto") this.autoTargetFps = this.maximumAutoBucket();
+    this.resetEvidence();
   }
 
-  /** Forget accumulated evidence — after a teleport, a resize, or a stall. */
+  setQuality(quality: VisualQuality): void {
+    if (quality === this.quality) return;
+    this.quality = quality;
+    this.resetEvidence();
+  }
+
+  setDebugOverride(override: FrameGovernorDebugOverride): void {
+    const targetChanged = override.forceTarget !== this.debugOverride.forceTarget;
+    this.debugOverride = { ...override };
+    if (targetChanged) this.resetEvidence();
+  }
+
   reset(): void {
-    this.windowSeconds = 0;
-    this.windowFrames = 0;
-    this.windowMs = 0;
-    this.cooldown = COOLDOWN_SECONDS;
+    this.frameSamples.length = 0;
+    this.shortAverageMs = 0;
+    this.longAverageMs = 0;
+    this.p95Ms = 0;
+    this.p99Ms = 0;
+    this.resetEvidence();
   }
 
-  /**
-   * Feed one frame. Returns the render scale to use, which only ever changes
-   * on a step so the caller can compare against the previous value cheaply.
-   */
-  update(dt: number): number {
-    // A frame long enough to be a tab switch, a GC pause or a shader compile is
-    // evidence about the browser, not about the render load. Folding it in
-    // would drag the scale down over something a lower resolution cannot fix.
-    const frameMs = dt * 1000;
-    if (frameMs > 250) {
-      this.reset();
-      return this.scale;
+  update(sample: FrameBudgetSample): CivilizationRenderBudget {
+    const frameMs = Math.max(0, sample.frameMs);
+    const dt = Math.min(0.1, frameMs / 1000);
+    if (frameMs > 0 && frameMs <= 250) {
+      this.frameSamples.push(frameMs);
+      if (this.frameSamples.length > MAX_FRAME_SAMPLES) this.frameSamples.shift();
+      this.shortAverageMs = this.shortAverageMs
+        ? this.shortAverageMs + (frameMs - this.shortAverageMs) * 0.16
+        : frameMs;
+      this.longAverageMs = this.longAverageMs
+        ? this.longAverageMs + (frameMs - this.longAverageMs) * 0.025
+        : frameMs;
+      this.statsElapsed += dt;
+      if (this.statsElapsed >= 0.5) {
+        this.statsElapsed = 0;
+        this.p95Ms = percentile(this.frameSamples, 0.95);
+        this.p99Ms = percentile(this.frameSamples, 0.99);
+      }
     }
 
-    this.windowSeconds += dt;
-    this.windowFrames += 1;
-    this.windowMs += frameMs;
-    if (this.cooldown > 0) this.cooldown -= dt;
+    const targetFps = this.effectiveTargetFps;
+    const targetMs = frameBudgetMs(targetFps);
+    const effectiveTarget = this.debugOverride.forceTarget ?? this.target;
+    const pressure = effectiveTarget === "unlimited" ? 0 : this.shortAverageMs / targetMs;
+    const gpuMs = sample.gpuMs ?? null;
+    const cpuMs = Math.max(0, sample.cpuMs ?? 0);
+    const bottleneck = this.classifyBottleneck(cpuMs, gpuMs, sample.streamingQueue ?? 0, targetMs);
 
-    if (this.windowSeconds < EVIDENCE_SECONDS) return this.scale;
-
-    const averageMs = this.windowMs / Math.max(1, this.windowFrames);
-    this.windowSeconds = 0;
-    this.windowFrames = 0;
-    this.windowMs = 0;
-
-    if (this.cooldown > 0) return this.scale;
-
-    if (averageMs > STRESS_MS && this.scale > MIN_SCALE) {
-      this.scale = Math.max(MIN_SCALE, this.scale - STEP_DOWN);
-      this.cooldown = COOLDOWN_SECONDS;
-    } else if (averageMs < RELAX_MS && this.scale < this.maxScale) {
-      this.scale = Math.min(this.maxScale, this.scale + STEP_UP);
-      this.cooldown = COOLDOWN_SECONDS;
+    if (this.debugOverride.disabled) this.qualityPressure = 0;
+    else if (this.debugOverride.forcePressure != null)
+      this.qualityPressure = clamp01(this.debugOverride.forcePressure);
+    else if (!this.debugOverride.frozen) {
+      if (effectiveTarget !== "unlimited") this.adjustQuality(pressure, dt);
+      else this.qualityPressure = Math.max(0, this.qualityPressure - dt * 0.25);
+      this.adjustAutoTarget(pressure, dt);
     }
-    return this.scale;
+
+    const atFloor = this.qualityPressure >= 0.999;
+    if (atFloor && pressure > 1.03) this.unsustainableEvidence += dt;
+    else this.unsustainableEvidence = Math.max(0, this.unsustainableEvidence - dt * 0.5);
+    const unsustainable = this.unsustainableEvidence >= UNSUSTAINABLE_EVIDENCE_SECONDS;
+    this.stateValue = this.createState(frameMs, cpuMs, gpuMs, bottleneck, unsustainable);
+    return this.stateValue.budget;
+  }
+
+  get state(): Readonly<FrameBudgetState> {
+    return this.stateValue;
+  }
+
+  get renderScale(): number {
+    return this.stateValue.budget.resolutionScale;
+  }
+
+  private get effectiveTargetFps(): number {
+    const target = this.debugOverride.forceTarget ?? this.target;
+    if (target === "auto") return this.autoTargetFps;
+    if (target === "unlimited") return this.displayRefreshHz;
+    return target;
+  }
+
+  private maximumAutoBucket(): number {
+    let selected: number = AUTO_BUCKETS[0];
+    for (const bucket of AUTO_BUCKETS) {
+      if (bucket <= this.displayRefreshHz) selected = bucket;
+    }
+    return selected;
+  }
+
+  private adjustQuality(pressure: number, dt: number): void {
+    if (pressure > 1.02) {
+      this.degradeEvidence += dt;
+      this.recoveryEvidence = 0;
+    } else if (pressure < 0.82) {
+      this.recoveryEvidence += dt;
+      this.degradeEvidence = Math.max(0, this.degradeEvidence - dt);
+    } else {
+      this.degradeEvidence = Math.max(0, this.degradeEvidence - dt * 0.5);
+      this.recoveryEvidence = Math.max(0, this.recoveryEvidence - dt * 0.25);
+    }
+    if (this.degradeEvidence >= DEGRADE_EVIDENCE_SECONDS) {
+      this.qualityPressure = clamp01(this.qualityPressure + 0.06);
+      this.degradeEvidence = 0;
+    }
+    if (this.recoveryEvidence >= RECOVERY_EVIDENCE_SECONDS) {
+      this.qualityPressure = clamp01(this.qualityPressure - 0.025);
+      this.recoveryEvidence = 0;
+    }
+  }
+
+  private adjustAutoTarget(pressure: number, dt: number): void {
+    if (this.target !== "auto") return;
+    if (this.qualityPressure >= 0.999 && pressure > 1.12) this.autoDownshiftEvidence += dt;
+    else this.autoDownshiftEvidence = Math.max(0, this.autoDownshiftEvidence - dt * 0.25);
+    if (this.qualityPressure <= 0.001 && pressure < 0.68) this.autoUpshiftEvidence += dt;
+    else this.autoUpshiftEvidence = Math.max(0, this.autoUpshiftEvidence - dt * 0.25);
+
+    if (this.autoDownshiftEvidence >= 8) {
+      const lower = [...AUTO_BUCKETS].reverse().find((bucket) => bucket < this.autoTargetFps);
+      if (lower) this.autoTargetFps = lower;
+      this.autoDownshiftEvidence = 0;
+      this.qualityPressure = Math.min(this.qualityPressure, 0.82);
+    }
+    if (this.autoUpshiftEvidence >= 15) {
+      const maximum = this.maximumAutoBucket();
+      const higher = AUTO_BUCKETS.find(
+        (bucket) => bucket > this.autoTargetFps && bucket <= maximum
+      );
+      if (higher) this.autoTargetFps = higher;
+      this.autoUpshiftEvidence = 0;
+    }
+  }
+
+  private classifyBottleneck(
+    cpuMs: number,
+    gpuMs: number | null,
+    streamingQueue: number,
+    targetMs: number
+  ): FrameBottleneck {
+    if (streamingQueue > 8 && cpuMs > targetMs * 0.7) return "streaming";
+    if (gpuMs === null || gpuMs <= 0) return cpuMs > targetMs ? "cpu" : "unknown";
+    const cpuHeavy = cpuMs > targetMs * 0.75;
+    const gpuHeavy = gpuMs > targetMs * 0.75;
+    if (cpuHeavy && gpuHeavy && Math.max(cpuMs, gpuMs) / Math.max(0.1, Math.min(cpuMs, gpuMs)) < 1.35) {
+      return "balanced";
+    }
+    return gpuMs > cpuMs * 1.2 ? "gpu" : cpuMs > gpuMs * 1.2 ? "cpu" : "balanced";
+  }
+
+  private createState(
+    frameMs: number,
+    cpuMs: number,
+    gpuMs: number | null,
+    bottleneck: FrameBottleneck,
+    unsustainable: boolean
+  ): FrameBudgetState {
+    const targetFps = this.effectiveTargetFps;
+    const targetFrameMs = frameBudgetMs(targetFps);
+    const effectiveTarget = this.debugOverride.forceTarget ?? this.target;
+    const pressure = effectiveTarget === "unlimited" ? 0 : this.shortAverageMs / targetFrameMs;
+    return {
+      target: this.target,
+      targetFps,
+      targetFrameMs,
+      displayRefreshHz: this.displayRefreshHz,
+      instantaneousFrameMs: frameMs,
+      cpuFrameMs: cpuMs,
+      gpuFrameMs: gpuMs,
+      shortAverageMs: this.shortAverageMs,
+      longAverageMs: this.longAverageMs,
+      p95Ms: this.p95Ms,
+      p99Ms: this.p99Ms,
+      pressure,
+      bottleneck,
+      qualityPressure: this.qualityPressure,
+      governorLevel: Math.round(this.qualityPressure * 10),
+      unsustainable,
+      budget: budgetFor(this.quality, this.qualityPressure, bottleneck)
+    };
+  }
+
+  private resetEvidence(): void {
+    this.degradeEvidence = 0;
+    this.recoveryEvidence = 0;
+    this.unsustainableEvidence = 0;
+    this.autoDownshiftEvidence = 0;
+    this.autoUpshiftEvidence = 0;
   }
 }

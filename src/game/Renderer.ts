@@ -7,7 +7,7 @@ export class Renderer {
   private pixelRatioCap = 2;
   /** 0.6..1 multiplier the adaptive governor applies on top of the cap. */
   private renderScale = 1;
-  /** Shadow silhouettes update at 60 Hz while the main renderer targets 120. */
+  /** Shadow silhouettes have their own 60 Hz budget at any display refresh. */
   private shadowElapsed = 1;
   private shadowsEnabled = true;
 
@@ -29,7 +29,7 @@ export class Renderer {
     // Fully transparent clear: Cesium's terrain, imagery and sky are what fill
     // the frame. A non-zero alpha here would fog the globe with a flat blue.
     this.renderer.setClearColor(0x000000, 0);
-    // Reuse the previous shadow texture on alternate 120 Hz frames. Aircraft
+    // Reuse the previous shadow texture between its 60 Hz updates. Aircraft
     // motion remains smooth while avoiding a second full shadow pass every rAF.
     this.renderer.shadowMap.autoUpdate = false;
     this.applySettings(settings);

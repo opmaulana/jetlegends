@@ -6,7 +6,7 @@ export class GameLoop {
   private running = false;
   private readonly reportedErrors = new Set<string>();
 
-  constructor(private readonly tick: (dt: number, elapsed: number) => void) {}
+  constructor(private readonly tick: (dt: number, elapsed: number, rawDt: number) => void) {}
 
   start(): void {
     if (this.running) return;
@@ -22,10 +22,11 @@ export class GameLoop {
 
   private readonly frame = (time: number): void => {
     if (!this.running) return;
-    const dt = Math.min(MAX_DELTA_SECONDS, (time - this.lastTime) / 1000);
+    const rawDt = (time - this.lastTime) / 1000;
+    const dt = Math.min(MAX_DELTA_SECONDS, rawDt);
     this.lastTime = time;
     try {
-      this.tick(dt, time / 1000);
+      this.tick(dt, time / 1000, rawDt);
     } catch (error) {
       // An exception thrown straight out of a rAF callback silently kills the
       // loop — the screen just freezes with no clue why. Log it (once per

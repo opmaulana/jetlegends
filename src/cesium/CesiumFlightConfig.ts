@@ -26,7 +26,6 @@ const DEFAULTS = {
   // passes is what pays for it, and the adaptive governor still raises this
   // under load.
   maximumScreenSpaceError: 2.5,
-  targetFrameRate: 120,
   minimumResolutionScale: 0.5,
   maximumResolutionScale: 1,
   // One sample plus Cesium's FXAA is substantially cheaper than multisampling
@@ -95,7 +94,6 @@ export interface CesiumFlightConfig {
   imageryMaximumLevel: number;
   tileCacheSize: number;
   maximumScreenSpaceError: number;
-  targetFrameRate: number;
   minimumResolutionScale: number;
   maximumResolutionScale: number;
   msaaSamples: number;
@@ -210,9 +208,6 @@ export function readCesiumFlightConfig(
       readNumber(environment.VITE_CESIUM_MAXIMUM_SSE, DEFAULTS.maximumScreenSpaceError),
       1,
       16
-    ),
-    targetFrameRate: Math.round(
-      clamp(readNumber(environment.VITE_CESIUM_TARGET_FPS, DEFAULTS.targetFrameRate), 30, 120)
     ),
     minimumResolutionScale,
     maximumResolutionScale: clamp(

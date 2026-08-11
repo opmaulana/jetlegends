@@ -40,6 +40,43 @@ describe("road-aware synthetic fallback", () => {
     );
   });
 
+  it("fills only local gaps when real footprint geometry is available", () => {
+    const known = {
+      id: "known",
+      footprint: {
+        type: "Polygon" as const,
+        polygons: [
+          {
+            outer: [
+              { longitude: 0.001, latitude: 0.0001 },
+              { longitude: 0.003, latitude: 0.0001 },
+              { longitude: 0.003, latitude: -0.0001 },
+              { longitude: 0.001, latitude: -0.0001 },
+              { longitude: 0.001, latitude: 0.0001 }
+            ]
+          }
+        ]
+      },
+      sources: [{ dataset: "Overture" }],
+      archetype: "residential" as const,
+      semanticConfidence: 1
+    };
+    const generated = roadAwareFallbackBuildings(tile, {
+      populationDensity: 5_000,
+      realBuildingCount: 1,
+      realBuildings: [known],
+      placementAllowed: () => true
+    });
+    expect(generated.length).toBeGreaterThan(0);
+    expect(roadAwareFallbackBuildings(tile, {
+      populationDensity: 5_000,
+      realBuildingCount: 1,
+      realBuildings: [known],
+      placementAllowed: () => true
+    })).toEqual(generated);
+    expect(generated.every((building) => building.id.startsWith("jl:fallback:street:"))).toBe(true);
+  });
+
   it("does not place frontage beside motorways, tracks or paths", () => {
     for (const roadClass of ["motorway", "track", "path"] as const) {
       expect(

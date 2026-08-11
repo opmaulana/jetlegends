@@ -24,6 +24,14 @@ export interface SemanticTileStreamerStats {
   features: number;
   bytes: number;
   evictions: number;
+  activationPending: number;
+  fetchedBytes: number;
+  fetchLastMs: number;
+  fetchMaxMs: number;
+  decodeLastMs: number;
+  decodeMaxMs: number;
+  activationLastMs: number;
+  activationMaxMs: number;
 }
 
 interface ResidentTile<T> {
@@ -39,6 +47,7 @@ export interface SemanticTileStreamerOptions<T> {
   availableLevels: readonly number[];
   maximumResidentTiles?: number;
   maximumConcurrentRequests?: number;
+  maximumActivationsPerUpdate?: number;
   fetchImpl?: typeof fetch;
   validateFeature?: (feature: T) => boolean;
   onActivate?: (tile: SemanticTileEnvelope<T>) => void;
@@ -52,10 +61,18 @@ export class SemanticTileStreamer<T> {
   private readonly active = new Set<string>();
   private readonly failedUntil = new Map<string, number>();
   private readonly wanted = new Map<string, { address: SemanticTileAddress; priority: number }>();
+  private readonly activationQueue = new Map<string, SemanticTileEnvelope<T>>();
   private failed = 0;
   private bytes = 0;
   private evictions = 0;
   private destroyed = false;
+  private fetchedBytes = 0;
+  private fetchLastMs = 0;
+  private fetchMaxMs = 0;
+  private decodeLastMs = 0;
+  private decodeMaxMs = 0;
+  private activationLastMs = 0;
+  private activationMaxMs = 0;
 
   constructor(private readonly options: SemanticTileStreamerOptions<T>) {}
 
@@ -69,7 +86,15 @@ export class SemanticTileStreamer<T> {
       failed: this.failed,
       features,
       bytes: this.bytes,
-      evictions: this.evictions
+      evictions: this.evictions,
+      activationPending: this.activationQueue.size,
+      fetchedBytes: this.fetchedBytes,
+      fetchLastMs: this.fetchLastMs,
+      fetchMaxMs: this.fetchMaxMs,
+      decodeLastMs: this.decodeLastMs,
+      decodeMaxMs: this.decodeMaxMs,
+      activationLastMs: this.activationLastMs,
+      activationMaxMs: this.activationMaxMs
     };
   }
 
@@ -116,15 +141,19 @@ export class SemanticTileStreamer<T> {
       const tile = this.resident.get(key);
       if (tile) this.options.onDeactivate?.(tile.envelope);
     }
+    for (const key of [...this.activationQueue.keys()]) {
+      if (!this.wanted.has(key)) this.activationQueue.delete(key);
+    }
     for (const [key, wanted] of this.wanted) {
       const tile = this.resident.get(key);
       if (tile) {
         tile.lastTouched = performance.now();
-        this.activate(key, tile.envelope);
+        this.enqueueActivation(key, tile.envelope);
       } else if (!this.pending.has(key) && (this.failedUntil.get(key) ?? 0) <= performance.now()) {
         void this.pump(wanted.address, wanted.priority);
       }
     }
+    this.drainActivationQueue();
     this.evict();
   }
 
@@ -138,6 +167,7 @@ export class SemanticTileStreamer<T> {
       if (tile) this.options.onDeactivate?.(tile.envelope);
     }
     this.active.clear();
+    this.activationQueue.clear();
     this.resident.clear();
     this.failedUntil.clear();
     this.bytes = 0;
@@ -163,10 +193,11 @@ export class SemanticTileStreamer<T> {
     const controller = new AbortController();
     this.pending.set(key, controller);
     try {
-      const response = await (this.options.fetchImpl ?? fetch)(
-        semanticTileUrl(this.options.endpoint, address),
-        { signal: controller.signal }
-      );
+      const fetchStarted = performance.now();
+      const tileUrl = semanticTileUrl(this.options.endpoint, address);
+      const response = await (this.options.fetchImpl ?? fetch)(tileUrl, {
+        signal: controller.signal
+      });
       if (!response.ok) {
         if (response.status === 404) {
           this.failedUntil.set(key, Number.POSITIVE_INFINITY);
@@ -177,17 +208,24 @@ export class SemanticTileStreamer<T> {
         return;
       }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-      if (this.options.endpoint.format === "json" && contentType.includes("text/html")) {
+      if (contentType.includes("text/html")) {
         // SPA development servers commonly return index.html with status 200 for
-        // unknown static paths. Treat that fallback exactly like an absent tile.
+        // unknown static paths, including binary `.jlst` requests. Treat that
+        // fallback exactly like an absent sparse-region tile.
         this.failedUntil.set(key, Number.POSITIVE_INFINITY);
         return;
       }
       const buffer = await response.arrayBuffer();
+      this.fetchLastMs = performance.now() - fetchStarted;
+      this.fetchMaxMs = Math.max(this.fetchMaxMs, this.fetchLastMs);
+      this.fetchedBytes += buffer.byteLength;
+      const decodeStarted = performance.now();
       const envelope =
         this.options.endpoint.format === "json"
           ? (JSON.parse(new TextDecoder().decode(buffer)) as SemanticTileEnvelope<T>)
           : SemanticTileCodec.decode<T>(buffer, this.options.kind);
+      this.decodeLastMs = performance.now() - decodeStarted;
+      this.decodeMaxMs = Math.max(this.decodeMaxMs, this.decodeLastMs);
       if (envelope.overtureRelease !== this.options.overtureRelease) {
         throw new Error(
           `Semantic tile ${key} is release ${envelope.overtureRelease}; ` +
@@ -210,7 +248,7 @@ export class SemanticTileStreamer<T> {
         bytes: buffer.byteLength
       });
       this.bytes += buffer.byteLength;
-      if (this.wanted.has(key)) this.activate(key, residentEnvelope);
+      if (this.wanted.has(key)) this.enqueueActivation(key, residentEnvelope);
       this.evict();
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -223,10 +261,24 @@ export class SemanticTileStreamer<T> {
     }
   }
 
-  private activate(key: string, envelope: SemanticTileEnvelope<T>): void {
-    if (this.active.has(key)) return;
-    this.active.add(key);
-    this.options.onActivate?.(envelope);
+  private enqueueActivation(key: string, envelope: SemanticTileEnvelope<T>): void {
+    if (!this.active.has(key)) this.activationQueue.set(key, envelope);
+  }
+
+  private drainActivationQueue(): void {
+    const maximum = Math.max(1, this.options.maximumActivationsPerUpdate ?? 1);
+    let admitted = 0;
+    for (const [key, envelope] of this.activationQueue) {
+      if (admitted >= maximum) break;
+      this.activationQueue.delete(key);
+      if (!this.wanted.has(key) || this.active.has(key)) continue;
+      const started = performance.now();
+      this.active.add(key);
+      this.options.onActivate?.(envelope);
+      this.activationLastMs = performance.now() - started;
+      this.activationMaxMs = Math.max(this.activationMaxMs, this.activationLastMs);
+      admitted += 1;
+    }
   }
 
   private evict(): void {
