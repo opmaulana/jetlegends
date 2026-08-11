@@ -2660,6 +2660,19 @@ export class Game {
       cameraRollFollow: camera.rollFollow,
       throttle: state.throttle,
       afterburner: state.afterburnerLevel,
+      // Planet imagery: which Earth layers are live and what covers what, so
+      // "which map is loading at what height" is observable rather than guessed.
+      ...(() => {
+        const imagery = this.cesium?.performance.imageryTelemetry;
+        return {
+          imageryGroundMpp: imagery?.groundMetresPerPixel ?? Number.POSITIVE_INFINITY,
+          imageryDetailBlend: imagery?.detailBlend ?? 0,
+          imageryDetailActive: imagery?.detailActive ?? false,
+          imageryNightReady: imagery?.earthAtNightReady ?? false,
+          imageryNightAlpha: imagery?.earthAtNightNightAlpha ?? 0,
+          imageryNightFactor: 1 - this.atmosphericState.dayFactor
+        };
+      })(),
       plumeLength: this.exhaust.plumeLength,
       smokeParticles: this.exhaust.activeSmokeParticles,
       heatIntensity: this.exhaust.heatIntensity,

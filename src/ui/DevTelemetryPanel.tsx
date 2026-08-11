@@ -248,6 +248,24 @@ export function DevTelemetryPanel(): JSX.Element | null {
             />
             <Row label="plume" value={`${telemetry.plumeLength.toFixed(1)} m`} />
             <Row label="soot / heat" value={`${telemetry.smokeParticles} / ${telemetry.heatIntensity.toFixed(2)}`} />
+            <Row
+              label="ground res"
+              value={Number.isFinite(telemetry.imageryGroundMpp)
+                ? `${telemetry.imageryGroundMpp.toFixed(1)} m/px`
+                : "—"}
+            />
+            <Row
+              label="earth layer"
+              value={telemetry.imageryDetailActive
+                ? `SENTINEL + DETAIL ${(telemetry.imageryDetailBlend * 100).toFixed(0)}%`
+                : "SENTINEL 3954"}
+            />
+            <Row
+              label="night 3812"
+              value={telemetry.imageryNightReady
+                ? `${telemetry.imageryNightAlpha.toFixed(2)} α · night ${telemetry.imageryNightFactor.toFixed(2)}`
+                : "unavailable"}
+            />
             {telemetry.traffic ? (
               <>
                 <Row

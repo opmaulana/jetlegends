@@ -415,6 +415,22 @@ export interface DevTelemetry {
   smokeParticles: number;
   heatIntensity: number;
 
+  // ── Planet imagery ────────────────────────────────────────────────────────
+  /**
+   * Which Earth layers are live, and what is actually covering what.
+   *
+   * Without this the imagery stack is unobservable: at 30,000 ft you cannot
+   * tell whether you are looking at Sentinel, local detail, or a blend of both,
+   * and "which map is loading at what height" becomes guesswork.
+   */
+  imageryGroundMpp: number;
+  imageryDetailBlend: number;
+  imageryDetailActive: boolean;
+  imageryNightReady: boolean;
+  imageryNightAlpha: number;
+  /** 0 fully sunlit, 1 fully dark, at the player's position. */
+  imageryNightFactor: number;
+
   // ── Nearest live traffic ──────────────────────────────────────────────────
   /**
    * Everything needed to diagnose a frozen aeroplane at a glance.

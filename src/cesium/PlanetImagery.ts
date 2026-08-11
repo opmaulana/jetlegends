@@ -22,15 +22,17 @@ import type { CesiumWorldSource } from "./CesiumWorldSource";
  *            ↓
  *   Sentinel-2  (3954)       THE EARTH — always, day and night
  *            ↓
- *   Earth at Night (3812)    human light emission, night side only
- *            ↓
  *   local detail             Cesium or Google, where close enough to matter
+ *            ↓
+ *   Earth at Night (3812)    human light emission, night side, every altitude
  * ```
  *
- * The ordering is load-bearing. Earth at Night sits *above* Sentinel so it can
- * add light to it, and *below* local detail so that descending toward an airport
- * naturally buries the coarse night dataset under high-resolution imagery rather
- * than smearing Black Marble across a runway.
+ * The ordering is load-bearing, and night is on **top**. Putting it beneath the
+ * detail layer meant a descent buried it and the ground reverted to what the
+ * imagery really is — daytime satellite. Night is a lighting condition, not a
+ * zoom level, so it stays above everything and is *faded* with ground
+ * resolution instead of covered: full strength from orbit, a luminous wash on
+ * the runway. See `earthAtNightAlphaFor` and `IMAGERY_ORDER`.
  *
  * ## Natural Earth II is deliberately absent
  *
@@ -55,14 +57,27 @@ export const NATURAL_EARTH_II_ION_ASSET_ID = 3813;
 /**
  * Where a layer sits in the stack. Lower renders first, higher paints over.
  *
+ * ## Why night sits on top, above local detail
+ *
+ * The earlier ordering put Earth at Night beneath local detail, so descending
+ * toward an airport buried the night layer and the ground reverted to what it
+ * really is — *daytime* satellite imagery. Flying at 2 a.m. over a city that
+ * looks like noon is a worse failure than the one that ordering was avoiding.
+ *
+ * Night is a lighting condition, not a zoom level. It therefore stays on top at
+ * every altitude, and the smearing problem is solved by *fading* it instead of
+ * *covering* it — see `earthAtNightAlphaFor`. Black Marble is roughly 500 m per
+ * pixel, so at runway scale it must contribute a luminous wash rather than a
+ * magnified texture.
+ *
  * Cesium orders by insertion index, so these are the indices the layers are
  * added at — expressed as a named scale so the intent survives someone adding a
  * fourth layer later.
  */
 export const IMAGERY_ORDER = {
   sentinel: 0,
-  earthAtNight: 1,
-  localDetail: 2
+  localDetail: 1,
+  earthAtNight: 2
 } as const;
 
 /**
@@ -108,6 +123,14 @@ export interface EarthAtNightSettings {
    * small towns are most of what makes the night side read as inhabited.
    */
   colorKeyThreshold: number;
+  /**
+   * Fraction of `nightAlpha` retained at ground level, 0..1.
+   *
+   * Never 0: at night the world must stay night at every altitude. Kept low
+   * because the dataset is far too coarse to magnify — this is a wash, not a
+   * texture.
+   */
+  lowAltitudeFloor: number;
 }
 
 export const DEFAULT_EARTH_AT_NIGHT: EarthAtNightSettings = {
@@ -120,7 +143,8 @@ export const DEFAULT_EARTH_AT_NIGHT: EarthAtNightSettings = {
   gamma: 0.95,
   saturation: 0.85,
   colorKeyEnabled: true,
-  colorKeyThreshold: 0.05
+  colorKeyThreshold: 0.05,
+  lowAltitudeFloor: 0.22
 };
 
 /** Which global imagery a world source uses. */
@@ -289,4 +313,43 @@ export function detailBlendFor(
   // rather than a hole.
   const t = (enterMpp - metresPerPixel) / Math.max(1e-6, enterMpp - fullMpp);
   return Math.min(1, Math.max(0, t));
+}
+
+
+/**
+ * How strongly Earth at Night should contribute at a given ground resolution.
+ *
+ * Night is a lighting condition, so this never reaches zero while the sun is
+ * down — the ground must not revert to looking like noon just because the
+ * aircraft descended. But Black Marble is a ~500 m/px dataset, and shown at full
+ * strength over a runway it is a field of orange blobs, so its contribution is
+ * wound down as the player gets close enough to resolve real detail.
+ *
+ * ```
+ *   high altitude   full configured nightAlpha   the civilisation pattern
+ *   descent         tapering                     lights soften into a glow
+ *   runway          a luminous wash              darkness, not blobs
+ * ```
+ *
+ * Local night realism — runway lights, lit windows, street lighting — is a
+ * separate system. This only has to stop the world looking like daytime.
+ */
+export function earthAtNightAlphaFor(
+  metresPerPixel: number,
+  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT,
+  thresholds: DetailBlendThresholds = DEFAULT_DETAIL_THRESHOLDS
+): number {
+  const full = settings.nightAlpha;
+  if (!Number.isFinite(metresPerPixel)) return full;
+  // Above the detail band this is the only thing lighting the night side.
+  if (metresPerPixel >= thresholds.enterMpp) return full;
+
+  const floor = full * settings.lowAltitudeFloor;
+  if (metresPerPixel <= thresholds.fullMpp) return floor;
+
+  // Linear across the same band the detail layer ramps over, so the two move
+  // together: as real imagery arrives, the coarse night texture steps back.
+  const t = (metresPerPixel - thresholds.fullMpp)
+    / Math.max(1e-6, thresholds.enterMpp - thresholds.fullMpp);
+  return floor + (full - floor) * Math.min(1, Math.max(0, t));
 }

@@ -33,6 +33,7 @@ import { CesiumAirportLayer } from "./CesiumAirportLayer";
 import {
   IMAGERY_ORDER,
   detailBlendFor,
+  earthAtNightAlphaFor,
   groundMetresPerPixel,
   createEarthAtNightLayer,
   createSentinelLayer,
@@ -747,7 +748,7 @@ export class CesiumFlightPerformanceController {
     // Blend local detail by what the player can actually resolve, not by
     // altitude alone. Hysteresis is carried in `detailBlend` so cruising on a
     // threshold does not fade the layer in and out once a second.
-    if (this.detailLayer) {
+    {
       const camera = this.viewer.camera;
       this.groundMpp = groundMetresPerPixel(
         this.frameState.altitudeMeters,
@@ -755,11 +756,25 @@ export class CesiumFlightPerformanceController {
           ?? Math.PI / 3,
         this.viewer.canvas.clientHeight
       );
-      this.detailBlend = detailBlendFor(this.groundMpp, this.detailBlend);
+      this.detailBlend = this.detailLayer
+        ? detailBlendFor(this.groundMpp, this.detailBlend)
+        : 0;
+    }
+    if (this.detailLayer) {
       this.detailLayer.alpha = this.detailBlend;
       // Nothing to draw at zero: skip the layer entirely rather than
       // compositing a fully transparent globe-sized texture every frame.
       this.detailLayer.show = this.detailBlend > 0.001;
+    }
+
+    // Night is a lighting condition, not a zoom level: Earth at Night stays on
+    // top at every altitude and is *faded* rather than covered, so descending
+    // never makes a 2 a.m. city revert to looking like noon.
+    if (this.earthAtNight) {
+      this.earthAtNight.nightAlpha = earthAtNightAlphaFor(
+        this.groundMpp,
+        this.config.earthAtNight
+      );
     }
     if (this.roadLayer) {
       // Keep roads legible in the handoff without letting map paint overwhelm

@@ -9,6 +9,7 @@ import {
   DEFAULT_DETAIL_THRESHOLDS,
   applyEarthAtNightSettings,
   detailBlendFor,
+  earthAtNightAlphaFor,
   groundMetresPerPixel,
   createEarthAtNightLayer,
   planetImageryPlan
@@ -77,13 +78,14 @@ describe("what each world source puts on the planet", () => {
 });
 
 describe("layer order is load-bearing", () => {
-  it("stacks Sentinel, then night, then local detail", () => {
-    // Night above Sentinel so it can add light to it; below local detail so a
-    // descent buries the coarse night dataset under high-resolution imagery
-    // rather than smearing Black Marble across a runway.
-    expect(IMAGERY_ORDER.sentinel).toBeLessThan(IMAGERY_ORDER.earthAtNight);
-    expect(IMAGERY_ORDER.earthAtNight).toBeLessThan(IMAGERY_ORDER.localDetail);
+  it("keeps night on top, above local detail", () => {
+    // Night is a lighting condition, not a zoom level. Burying it under detail
+    // made a 2 a.m. city revert to daytime imagery on descent, which is a worse
+    // failure than the smearing that ordering avoided — and smearing is solved
+    // by fading instead. See `earthAtNightAlphaFor`.
     expect(IMAGERY_ORDER.sentinel).toBe(0);
+    expect(IMAGERY_ORDER.sentinel).toBeLessThan(IMAGERY_ORDER.localDetail);
+    expect(IMAGERY_ORDER.localDetail).toBeLessThan(IMAGERY_ORDER.earthAtNight);
   });
 });
 
@@ -231,5 +233,43 @@ describe("local detail is gated by what the player can resolve", () => {
       .toBeGreaterThan(DEFAULT_DETAIL_THRESHOLDS.enterMpp);
     expect(DEFAULT_DETAIL_THRESHOLDS.fullMpp)
       .toBeLessThan(DEFAULT_DETAIL_THRESHOLDS.enterMpp);
+  });
+});
+
+describe("night persists at every altitude", () => {
+  it("never falls to zero, however close the ground gets", () => {
+    // The reported defect: descending at night made the world look like noon.
+    for (const mpp of [40, 14, 8, 3, 1, 0.2]) {
+      expect(earthAtNightAlphaFor(mpp)).toBeGreaterThan(0);
+    }
+  });
+
+  it("gives the full configured strength at global altitudes", () => {
+    expect(earthAtNightAlphaFor(40)).toBe(DEFAULT_EARTH_AT_NIGHT.nightAlpha);
+    expect(earthAtNightAlphaFor(Number.POSITIVE_INFINITY))
+      .toBe(DEFAULT_EARTH_AT_NIGHT.nightAlpha);
+  });
+
+  it("winds down to a wash near the ground rather than magnifying blobs", () => {
+    // Black Marble is a ~500 m/px dataset; at runway scale it must contribute
+    // luminance, not texture.
+    const low = earthAtNightAlphaFor(1);
+    expect(low).toBeLessThan(DEFAULT_EARTH_AT_NIGHT.nightAlpha * 0.4);
+    expect(low).toBeCloseTo(
+      DEFAULT_EARTH_AT_NIGHT.nightAlpha * DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor,
+      6
+    );
+  });
+
+  it("fades monotonically as the ground resolves", () => {
+    const samples = [40, 14, 10, 6, 3, 1].map((mpp) => earthAtNightAlphaFor(mpp));
+    for (let i = 1; i < samples.length; i += 1) {
+      expect(samples[i]).toBeLessThanOrEqual(samples[i - 1]);
+    }
+  });
+
+  it("keeps a floor that is low but real", () => {
+    expect(DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor).toBeGreaterThan(0);
+    expect(DEFAULT_EARTH_AT_NIGHT.lowAltitudeFloor).toBeLessThan(0.5);
   });
 });
