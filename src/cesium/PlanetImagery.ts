@@ -173,7 +173,10 @@ export function planetImageryPlan(source: CesiumWorldSource): PlanetImageryPlan 
   return {
     sentinel: true,
     earthAtNight: true,
-    localDetail: source === "hybrid",
+    // Both globe modes need local detail, not just Hybrid. Sentinel stops at
+    // ~19 m/px; without something above it the ground below that is blank.
+    // Hybrid's detail is Google 2D, standard's is Cesium World Imagery.
+    localDetail: true,
     assetIds: [SENTINEL2_ION_ASSET_ID, EARTH_AT_NIGHT_ION_ASSET_ID]
   };
 }
@@ -264,10 +267,34 @@ export interface DetailBlendThresholds {
   exitMpp: number;
 }
 
+/**
+ * Tied to Sentinel's actual resolution limit, not chosen for feel.
+ *
+ * Sentinel-2 on ion tops out at zoom level 13, which is about **19 m per pixel**
+ * at the equator. Past that it has nothing to serve, and the globe falls back to
+ * `baseColor` — a white world with the correct terrain and buildings standing on
+ * it, which is exactly the defect these numbers exist to prevent.
+ *
+ * Smaller m/px means the player is closer and needs *more* detail, so the
+ * coverage thresholds sit **above** Sentinel's limit, not below it: detail is
+ * already at full strength by 22 m/px, while Sentinel can still serve, and
+ * everything below that — where Sentinel has nothing — is fully covered.
+ *
+ * ```
+ *   60 m/px  ── detail released ────────────────────────────────
+ *   40 m/px  ── detail starts fading in
+ *   22 m/px  ── detail FULLY covering
+ *   19 m/px  ── Sentinel runs out          (must already be covered)
+ *    0 m/px  ── ground
+ * ```
+ */
+export const SENTINEL_MAX_ZOOM = 13;
+export const SENTINEL_LIMIT_MPP = 156_543 / 2 ** SENTINEL_MAX_ZOOM;
+
 export const DEFAULT_DETAIL_THRESHOLDS: DetailBlendThresholds = {
-  enterMpp: 14,
-  fullMpp: 3,
-  exitMpp: 20
+  enterMpp: 40,
+  fullMpp: 22,
+  exitMpp: 60
 };
 
 /**

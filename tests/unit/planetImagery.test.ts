@@ -6,6 +6,7 @@ import {
   IMAGERY_ORDER,
   NATURAL_EARTH_II_ION_ASSET_ID,
   SENTINEL2_ION_ASSET_ID,
+  SENTINEL_LIMIT_MPP,
   DEFAULT_DETAIL_THRESHOLDS,
   applyEarthAtNightSettings,
   detailBlendFor,
@@ -60,9 +61,13 @@ describe("what each world source puts on the planet", () => {
     }
   });
 
-  it("offers local detail only in the mode that has a detail provider", () => {
+  it("gives both globe modes local detail, because Sentinel cannot reach the ground", () => {
+    // Sentinel tops out around 19 m/px. Without something above it the world is
+    // white from roughly 3,000 ft down — correct terrain and buildings standing
+    // on nothing. Hybrid details with Google 2D, standard with Cesium World
+    // Imagery, but neither can go without.
     expect(planetImageryPlan("hybrid").localDetail).toBe(true);
-    expect(planetImageryPlan("cesium-standard").localDetail).toBe(false);
+    expect(planetImageryPlan("cesium-standard").localDetail).toBe(true);
   });
 
   it("puts no imagery at all behind Google Photorealistic", () => {
@@ -198,11 +203,25 @@ describe("local detail is gated by what the player can resolve", () => {
   });
 
   it("ramps smoothly between eligible and dominant", () => {
-    const mid = detailBlendFor(8, 0);
+    // Sampled inside the 22..40 m/px band, where the ramp actually lives.
+    const mid = detailBlendFor(31, 0);
     expect(mid).toBeGreaterThan(0);
     expect(mid).toBeLessThan(1);
     // Monotonic: getting closer never reduces coverage.
-    expect(detailBlendFor(6, 0)).toBeGreaterThan(mid);
+    expect(detailBlendFor(26, 0)).toBeGreaterThan(mid);
+  });
+
+  it("is fully covering before Sentinel runs out of zoom levels", () => {
+    // The defect this pins: Sentinel stops at zoom 13 (~19 m/px) and the globe
+    // falls back to a white baseColor. Detail must be at full strength by then,
+    // not merely beginning to fade in.
+    // Smaller m/px means closer, so full coverage must be reached *above*
+    // Sentinel's limit — by the time the player is close enough for Sentinel to
+    // give up, detail is already carrying the ground alone.
+    expect(DEFAULT_DETAIL_THRESHOLDS.fullMpp).toBeGreaterThan(SENTINEL_LIMIT_MPP);
+    expect(detailBlendFor(SENTINEL_LIMIT_MPP, 0)).toBe(1);
+    // …and anywhere below it, always fully covered.
+    for (const mpp of [10, 5, 1, 0.2]) expect(detailBlendFor(mpp, 0)).toBe(1);
   });
 
   it("does not oscillate while cruising on a threshold", () => {

@@ -568,7 +568,14 @@ export async function createCesiumFlightViewer(
   let detailLayer: ImageryLayer | undefined;
   if (planetImageryPlan(worldSource).localDetail && config.useIon) {
     try {
-      detailLayer = new ImageryLayer(await createGoogleBaseImagery(config));
+      // Hybrid details with Google 2D; standard details with Cesium World
+      // Imagery. Either way this is what carries the ground below Sentinel's
+      // ~19 m/px limit — without it the world is white from about 3,000 ft down.
+      detailLayer = new ImageryLayer(
+        cesiumWorldLoadPlan(worldSource).googleImagery
+          ? await createGoogleBaseImagery(config)
+          : await createWorldImageryAsync()
+      );
       detailLayer.alpha = 0;
       detailLayer.show = false;
       viewer.imageryLayers.add(detailLayer);
