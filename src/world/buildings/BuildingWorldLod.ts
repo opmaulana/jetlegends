@@ -1,6 +1,11 @@
 import { fitSimpleBuilding } from "./ProceduralBuildingGenerator";
 import { inferBuildingDimensions } from "./BuildingSemantics";
 import type { BuildingArchetype, SemanticBuilding } from "./BuildingGraph";
+import { buildingGrammar, type BuildingGrammarSample } from "../character/BuildingGrammar";
+import {
+  RegionalCharacterField,
+  type RegionalCharacterProfile
+} from "../character/RegionalCharacterField";
 
 export type BuildingVisualTier =
   | "settlement"
@@ -24,6 +29,7 @@ export interface BuildingBlueprint {
   roofSeed: number;
   nightProfileSeed: number;
   authoritative: boolean;
+  grammar: BuildingGrammarSample;
 }
 
 export interface BuildingWorldRadii {
@@ -58,7 +64,10 @@ export function stableBuildingSeed(value: string): number {
 }
 
 /** Compact, deterministic identity that exists independently of rendered GLBs. */
-export function buildingBlueprint(building: SemanticBuilding): BuildingBlueprint {
+export function buildingBlueprint(
+  building: SemanticBuilding,
+  regionalCharacter?: RegionalCharacterProfile
+): BuildingBlueprint {
   const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
   const longitude =
     points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
@@ -67,6 +76,8 @@ export function buildingBlueprint(building: SemanticBuilding): BuildingBlueprint
   const fit = fitSimpleBuilding(building);
   const dimensions = inferBuildingDimensions(building);
   const seed = stableBuildingSeed(building.id);
+  const character = regionalCharacter
+    ?? new RegionalCharacterField().sampleAt(latitude, longitude);
   return {
     id: building.id,
     longitude,
@@ -80,7 +91,8 @@ export function buildingBlueprint(building: SemanticBuilding): BuildingBlueprint
     styleSeed: stableBuildingSeed(`${building.id}:style`),
     roofSeed: stableBuildingSeed(`${building.id}:roof`),
     nightProfileSeed: seed,
-    authoritative: !building.sources.some((source) => source.dataset.includes("synthetic fallback"))
+    authoritative: !building.sources.some((source) => source.dataset.includes("synthetic fallback")),
+    grammar: buildingGrammar(building, character)
   };
 }
 

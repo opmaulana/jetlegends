@@ -4,6 +4,8 @@ import { ecefToENU, geodeticToECEF } from "./GeoCoordinates";
 import type { ECEFCoord } from "./GeoCoordinates";
 import type { RealElevationProvider } from "./RealElevationProvider";
 import { HydrologyField } from "./hydrology/HydrologyField";
+import { WaterStateField } from "./hydrology/WaterStateField";
+import { getPlanetaryState } from "./PlanetaryState";
 import {
   HYDROLOGY_CORE_SIZE,
   HYDROLOGY_DEM_ZOOM,
@@ -26,6 +28,7 @@ interface ResidentWater {
 export class HydrologySystem {
   readonly group = new THREE.Group();
   readonly field = new HydrologyField(13);
+  readonly waterState: WaterStateField;
 
   private readonly queued = new Map<string, HydrologyRegionId>();
   private readonly residents = new Map<string, ResidentWater>();
@@ -38,8 +41,25 @@ export class HydrologySystem {
     private readonly origin: FloatingOrigin,
     normalTexture: THREE.Texture
   ) {
+    this.waterState = getPlanetaryState().water;
     this.group.name = "hydrology-system";
     this.material = this.createMaterial(normalTexture);
+    this.waterState.setSampler("dem", (latitude, longitude) => {
+      const sample = this.field.sampleAt(latitude, longitude);
+      if (!sample) return null;
+      return {
+        wet: sample.wet,
+        kind: sample.wet ? "river" : "none",
+        surfaceElevationMeters: this.provider.getHeightAt(latitude, longitude),
+        depthMeters: sample.depthM,
+        widthMeters: sample.wet ? Math.max(2, Math.sqrt(sample.catchmentKm2) * 1.8) : 0,
+        flowDirectionRadians: 0,
+        flowSpeedMetersPerSecond: sample.wet ? 0.65 : 0,
+        persistence: sample.wet ? 0.62 : 0,
+        confidence: sample.wet ? 0.58 : 0.45,
+        source: "dem"
+      };
+    });
   }
 
   requestAround(latitude: number, longitude: number): void {
@@ -101,6 +121,21 @@ export class HydrologySystem {
 
   sampleAt(latitude: number, longitude: number) {
     return this.field.sampleAt(latitude, longitude);
+  }
+
+  /** Authoritative fused water sample used by gameplay and new render stages. */
+  sampleWaterAt(latitude: number, longitude: number) {
+    return this.waterState.sampleAt(latitude, longitude);
+  }
+
+  get telemetry() {
+    return {
+      demWaterRegions: this.field.residentCount,
+      hydroRiverReaches: this.waterState.hydroGraph.reachCount,
+      hydroRiverTiles: this.waterState.hydroGraph.residentTileCount,
+      queuedRegions: this.queued.size,
+      activeRegion: this.active ? hydrologyRegionKey(this.active.id) : null
+    };
   }
 
   onRebase(oldOriginECEF: ECEFCoord, newOriginECEF: ECEFCoord): void {
@@ -298,6 +333,7 @@ export class HydrologySystem {
     this.queued.clear();
     this.group.clear();
     this.material.dispose();
+    this.waterState.hydroGraph.clear();
     this.field.dispose();
   }
 }

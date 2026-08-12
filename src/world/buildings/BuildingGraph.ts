@@ -1,6 +1,7 @@
 import type { SourceIdentity } from "../semantic";
 import type { GeoPoint } from "../roads";
 import { buildingBlueprint, type BuildingBlueprint } from "./BuildingWorldLod";
+import type { RegionalCharacterField } from "../character/RegionalCharacterField";
 
 export interface BuildingPolygon {
   outer: readonly GeoPoint[];
@@ -105,6 +106,8 @@ export class BuildingGraph {
   private readonly blueprints = new Map<string, BuildingBlueprint>();
   private readonly parts = new Map<string, SemanticBuildingPart>();
 
+  constructor(private readonly regionalCharacter?: RegionalCharacterField) {}
+
   activateTile(key: string, tile: BuildingGraphTile): void {
     this.deactivateTile(key);
     const byParent = new Map<string, SemanticBuildingPart[]>();
@@ -122,7 +125,13 @@ export class BuildingGraph {
     this.tiles.set(key, accepted);
     for (const building of accepted) {
       this.buildings.set(building.id, building);
-      this.blueprints.set(building.id, buildingBlueprint(building));
+      const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
+      const longitude = points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
+      const latitude = points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
+      this.blueprints.set(
+        building.id,
+        buildingBlueprint(building, this.regionalCharacter?.sampleAt(latitude, longitude))
+      );
     }
   }
 

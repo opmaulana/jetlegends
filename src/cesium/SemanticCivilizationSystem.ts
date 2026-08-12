@@ -21,6 +21,9 @@ import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepre
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
+import { RegionalCharacterField } from "../world/character/RegionalCharacterField";
+import { SemanticHydrologyStreamer } from "../world/hydrology/SemanticHydrologyStreamer";
+import { getPlanetaryState } from "../world/PlanetaryState";
 
 export interface SemanticCivilizationFrame {
   latitude: number;
@@ -126,6 +129,10 @@ export interface SemanticCivilizationTelemetry {
   debugMode: CivilizationDebugMode;
   cityClusters: number;
   lod: ReturnType<NightLightingSystem["update"]>;
+  characterCells: number;
+  hydroRiverTiles: number;
+  hydroRiverReaches: number;
+  surfaceWaterTiles: number;
 }
 
 interface CesiumRenderStatistics {
@@ -133,6 +140,15 @@ interface CesiumRenderStatistics {
   numberOfCommands?: number;
   numberOfTilesWithContentReady?: number;
   numberOfTrianglesSelected?: number;
+}
+
+function resolveOptionalEndpoint(
+  endpoint: SemanticWorldManifest["water"],
+  base: URL
+): SemanticWorldManifest["water"] {
+  return endpoint
+    ? { ...endpoint, template: new URL(endpoint.template, base).toString() }
+    : undefined;
 }
 
 const MAX_BUILDINGS_PER_ADMISSION = 1_024;
@@ -272,10 +288,13 @@ export function nextCivilizationDebugMode(mode: CivilizationDebugMode): Civiliza
 
 /** Complete runtime composition; imagery remains a display-only sibling. */
 export class SemanticCivilizationSystem {
+  private readonly planetaryState = getPlanetaryState();
+  private readonly regionalCharacter: RegionalCharacterField = this.planetaryState.regionalCharacter;
   readonly manifest: SemanticWorldManifest;
   private readonly attributions = new WorldDataAttributionRegistry();
   private readonly roads: RoadGraphStreamer;
   private readonly buildings: BuildingGraphStreamer;
+  private readonly hydrology: SemanticHydrologyStreamer;
   private readonly roadRenderer: ProceduralRoadRenderer;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
   private readonly clusters: CesiumCityLightClusterLayer;
@@ -330,7 +349,15 @@ export class SemanticCivilizationSystem {
         buildings: {
           ...manifest.buildings,
           template: new URL(manifest.buildings.template, base).toString()
-        }
+        },
+        water: resolveOptionalEndpoint(manifest.water, base),
+        bathymetry: resolveOptionalEndpoint(manifest.bathymetry, base),
+        infrastructure: resolveOptionalEndpoint(manifest.infrastructure, base),
+        landUse: resolveOptionalEndpoint(manifest.landUse, base),
+        landCover: resolveOptionalEndpoint(manifest.landCover, base),
+        places: resolveOptionalEndpoint(manifest.places, base),
+        hydroRivers: resolveOptionalEndpoint(manifest.hydroRivers, base),
+        surfaceWater: resolveOptionalEndpoint(manifest.surfaceWater, base)
       };
       if (import.meta.env.DEV) {
         console.info(`Semantic world ${resolved.overtureRelease}: ${base.toString()}`);
@@ -449,7 +476,13 @@ export class SemanticCivilizationSystem {
         this.lastClusterMutationMs = performance.now();
         this.buildingSpatialIndexDirty = true;
         this.scheduleGeneratedRefresh();
-      }
+      },
+      this.regionalCharacter
+    );
+    this.hydrology = new SemanticHydrologyStreamer(
+      manifest,
+      this.planetaryState.water.hydroGraph,
+      this.planetaryState.surfaceWaterObservations
     );
     if (osmBuildings) this.osmNight = new OsmBuildingsNightShader(osmBuildings);
 
@@ -510,6 +543,7 @@ export class SemanticCivilizationSystem {
     const radius = semanticBuildingTileRadius();
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
     this.buildings.update(positions, frame.groundMetresPerPixel, radius);
+    this.hydrology.update(positions, frame.groundMetresPerPixel);
     if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
     const admission = this.buildingAdmissionQueue.shift();
@@ -824,7 +858,11 @@ export class SemanticCivilizationSystem {
       cesiumTriangles: premium.numberOfTrianglesSelected ?? 0,
       debugMode: this.debugMode,
       cityClusters: this.clusters.clusterCount,
-      lod: this.night.state
+      lod: this.night.state,
+      characterCells: this.regionalCharacter.residentSampleCount,
+      hydroRiverTiles: this.hydrology.stats.hydroRivers?.loaded ?? 0,
+      hydroRiverReaches: this.planetaryState.water.hydroGraph.reachCount,
+      surfaceWaterTiles: this.hydrology.stats.surfaceWater?.loaded ?? 0
     };
   }
 
@@ -833,6 +871,7 @@ export class SemanticCivilizationSystem {
     this.destroyed = true;
     this.roads.destroy();
     this.buildings.destroy();
+    this.hydrology.destroy();
     this.roadRenderer.destroy();
     this.buildingRenderer.destroy();
     this.clusters.destroy();

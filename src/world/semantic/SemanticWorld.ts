@@ -1,8 +1,26 @@
 export const JET_LEGENDS_SEMANTIC_SCHEMA_VERSION = 1;
 export const SEMANTIC_TILE_FORMAT_VERSION = 1;
 
-export type SemanticTheme = "transportation" | "buildings";
-export type SemanticTileKind = "roads" | "buildings";
+export type SemanticTheme =
+  | "transportation"
+  | "buildings"
+  | "water"
+  | "bathymetry"
+  | "infrastructure"
+  | "landUse"
+  | "landCover"
+  | "places";
+export type SemanticTileKind =
+  | "roads"
+  | "buildings"
+  | "water"
+  | "bathymetry"
+  | "infrastructure"
+  | "landUse"
+  | "landCover"
+  | "places"
+  | "hydroRivers"
+  | "surfaceWater";
 
 export interface SourceIdentity {
   dataset: string;
@@ -35,12 +53,32 @@ export interface SemanticWorldManifest {
   themes: readonly SemanticTheme[];
   roads: SemanticTileEndpoint;
   buildings: SemanticTileEndpoint;
+  /** Optional Phase-4 products. Older regional manifests remain valid. */
+  water?: SemanticTileEndpoint;
+  bathymetry?: SemanticTileEndpoint;
+  infrastructure?: SemanticTileEndpoint;
+  landUse?: SemanticTileEndpoint;
+  landCover?: SemanticTileEndpoint;
+  places?: SemanticTileEndpoint;
+  hydroRivers?: SemanticTileEndpoint;
+  surfaceWater?: SemanticTileEndpoint;
   attribution: readonly string[];
   sourceAttribution?: Readonly<Record<string, readonly string[]>>;
   featureFlags?: Readonly<Record<string, boolean>>;
   /** Exact adaptive leaf addresses emitted for each theme. */
   tileIndex?: Partial<Record<SemanticTileKind, readonly SemanticTileAddress[]>>;
 }
+
+export const OPTIONAL_SEMANTIC_TILE_KINDS = [
+  "water",
+  "bathymetry",
+  "infrastructure",
+  "landUse",
+  "landCover",
+  "places",
+  "hydroRivers",
+  "surfaceWater"
+] as const satisfies readonly SemanticTileKind[];
 
 export interface SemanticTileBounds {
   west: number;
@@ -103,6 +141,13 @@ export function assertCompatibleManifest(value: unknown): asserts value is Seman
   }
   if (!Array.isArray(manifest.availableLevels) || manifest.availableLevels.length === 0) {
     throw new Error("Semantic manifest has no available levels.");
+  }
+  for (const kind of ["roads", "buildings", ...OPTIONAL_SEMANTIC_TILE_KINDS] as const) {
+    const endpoint = manifest[kind];
+    if (!endpoint) continue;
+    if (!endpoint.template || (endpoint.format !== "jlst" && endpoint.format !== "json")) {
+      throw new Error(`Semantic manifest has an invalid ${kind} endpoint.`);
+    }
   }
 }
 

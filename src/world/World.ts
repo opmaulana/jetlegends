@@ -159,6 +159,13 @@ export class World {
     return this.globeQuadtree.providerName;
   }
 
+  get planetaryTelemetry() {
+    return {
+      hydrology: this.hydrology?.telemetry ?? null,
+      ocean: this.ocean.telemetry
+    };
+  }
+
   /** Drop all streamed terrain — used when teleporting across the planet. */
   resetTerrain(): void {
     this.globeQuadtree?.clear();
@@ -286,14 +293,21 @@ export class World {
     sunDirection: THREE.Vector3,
     camera?: THREE.Camera
   ): void {
+    // Data authorities keep following the observer even when Cesium owns every
+    // visible pixel. This is physics/cache work, not an invisible render pass.
+    const observerGeo = this.origin?.renderLocalToGeodetic(playerPos);
+    if (observerGeo) {
+      this.ocean.setObservationLocation(observerGeo.latitude, observerGeo.longitude);
+      this.ocean.setViewAltitude(observerGeo.altitude);
+    }
     // Cesium owns the visible globe in the normal game and `setRenderBlend(0)`
     // hides this entire render tree. Continuing to animate its ocean, traverse
     // a second terrain quadtree and update invisible hydrology every rAF spent
     // CPU on a world that could not contribute a pixel. Height providers and
     // runway collision remain available independently of these visual updates.
+    this.ocean.update(elapsed, sunDirection);
     if (!this.group.visible) return;
     void dt;
-    this.ocean.update(elapsed, sunDirection);
     // Keep the ocean centred under the player so the finite water plane always
     // reaches the horizon in an endless world.
     this.ocean.mesh.position.x = playerPos.x;
@@ -304,8 +318,7 @@ export class World {
     // a Y=0 ocean would sit at eye level and drown the terrain. This is the
     // tangent-plane approximation of sea level, exact under the aircraft.
     if (this.origin) {
-      const geo = this.origin.renderLocalToGeodetic(playerPos);
-      this.ocean.setViewAltitude(geo.altitude);
+      const geo = observerGeo ?? this.origin.renderLocalToGeodetic(playerPos);
       const sea = this.origin.geodeticToRenderLocal(
         { latitude: geo.latitude, longitude: geo.longitude, altitude: 0 },
         this.scratchSea

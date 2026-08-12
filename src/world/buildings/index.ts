@@ -6,3 +6,5 @@ export * from "./BuildingObstructionLighting";
 export * from "./ProceduralBuildingGenerator";
 export * from "./BuildingGraphStreamer";
 export * from "./RoadAwareBuildingFallback";
+export * from "../character/BuildingGrammar";
+export * from "../character/RegionalCharacterField";

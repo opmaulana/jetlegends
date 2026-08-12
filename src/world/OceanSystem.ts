@@ -1,210 +1,294 @@
 import * as THREE from "three";
-import { Water } from "three/examples/jsm/objects/Water.js";
 import type { QualityPreset } from "../game/store";
+import { OceanState, type OceanStateSample } from "./ocean/OceanState";
+import { getPlanetaryState } from "./PlanetaryState";
+import { CesiumBathymetryProvider } from "./ocean/CesiumBathymetryProvider";
+import { CachedOceanDataProvider } from "./ocean/CachedOceanDataProvider";
 
-/** Side length of the water plane. Must exceed the camera's far distance. */
-const OCEAN_EXTENT = 60000;
+const EARTH_RADIUS_METERS = 6_371_008.8;
+const OUTER_RADIUS_METERS = 92_000;
 
 function clamp255(value: number): number {
   return Math.max(0, Math.min(255, value));
 }
 
 /**
- * Two-tier ocean renderer:
- *  - high/ultra/medium: three's GPU `Water` shader with real-time sky
- *    reflections, sun specular, and refraction. This is the same shader used
- *    by AAA water showcases and reads the procedural Sky via its normal map
- *    + sun direction uniforms.
- *  - low: a lightweight vertex-displaced MeshStandardMaterial plane (the
- *    previous implementation) so low-end devices keep their frame rate.
+ * Globe-aligned near ocean made from concentric curved clipmap rings.
  *
- * Both expose the same `mesh`/`update` contract so the World never branches.
+ * The global ocean remains part of the Cesium globe. This renderer supplies
+ * parallax, waves and reflection near the aircraft without translating a
+ * finite square across the planet. Ring vertices follow Earth's curvature and
+ * the outer rim fades before its last sample.
  */
 export class OceanSystem {
-  readonly mesh: THREE.Mesh;
+  readonly mesh = new THREE.Group();
   readonly normalTexture: THREE.Texture;
-  private readonly water: Water | null;
-  private readonly simpleMaterial: THREE.MeshStandardMaterial | null;
-  private readonly simpleGeometry: THREE.PlaneGeometry | null;
+  readonly state: OceanState;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly geometries: THREE.BufferGeometry[] = [];
   private quality: QualityPreset;
+  private latitude = 0;
+  private longitude = 0;
+  private lastStateUpdate = -Infinity;
+  private currentState: OceanStateSample;
+  private triangleCount = 0;
+  private readonly bathymetryProvider = new CesiumBathymetryProvider();
+  private readonly oceanDataProvider = new CachedOceanDataProvider();
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
+    this.state = getPlanetaryState().ocean;
+    this.bathymetryProvider.attach(this.state.bathymetry);
+    this.state.appearance.setSampler(this.oceanDataProvider.appearanceSampler);
+    this.state.physics.setSampler(this.oceanDataProvider.physicsSampler);
     this.normalTexture = this.buildNormalTexture();
-    const useShader = quality !== "low";
+    this.currentState = this.state.sampleAt(0, 0, Date.now() / 1_000);
+    this.material = this.createMaterial();
+    this.mesh.name = "planetary-ocean-clipmap";
+    this.rebuildRings();
+  }
 
-    if (useShader) {
-      // The world streams endlessly and the camera sees 30 km, so the water
-      // plane has to reach the horizon from wherever the player is. It is flat,
-      // so a coarse subdivision is plenty — all the detail is in the shader.
-      this.water = new Water(
-        new THREE.PlaneGeometry(OCEAN_EXTENT, OCEAN_EXTENT, 32, 32),
-        {
-          textureWidth: 1024,
-          textureHeight: 1024,
-          waterNormals: this.normalTexture,
-          sunDirection: new THREE.Vector3(-0.5, 0.7, 0.3),
-          sunColor: 0xffffff,
-          waterColor: 0x0d2f45,
-          distortionScale: 1.4,
-          fog: true
-        }
+  private rebuildRings(): void {
+    for (const child of [...this.mesh.children]) this.mesh.remove(child);
+    for (const geometry of this.geometries) geometry.dispose();
+    this.geometries.length = 0;
+    this.triangleCount = 0;
+
+    const angularSegments = this.quality === "ultra" ? 192 : this.quality === "low" ? 64 : 128;
+    const radialSegments = this.quality === "ultra" ? 18 : this.quality === "low" ? 6 : 11;
+    const bands = [
+      [0, 1_800],
+      [1_650, 7_500],
+      [7_100, 28_000],
+      [26_500, OUTER_RADIUS_METERS]
+    ] as const;
+    bands.forEach(([innerRadius, outerRadius], index) => {
+      const geometry = buildCurvedAnnulus(
+        innerRadius,
+        outerRadius,
+        radialSegments,
+        angularSegments
       );
-      this.water.rotation.x = -Math.PI / 2;
-      this.water.position.set(0, 0, 0);
-      // Tile the normal map densely. The plane is 60 km across, so a low repeat
-      // count stretches each ripple to hundreds of metres — the source of the
-      // diagonal banding the water used to show from altitude.
-      this.water.material.uniforms.size.value = 240;
-      // `Water` extends Mesh, so it satisfies the readonly mesh contract.
-      this.mesh = this.water as unknown as THREE.Mesh;
-      this.simpleMaterial = null;
-      this.simpleGeometry = null;
-    } else {
-      // Low-quality fallback: the original vertex-sine ocean.
-      this.simpleMaterial = new THREE.MeshStandardMaterial({
-        color: 0x124765,
-        roughness: 0.15,
-        metalness: 0.12,
-        transparent: true,
-        opacity: 0.82
-      });
-      this.simpleGeometry = new THREE.PlaneGeometry(OCEAN_EXTENT, OCEAN_EXTENT, 64, 64);
-      this.mesh = new THREE.Mesh(this.simpleGeometry, this.simpleMaterial);
-      this.mesh.name = "academy-ocean";
-      this.mesh.rotation.x = -Math.PI / 2;
-      this.mesh.position.set(0, -4, 0);
-      this.mesh.receiveShadow = true;
-      this.water = null;
+      this.geometries.push(geometry);
+      this.triangleCount += (geometry.index?.count ?? 0) / 3;
+      const ring = new THREE.Mesh(geometry, this.material);
+      ring.name = `ocean-ring-${index}`;
+      ring.frustumCulled = true;
+      ring.renderOrder = -2;
+      ring.receiveShadow = true;
+      this.mesh.add(ring);
+    });
+  }
+
+  private createMaterial(): THREE.ShaderMaterial {
+    const colour = this.currentState.appearance.linearRgb;
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uAlpha: { value: 1 },
+        uSunDirection: { value: new THREE.Vector3(-0.5, 0.7, 0.3) },
+        uDeepColour: { value: new THREE.Color(colour[0], colour[1], colour[2]) },
+        uTurbidity: { value: this.currentState.appearance.turbidity },
+        uWaveHeight: { value: this.currentState.physics.significantWaveHeightMeters },
+        uWaveDirection: { value: this.currentState.physics.meanDirectionRadians },
+        uNormalMap: { value: this.normalTexture }
+      },
+      vertexShader: `
+        attribute float aRadius;
+        uniform float uTime;
+        uniform float uWaveHeight;
+        uniform float uWaveDirection;
+        varying vec3 vWorldPosition;
+        varying float vRadius;
+        varying float vWave;
+        void main() {
+          vec3 transformed = position;
+          vec2 direction = vec2(sin(uWaveDirection), cos(uWaveDirection));
+          vec2 crossDirection = vec2(-direction.y, direction.x);
+          float largeWave = sin(dot(transformed.xz, direction) * 0.011 - uTime * 1.15);
+          float crossWave = sin(dot(transformed.xz, crossDirection) * 0.024 - uTime * 1.8 + 1.7);
+          float detail = sin((transformed.x + transformed.z) * 0.071 + uTime * 2.6);
+          float distanceAttenuation = 1.0 - smoothstep(18000.0, 70000.0, aRadius);
+          vWave = (largeWave * 0.58 + crossWave * 0.29 + detail * 0.13);
+          transformed.y += vWave * uWaveHeight * distanceAttenuation;
+          vec4 world = modelMatrix * vec4(transformed, 1.0);
+          vWorldPosition = world.xyz;
+          vRadius = aRadius;
+          gl_Position = projectionMatrix * viewMatrix * world;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uAlpha;
+        uniform float uTurbidity;
+        uniform vec3 uSunDirection;
+        uniform vec3 uDeepColour;
+        uniform sampler2D uNormalMap;
+        varying vec3 vWorldPosition;
+        varying float vRadius;
+        varying float vWave;
+        void main() {
+          vec2 uvA = vWorldPosition.xz * 0.0042 + vec2(uTime * 0.018, -uTime * 0.012);
+          vec2 uvB = vWorldPosition.zx * 0.0073 + vec2(-uTime * 0.011, uTime * 0.015);
+          vec3 normalA = texture2D(uNormalMap, uvA).xyz * 2.0 - 1.0;
+          vec3 normalB = texture2D(uNormalMap, uvB).xyz * 2.0 - 1.0;
+          vec3 normal = normalize(vec3(normalA.x + normalB.y, 2.25, normalA.y + normalB.x));
+          vec3 viewDirection = normalize(cameraPosition - vWorldPosition);
+          float fresnel = pow(1.0 - max(0.0, dot(normal, viewDirection)), 3.0);
+          vec3 halfVector = normalize(viewDirection + normalize(uSunDirection));
+          float glint = pow(max(0.0, dot(normal, halfVector)), 150.0) * 1.35;
+          vec3 shallow = mix(vec3(0.025, 0.23, 0.24), vec3(0.11, 0.22, 0.12), uTurbidity);
+          vec3 colour = mix(uDeepColour, shallow, 0.20 + vWave * 0.045);
+          colour = mix(colour, vec3(0.34, 0.53, 0.67), fresnel * 0.58) + glint;
+          float rim = 1.0 - smoothstep(78000.0, 92000.0, vRadius);
+          gl_FragColor = vec4(colour, uAlpha * rim * 0.91);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      fog: true
+    });
+  }
+
+  /** Observer coordinates drive data fields; geometry remains render-local. */
+  setObservationLocation(latitude: number, longitude: number): void {
+    this.latitude = latitude;
+    this.longitude = longitude;
+    this.bathymetryProvider.warm(latitude, longitude);
+    this.oceanDataProvider.warm(latitude, longitude);
+  }
+
+  update(elapsed: number, sunDirection?: THREE.Vector3): void {
+    this.material.uniforms.uTime.value = elapsed;
+    if (sunDirection) {
+      (this.material.uniforms.uSunDirection.value as THREE.Vector3).copy(sunDirection);
+    }
+    if (elapsed - this.lastStateUpdate > 2) {
+      this.lastStateUpdate = elapsed;
+      this.currentState = this.state.sampleAt(this.latitude, this.longitude, Date.now() / 1_000);
+      const colour = this.currentState.appearance.linearRgb;
+      (this.material.uniforms.uDeepColour.value as THREE.Color).setRGB(...colour);
+      this.material.uniforms.uTurbidity.value = this.currentState.appearance.turbidity;
+      this.material.uniforms.uWaveHeight.value = this.currentState.physics.significantWaveHeightMeters;
+      this.material.uniforms.uWaveDirection.value = this.currentState.physics.meanDirectionRadians;
     }
   }
 
-  /**
-   * Generate a soft ripple normal map procedurally so we ship no asset files.
-   * A small canvas of layered sin/noise bumps tiled seamlessly.
-   */
+  /** Blend into the global globe representation; no finite sheet is exposed. */
+  setViewAltitude(altitudeMSL: number): void {
+    const localWater = 1 - THREE.MathUtils.smoothstep(altitudeMSL, 18_000, 65_000);
+    this.mesh.visible = localWater > 0.003;
+    this.material.uniforms.uAlpha.value = localWater;
+  }
+
+  applyPreset(quality: QualityPreset): void {
+    if (quality === this.quality) return;
+    this.quality = quality;
+    this.rebuildRings();
+  }
+
+  get sample(): OceanStateSample {
+    return this.currentState;
+  }
+
+  get telemetry() {
+    return {
+      localSurfaceTriangles: this.triangleCount,
+      bathymetrySource: this.currentState.bathymetry.source,
+      bathymetryDepthMeters: this.currentState.bathymetry.depthMeters,
+      oceanColourSource: this.currentState.appearance.source,
+      oceanColourValidTime: this.currentState.appearance.validTime,
+      waveSource: this.currentState.physics.source,
+      waveValidTime: this.currentState.physics.validTime,
+      significantWaveHeightMeters: this.currentState.physics.significantWaveHeightMeters,
+      currentEastMetersPerSecond: this.currentState.physics.currentEastMetersPerSecond,
+      currentNorthMetersPerSecond: this.currentState.physics.currentNorthMetersPerSecond,
+      bathymetryCachedCells: this.bathymetryProvider.cachedCellCount
+    };
+  }
+
   private buildNormalTexture(): THREE.Texture {
     const size = 256;
     const canvas = document.createElement("canvas");
     canvas.width = size;
     canvas.height = size;
-    const ctx = canvas.getContext("2d")!;
-    const img = ctx.createImageData(size, size);
-    // Base flat normal (128,128,255)
-    for (let i = 0; i < size * size; i++) {
-      img.data[i * 4] = 128;
-      img.data[i * 4 + 1] = 128;
-      img.data[i * 4 + 2] = 255;
-      img.data[i * 4 + 3] = 255;
-    }
-    // Layered, seamlessly-tiling ripples. Each octave uses an integer number of
-    // periods across the texture so the tile edges match exactly; summing
-    // several octaves at different angles avoids the regular cross-hatch that a
-    // couple of raw sine waves produce (which read on screen as a checkerboard).
-    // The high-frequency octaves matter most. With only the coarse ones the
-    // ripples were hundreds of metres across on the finished plane and read as
-    // diagonal stripes rather than water.
+    const context = canvas.getContext("2d")!;
+    const image = context.createImageData(size, size);
     const octaves = [
-      { fx: 3, fy: 2, amp: 0.55, phase: 0.0 },
+      { fx: 3, fy: 2, amp: 0.55, phase: 0 },
       { fx: -2, fy: 5, amp: 0.4, phase: 1.7 },
       { fx: 7, fy: 3, amp: 0.35, phase: 3.1 },
-      { fx: 4, fy: -9, amp: 0.3, phase: 0.6 },
       { fx: 13, fy: 6, amp: 0.24, phase: 2.4 },
       { fx: -17, fy: 11, amp: 0.18, phase: 1.1 },
-      { fx: 23, fy: -14, amp: 0.13, phase: 4.2 },
-      { fx: -29, fy: 19, amp: 0.09, phase: 5.5 },
-      { fx: 37, fy: 26, amp: 0.06, phase: 2.9 }
+      { fx: 29, fy: -19, amp: 0.09, phase: 5.5 }
     ];
-
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const u = (x / size) * Math.PI * 2;
-        const v = (y / size) * Math.PI * 2;
-
-        // Height field and its analytic derivatives, which give the normal.
-        let dhdu = 0;
-        let dhdv = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const u = x / size * Math.PI * 2;
+        const v = y / size * Math.PI * 2;
+        let du = 0;
+        let dv = 0;
         for (const octave of octaves) {
-          const angle = octave.fx * u + octave.fy * v + octave.phase;
-          const cos = Math.cos(angle) * octave.amp;
-          dhdu += cos * octave.fx;
-          dhdv += cos * octave.fy;
+          const cosine = Math.cos(octave.fx * u + octave.fy * v + octave.phase) * octave.amp;
+          du += cosine * octave.fx;
+          dv += cosine * octave.fy;
         }
-
-        const idx = (y * size + x) * 4;
-        img.data[idx] = clamp255(128 - dhdu * 9);
-        img.data[idx + 1] = clamp255(128 - dhdv * 9);
-        img.data[idx + 2] = 255;
+        const index = (y * size + x) * 4;
+        image.data[index] = clamp255(128 - du * 9);
+        image.data[index + 1] = clamp255(128 - dv * 9);
+        image.data[index + 2] = 255;
+        image.data[index + 3] = 255;
       }
     }
-    ctx.putImageData(img, 0, 0);
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    return tex;
-  }
-
-  /**
-   * Drive water animation. The shader path animates its own time uniform; the
-   * fallback recomputes vertex waves. `sunDirection` lets the sun specular
-   * track the day/night cycle.
-   */
-  update(elapsed: number, sunDirection?: THREE.Vector3): void {
-    if (this.water) {
-      this.water.material.uniforms.time.value = elapsed * 0.6;
-      if (sunDirection) {
-        (this.water.material.uniforms.sunDirection.value as THREE.Vector3).copy(sunDirection);
-      }
-      return;
-    }
-    if (!this.simpleGeometry || !this.simpleMaterial) return;
-    const posAttr = this.simpleGeometry.attributes.position;
-    for (let i = 0; i < posAttr.count; i++) {
-      const vx = posAttr.getX(i);
-      const vy = posAttr.getY(i);
-      const w1 = Math.sin(vx * 0.012 + elapsed * 1.4) * 1.5;
-      const w2 = Math.cos(vy * 0.015 + elapsed * 1.1) * 1.5;
-      const w3 = Math.sin((vx + vy) * 0.008 + elapsed * 0.7) * 1.0;
-      posAttr.setZ(i, w1 + w2 + w3);
-    }
-    posAttr.needsUpdate = true;
-    this.simpleGeometry.computeVertexNormals();
-    this.simpleMaterial.color.setHex(0x124765);
-    this.simpleMaterial.color.offsetHSL(0, 0, Math.sin(elapsed * 0.15) * 0.001);
-  }
-
-  /**
-   * Fade the finite local wave sheet into the Sentinel-covered globe at cruise
-   * altitude. Keeping a tangent plane into orbital views produces a visible
-   * square and false coastlines; the globe imagery and DEM hydrology own that
-   * scale instead.
-   */
-  setViewAltitude(altitudeMSL: number): void {
-    const localWater = 1 - THREE.MathUtils.smoothstep(altitudeMSL, 8_000, 18_000);
-    this.mesh.visible = localWater > 0.01;
-    if (this.water?.material.uniforms.alpha) {
-      this.water.material.uniforms.alpha.value = localWater;
-      this.water.material.transparent = true;
-    }
-    if (this.simpleMaterial) this.simpleMaterial.opacity = 0.82 * localWater;
-  }
-
-  /** Update the tunable portion of the active water path at runtime. */
-  applyPreset(quality: QualityPreset): void {
-    this.quality = quality;
-    if (this.water) {
-      this.water.material.uniforms.distortionScale.value = quality === "medium" ? 1.0 : 1.4;
-    }
-    if (this.simpleMaterial) {
-      this.simpleMaterial.opacity = quality === "low" ? 0.78 : 0.84;
-    }
+    context.putImageData(image, 0, 0);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    return texture;
   }
 
   dispose(): void {
-    this.water?.geometry.dispose();
-    (this.water?.material as THREE.Material | undefined)?.dispose();
-    this.simpleGeometry?.dispose();
-    this.simpleMaterial?.dispose();
+    for (const geometry of this.geometries) geometry.dispose();
+    this.geometries.length = 0;
+    this.material.dispose();
     this.normalTexture.dispose();
+    this.mesh.clear();
   }
+}
+
+export function buildCurvedAnnulus(
+  innerRadius: number,
+  outerRadius: number,
+  radialSegments: number,
+  angularSegments: number
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const radii: number[] = [];
+  const indices: number[] = [];
+  for (let radial = 0; radial <= radialSegments; radial += 1) {
+    const fraction = radial / radialSegments;
+    const radius = THREE.MathUtils.lerp(innerRadius, outerRadius, fraction);
+    const curvature = -(radius * radius) / (2 * EARTH_RADIUS_METERS);
+    for (let angular = 0; angular <= angularSegments; angular += 1) {
+      const angle = angular / angularSegments * Math.PI * 2;
+      positions.push(Math.sin(angle) * radius, curvature, Math.cos(angle) * radius);
+      radii.push(radius);
+    }
+  }
+  const stride = angularSegments + 1;
+  for (let radial = 0; radial < radialSegments; radial += 1) {
+    for (let angular = 0; angular < angularSegments; angular += 1) {
+      const first = radial * stride + angular;
+      indices.push(first, first + stride, first + 1, first + 1, first + stride, first + stride + 1);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("aRadius", new THREE.Float32BufferAttribute(radii, 1));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  return geometry;
 }

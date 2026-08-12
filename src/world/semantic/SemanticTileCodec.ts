@@ -7,6 +7,21 @@ import {
 
 const MAGIC = [0x4a, 0x4c, 0x53, 0x54] as const; // JLST
 const HEADER_BYTES = 16;
+const KIND_CODES: Readonly<Record<SemanticTileKind, number>> = {
+  roads: 1,
+  buildings: 2,
+  water: 3,
+  bathymetry: 4,
+  infrastructure: 5,
+  landUse: 6,
+  landCover: 7,
+  places: 8,
+  hydroRivers: 9,
+  surfaceWater: 10
+};
+const CODE_KINDS = Object.fromEntries(
+  Object.entries(KIND_CODES).map(([kind, code]) => [code, kind])
+) as Readonly<Record<number, SemanticTileKind>>;
 
 function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable);
@@ -40,7 +55,7 @@ export class SemanticTileCodec {
     const view = new DataView(output.buffer);
     view.setUint16(4, tile.schemaVersion, true);
     view.setUint16(6, tile.tileFormatVersion, true);
-    view.setUint8(8, tile.kind === "roads" ? 1 : 2);
+    view.setUint8(8, KIND_CODES[tile.kind]);
     view.setUint32(12, payload.byteLength, true);
     output.set(payload, HEADER_BYTES);
     return output;
@@ -57,7 +72,8 @@ export class SemanticTileCodec {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const schemaVersion = view.getUint16(4, true);
     const tileFormatVersion = view.getUint16(6, true);
-    const kind: SemanticTileKind = view.getUint8(8) === 1 ? "roads" : "buildings";
+    const kind = CODE_KINDS[view.getUint8(8)];
+    if (!kind) throw new Error(`Unsupported semantic tile kind code ${view.getUint8(8)}.`);
     const payloadLength = view.getUint32(12, true);
     if (schemaVersion !== JET_LEGENDS_SEMANTIC_SCHEMA_VERSION) {
       throw new Error(`Unsupported semantic schema ${schemaVersion}.`);

@@ -7,17 +7,20 @@ import {
   type SemanticWorldManifest
 } from "../semantic";
 import { BuildingGraph, isSemanticBuilding, type BuildingGraphTile } from "./BuildingGraph";
+import type { RegionalCharacterField } from "../character/RegionalCharacterField";
 
 export class BuildingGraphStreamer {
-  readonly graph = new BuildingGraph();
+  readonly graph: BuildingGraph;
   private readonly streamer: SemanticTileStreamer<BuildingGraphTile>;
   private readonly graphKeys = new Map<string, string[]>();
 
   constructor(
     manifest: SemanticWorldManifest,
     onActivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
-    onDeactivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void
+    onDeactivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
+    regionalCharacter?: RegionalCharacterField
   ) {
+    this.graph = new BuildingGraph(regionalCharacter);
     this.streamer = new SemanticTileStreamer<BuildingGraphTile>({
       kind: "buildings",
       endpoint: manifest.buildings,
