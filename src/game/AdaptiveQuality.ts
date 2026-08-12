@@ -43,6 +43,22 @@ export interface CivilizationRenderBudget {
   windowDetail: number;
   cityClusterDensity: number;
   maxGpuUploadsPerFrame: number;
+  hydrologyDetail: number;
+  riverGeometryRadius: number;
+  oceanSurfaceRadius: number;
+  oceanWaveComplexity: number;
+  oceanReflectionQuality: number;
+  regionalCharacterDetail: number;
+  weatherObservationRadius: number;
+  cloudMacroQuality: number;
+  cloudMesoQuality: number;
+  cloudRaymarchSteps: number;
+  cloudShadowQuality: number;
+  atmosphericFlowRadius: number;
+  terrainFlowRadius: number;
+  terrainFlowResolution: number;
+  wakeVortexCount: number;
+  trafficWakeCount: number;
 }
 
 export interface FrameBudgetState {
@@ -191,7 +207,25 @@ function budgetFor(
     windowDetail: (quality === "ultra" ? 0.22 : quality === "high" ? 0.12 : 0.04) + detail * 0.78,
     cityClusterDensity: 0.5 + detail * 0.5,
     maxGpuUploadsPerFrame:
-      bottleneck === "streaming" ? 0 : pressure < 0.15 ? 3 : pressure < 0.62 ? 1 : 0
+      bottleneck === "streaming" ? 0 : pressure < 0.15 ? 3 : pressure < 0.62 ? 1 : 0,
+    // Planetary environment budgets affect representation fidelity only.
+    // Macro water/cloud/flow identity and every physics sample remain present.
+    hydrologyDetail: 0.35 + detail * 0.65,
+    riverGeometryRadius: 18_000 + detail * 82_000,
+    oceanSurfaceRadius: 48_000 + detail * 44_000,
+    oceanWaveComplexity: 0.25 + detail * 0.75,
+    oceanReflectionQuality: 0.12 + (1 - gpuPressure) * 0.88,
+    regionalCharacterDetail: 0.35 + detail * 0.65,
+    weatherObservationRadius: 240_000,
+    cloudMacroQuality: 1,
+    cloudMesoQuality: 0.3 + detail * 0.7,
+    cloudRaymarchSteps: Math.round(20 + (1 - gpuPressure) * 52),
+    cloudShadowQuality: 0.15 + (1 - gpuPressure) * 0.85,
+    atmosphericFlowRadius: 160_000,
+    terrainFlowRadius: 8_000 + detail * 34_000,
+    terrainFlowResolution: 0.25 + detail * 0.75,
+    wakeVortexCount: Math.round(32 + detail * 64),
+    trafficWakeCount: Math.round(2 + detail * 10)
   };
 }
 

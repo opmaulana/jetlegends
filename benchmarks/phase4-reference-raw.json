@@ -1,0 +1,65 @@
+{
+  "capturedAt": "2026-08-12",
+  "environment": {
+    "browser": "Codex in-app Chromium",
+    "viewportCss": [1280, 720],
+    "devicePixelRatio": 2,
+    "notes": [
+      "This is a browser-render acceptance sample, not a worldwide performance matrix.",
+      "The automated capture began while semantic workers were still admitting geometry, so it is retained as streaming-contaminated evidence rather than a steady-state FPS claim.",
+      "The later settled snapshot is read from the live development telemetry panel after the semantic queues reached zero."
+    ]
+  },
+  "beforeReference": "benchmarks/phase36-reference-raw.json",
+  "captures": [
+    {
+      "name": "phase4-nyc-38k",
+      "validity": "streaming-contaminated",
+      "sampleFrames": 15,
+      "medianFps": 7.5075,
+      "averageFps": 6.9493,
+      "p50FrameMs": 133.2,
+      "p95FrameMs": 225.1,
+      "p99FrameMs": 225.1,
+      "cpuMedianMs": 90.8,
+      "cpuP95Ms": 214.1,
+      "gpuMedianMs": 192.6822,
+      "gpuP95Ms": 237.9155,
+      "drawCalls": 268,
+      "triangles": 189536,
+      "roadVertices": 17276,
+      "buildingVertices": 379859,
+      "maximumStreamingQueue": 6,
+      "roadFetchMaxMs": 2414.9,
+      "buildingFetchMaxMs": 2479.9,
+      "buildingUploadMaxMs": 1584.2
+    }
+  ],
+  "settledSnapshot": {
+    "visibleFps": 39,
+    "frameCpuMs": 9.9,
+    "cesiumCpuMs": 2.8,
+    "threeCpuMs": 1.7,
+    "cesiumGpuMs": 24.7,
+    "threeGpuMs": 10.9,
+    "roadTilesLoaded": 14,
+    "roadTilesPending": 0,
+    "buildingTilesLoaded": 15,
+    "buildingTilesPending": 0,
+    "buildingWorkerQueue": 0,
+    "buildingUploadQueue": 0,
+    "roadRenderedVertices": 29999,
+    "buildingVertices": 1037012,
+    "semanticRoadSegments": 25432,
+    "semanticBuildings": 28523,
+    "note": "Single live-frame telemetry snapshot; it is not a median/P95 benchmark."
+  },
+  "unmeasuredRequiredContexts": [
+    "NYC 10k",
+    "NYC 2k",
+    "open ocean 38k",
+    "open ocean 500 ft",
+    "mountain weather 5k",
+    "dense cloud at cruise"
+  ]
+}

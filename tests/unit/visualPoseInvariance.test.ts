@@ -51,6 +51,8 @@ describe("Aircraft render pose is camera-invariant", () => {
     };
   }
 
+  const asAircraft = (aircraft: MockAircraft): Aircraft => aircraft as unknown as Aircraft;
+
   it("freezes aircraft visual pose while camera looks around", () => {
     const aircraft = mockAircraft();
 
@@ -60,10 +62,10 @@ describe("Aircraft render pose is camera-invariant", () => {
 
     // Create a camera and subject it to violent interaction.
     const camera = new THREE.PerspectiveCamera(60, 16 / 9, 2, 30_000);
-    const controller = new CameraController(camera as any);
+    const controller = new CameraController(camera);
 
     // Snap to aircraft (initial look setup).
-    controller.snapTo(aircraft as any);
+    controller.snapTo(asAircraft(aircraft));
 
     // Perform every kind of camera interaction.
     for (let i = 0; i < 10; i += 1) {
@@ -89,7 +91,7 @@ describe("Aircraft render pose is camera-invariant", () => {
     controller.addShake(2);
 
     // Update camera (as would happen in a render frame).
-    controller.update(aircraft as any, 1 / 60, -5000, false, false);
+    controller.update(asAircraft(aircraft), 1 / 60, -5000, false, false);
 
     // Assert aircraft render pose is EXACTLY unchanged.
     expect(aircraft.position).toEqual(positionSnapshot);
@@ -102,14 +104,14 @@ describe("Aircraft render pose is camera-invariant", () => {
     const originalPosition = aircraft.position.clone();
 
     const camera = new THREE.PerspectiveCamera(60, 16 / 9, 2, 30_000);
-    const controller = new CameraController(camera as any);
+    const controller = new CameraController(camera);
 
-    controller.snapTo(aircraft as any);
+    controller.snapTo(asAircraft(aircraft));
     const p0 = camera.position.clone();
 
     // Move camera.
     controller.look(100, 100);
-    controller.update(aircraft as any, 1 / 60, -5000, false, false);
+    controller.update(asAircraft(aircraft), 1 / 60, -5000, false, false);
     const p1 = camera.position.clone();
 
     expect(p0.distanceTo(p1)).toBeGreaterThan(1);
@@ -123,13 +125,13 @@ describe("Aircraft render pose is camera-invariant", () => {
     const originalOrientation = aircraft.orientation.clone();
 
     const camera = new THREE.PerspectiveCamera(60, 16 / 9, 2, 30_000);
-    const controller = new CameraController(camera as any);
-    controller.snapTo(aircraft as any);
+    const controller = new CameraController(camera);
+    controller.snapTo(asAircraft(aircraft));
 
     // Sample aircraft pose in each camera mode.
     for (let mode = 0; mode < 4; mode += 1) {
       controller.cycle();
-      controller.update(aircraft as any, 1 / 60, -8000, false, false);
+      controller.update(asAircraft(aircraft), 1 / 60, -8000, false, false);
       // All updates must leave aircraft pose unchanged.
       expect(aircraft.position).toEqual(originalPosition);
       expect(aircraft.orientation).toEqual(originalOrientation);

@@ -1,14 +1,20 @@
 import * as THREE from "three";
 import { describe, it } from "vitest";
-import { FlightDynamics, createFlightState, type FlightInput, type FlightConfig } from "../../src/aircraft/FlightDynamics";
+import {
+  FlightDynamics,
+  createFlightState,
+  type FlightConfig,
+  type FlightInput,
+  type FlightState
+} from "../../src/aircraft/FlightDynamics";
 import { ControlShaper } from "../../src/aircraft/ControlShaper";
 import { getAircraftById } from "../../src/data/aircraft";
 const spec = getAircraftById("f-22-raptor");
 const DT=1/60;
 const neutral: FlightInput = { pitch:0,roll:0,yaw:0,throttle:0,pitchTrim:0,brake:false,afterburner:false,directLaw:false };
 function cruising(kt=300){ const s=createFlightState(spec,new THREE.Vector3(0,4000,0),0); s.landed=false; s.gearDown=false; s.throttle=0.85; s.velocity.set(0,0,1).applyQuaternion(s.orientation).multiplyScalar(kt/1.94384); return s; }
-function hdg(s:any){ const f=new THREE.Vector3(0,0,1).applyQuaternion(s.orientation); return (Math.atan2(f.x,f.z)*180/Math.PI+360)%360; }
-function bankOf(s:any){ const up=new THREE.Vector3(0,1,0).applyQuaternion(s.orientation);const r=new THREE.Vector3(1,0,0).applyQuaternion(s.orientation);return Math.atan2(-r.y,up.y)*180/Math.PI; }
+function hdg(s: FlightState){ const f=new THREE.Vector3(0,0,1).applyQuaternion(s.orientation); return (Math.atan2(f.x,f.z)*180/Math.PI+360)%360; }
+function bankOf(s: FlightState){ const up=new THREE.Vector3(0,1,0).applyQuaternion(s.orientation);const r=new THREE.Vector3(1,0,0).applyQuaternion(s.orientation);return Math.atan2(-r.y,up.y)*180/Math.PI; }
 
 describe("turn onset",()=>{ it("measures",()=>{
  for (const [label,direct] of [["ASSISTED",false],["DIRECT",true]] as [string,boolean][]) {
