@@ -482,6 +482,9 @@ export interface DevTelemetry {
     threeDrawingBufferHeight: number;
     cesiumDrawingBufferWidth: number;
     cesiumDrawingBufferHeight: number;
+    cloudRaymarchSteps: number;
+    cloudVisibleVolumes: number;
+    cloudResolutionScale: number;
     frameBudget: import("./AdaptiveQuality").FrameBudgetState;
   };
 
@@ -594,6 +597,12 @@ export interface DevTelemetry {
       localLightInteractionWeight: number;
       perceivedCivilizationEnergy: number;
     };
+    characterCells: number;
+    hydroRiverTiles: number;
+    hydroRiverReaches: number;
+    hydroLakeTiles: number;
+    hydroLakes: number;
+    surfaceWaterTiles: number;
   } | null;
 
   // ── Nearest live traffic ──────────────────────────────────────────────────

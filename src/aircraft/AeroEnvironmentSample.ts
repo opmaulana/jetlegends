@@ -2,6 +2,9 @@ import type { AtmosphericState as StandardAtmosphereState } from "../world/Atmos
 
 export interface AeroEnvironmentSample {
   windWorld: { x: number; y: number; z: number };
+  wakeInducedFlowWorld?: { x: number; y: number; z: number };
+  wakeRollRateRadiansPerSecond?: number;
+  wakeStrength?: number;
   densityKilogramsPerCubicMeter: number;
   pressurePascals: number;
   temperatureKelvin: number;

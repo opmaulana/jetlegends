@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  concurrentGpuPressureMs,
   FrameBudgetGovernor,
   frameBudgetMs,
   refreshRateFromIntervals
@@ -19,6 +20,11 @@ function run(
 }
 
 describe("FrameBudgetGovernor", () => {
+  it("never presents independent WebGL context timers as serial wall time", () => {
+    expect(concurrentGpuPressureMs(12, 9)).toBe(12);
+    expect(concurrentGpuPressureMs(null, 7)).toBe(7);
+    expect(concurrentGpuPressureMs(null, undefined)).toBeNull();
+  });
   it("converts every explicit target into its own frame-time contract", () => {
     expect(frameBudgetMs(60)).toBeCloseTo(16.667, 2);
     expect(frameBudgetMs(90)).toBeCloseTo(11.111, 2);
@@ -50,7 +56,7 @@ describe("FrameBudgetGovernor", () => {
   it("holds hard visual floors and reports an unsustainable selected target", () => {
     const governor = new FrameBudgetGovernor({ target: 144, quality: "ultra" });
     run(governor, 33, 18);
-    expect(governor.state.budget.resolutionScale).toBeGreaterThanOrEqual(0.72);
+    expect(governor.state.budget.resolutionScale).toBeGreaterThanOrEqual(0.6);
     expect(governor.state.unsustainable).toBe(true);
   });
 
@@ -66,6 +72,10 @@ describe("FrameBudgetGovernor", () => {
     const streaming = new FrameBudgetGovernor({ target: 60 });
     streaming.update({ frameMs: 20, cpuMs: 13, gpuMs: 4, streamingQueue: 20 });
     expect(streaming.state.bottleneck).toBe("streaming");
+
+    const memory = new FrameBudgetGovernor({ target: 60 });
+    memory.update({ frameMs: 12, cpuMs: 5, gpuMs: 5, memoryPressure: 0.91 });
+    expect(memory.state.bottleneck).toBe("memory");
   });
 
   it("uses different visual levers for CPU and GPU bottlenecks", () => {
@@ -75,6 +85,7 @@ describe("FrameBudgetGovernor", () => {
     run(gpu, 16, 4, 4, 15);
     expect(cpu.state.budget.roadDetail).toBeLessThan(gpu.state.budget.roadDetail);
     expect(gpu.state.budget.resolutionScale).toBeLessThan(cpu.state.budget.resolutionScale);
+    expect(gpu.state.budget.cloudRaymarchSteps).toBeLessThan(72);
     expect(cpu.state.budget.maxTrafficInstances).toBeLessThan(2_000);
     expect(cpu.state.budget.roadGlowDensity).toBeGreaterThanOrEqual(0.68);
     expect(cpu.state.budget.streetLampDensity).toBeLessThan(cpu.state.budget.roadGlowDensity);
@@ -85,6 +96,24 @@ describe("FrameBudgetGovernor", () => {
       cpu.state.budget.streetLampDetailRadius
     );
     expect(cpu.state.budget.artificialLightFieldQuality).toBeGreaterThanOrEqual(0.62);
+  });
+
+  it("keeps production work budgets inside deterministic hard caps", () => {
+    const governor = new FrameBudgetGovernor({ target: 120, quality: "ultra" });
+    run(governor, 40, 12, 34, 36);
+    const budget = governor.state.budget;
+
+    expect(budget.maxBuildingVertices).toBeLessThanOrEqual(3_000_000);
+    expect(budget.roadGlowRadius).toBeLessThanOrEqual(150_000);
+    expect(budget.streetLampDetailRadius).toBeLessThanOrEqual(30_000);
+    expect(budget.cloudRaymarchSteps).toBeGreaterThanOrEqual(16);
+    expect(budget.cloudRaymarchSteps).toBeLessThanOrEqual(72);
+    expect(budget.oceanSurfaceRadius).toBeLessThanOrEqual(92_000);
+    expect(budget.oceanWaveComplexity).toBeLessThanOrEqual(1);
+    expect(budget.wakeVortexCount).toBeLessThanOrEqual(96);
+    expect(budget.trafficWakeCount).toBeLessThanOrEqual(12);
+    expect(budget.maxGpuUploadsPerFrame).toBeGreaterThanOrEqual(0);
+    expect(budget.maxGpuUploadsPerFrame).toBeLessThanOrEqual(3);
   });
 
   it("does not impose a synthetic limiter in Unlimited mode", () => {

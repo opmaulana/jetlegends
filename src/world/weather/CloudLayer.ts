@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { ImprovedNoise } from "three/examples/jsm/math/ImprovedNoise.js";
 import type { QualityPreset } from "../../game/store";
+import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
 import type { WeatherSample } from "./WeatherTypes";
 import type { CloudStateSample } from "./CloudStateField";
 
@@ -26,14 +27,17 @@ interface CloudVolume {
 
 type CloudBand = "low" | "mid" | "high";
 
-const CLOUD_PROFILE: Record<CloudBand, {
-  baseOffset: number;
-  phaseForward: number;
-  phaseBack: number;
-  silverLining: number;
-  baseDarkening: number;
-  erosion: number;
-}> = {
+const CLOUD_PROFILE: Record<
+  CloudBand,
+  {
+    baseOffset: number;
+    phaseForward: number;
+    phaseBack: number;
+    silverLining: number;
+    baseDarkening: number;
+    erosion: number;
+  }
+> = {
   // Cumulus / stratocumulus: cellular billows and a shaded flat base.
   low: {
     baseOffset: 0,
@@ -165,8 +169,9 @@ function buildDensityTexture(): THREE.Data3DTexture {
         // Turrets: the top surface is pushed up by the same broad noise, so
         // lobes reach different heights instead of sharing one dome.
         const turret = 0.24 + plan * 0.16 + detail * 0.08;
-        const verticalBuild = THREE.MathUtils.smoothstep(ny, -0.5, -0.34)
-          * (1 - THREE.MathUtils.smoothstep(ny, turret, turret + 0.26));
+        const verticalBuild =
+          THREE.MathUtils.smoothstep(ny, -0.5, -0.34) *
+          (1 - THREE.MathUtils.smoothstep(ny, turret, turret + 0.26));
         const offset = index * 4;
         data[offset] = Math.round(255 * billow * envelope * envelope * verticalBuild);
         data[offset + 1] = Math.round(255 * THREE.MathUtils.clamp(detail * 0.5 + 0.5, 0, 1));
@@ -488,12 +493,17 @@ export class CloudLayer {
   private readonly shadowColor = new THREE.Color();
   private readonly localSunDirection = new THREE.Vector3();
   private quality: QualityPreset;
+  private adaptiveSteps: number;
+  private adaptiveVolumeCount: number;
+  private microDetail = 1;
   private cloudBaseMSL = Number.NaN;
   private elapsed = 0;
   private frame = 0;
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
+    this.adaptiveSteps = QUALITY[quality].steps;
+    this.adaptiveVolumeCount = QUALITY[quality].count;
     this.mesh.name = "volumetric-cloud-layer";
     this.mesh.renderOrder = 5;
     for (const [deck, order, name] of [
@@ -517,21 +527,24 @@ export class CloudLayer {
       const band: CloudBand = index % 4 === 1 ? "mid" : index % 4 === 3 ? "high" : "low";
       const material = this.createMaterial(band);
       const cloud = new THREE.Mesh(this.geometry, material);
-      const width = band === "high"
-        ? 7_000 + random() * 4_000
-        : band === "mid"
-          ? 3_500 + random() * 2_500
-          : 2_600 + random() * 2_200;
-      const depth = band === "high"
-        ? 750 + random() * 1_100
-        : band === "mid"
-          ? 2_200 + random() * 2_200
-          : 2_100 + random() * 2_200;
-      const height = band === "high"
-        ? 220 + random() * 280
-        : band === "mid"
-          ? 500 + random() * 600
-          : 900 + random() * 900;
+      const width =
+        band === "high"
+          ? 7_000 + random() * 4_000
+          : band === "mid"
+            ? 3_500 + random() * 2_500
+            : 2_600 + random() * 2_200;
+      const depth =
+        band === "high"
+          ? 750 + random() * 1_100
+          : band === "mid"
+            ? 2_200 + random() * 2_200
+            : 2_100 + random() * 2_200;
+      const height =
+        band === "high"
+          ? 220 + random() * 280
+          : band === "mid"
+            ? 500 + random() * 600
+            : 900 + random() * 900;
       const bandRank = bandCounts[band] / bandTotals[band];
       const angle = bandRank * Math.PI * 2 + (random() - 0.5) * 0.42;
       const radius = NEAR_FIELD_RADIUS * (0.16 + random() * 0.74);
@@ -618,8 +631,35 @@ export class CloudLayer {
 
   setQuality(quality: QualityPreset): void {
     this.quality = quality;
-    const steps = QUALITY[quality].steps;
+    const steps = Math.min(QUALITY[quality].steps, this.adaptiveSteps);
     for (const volume of this.volumes) volume.material.uniforms.uSteps.value = steps;
+  }
+
+  /** Apply the shared governor; macro decks remain independent and present. */
+  setRenderBudget(budget: CivilizationRenderBudget): void {
+    this.adaptiveSteps = Math.max(
+      12,
+      Math.min(QUALITY[this.quality].steps, budget.cloudRaymarchSteps)
+    );
+    this.adaptiveVolumeCount = Math.max(
+      4,
+      Math.min(
+        QUALITY[this.quality].count,
+        Math.round(QUALITY[this.quality].count * budget.cloudMesoQuality)
+      )
+    );
+    this.microDetail = Math.max(0.2, Math.min(1, budget.cloudShadowQuality));
+    for (const volume of this.volumes) volume.material.uniforms.uSteps.value = this.adaptiveSteps;
+  }
+
+  get telemetry(): { raymarchSteps: number; visibleVolumes: number; resolutionScale: number } {
+    return {
+      raymarchSteps: this.adaptiveSteps,
+      visibleVolumes: this.volumes.filter((volume) => volume.mesh.visible).length,
+      // Volumes currently share the transparent Three buffer. This is explicit
+      // so telemetry never pretends a separate half-resolution target exists.
+      resolutionScale: 1
+    };
   }
 
   update(
@@ -678,11 +718,12 @@ export class CloudLayer {
     // slightly the wrong height.
     const groundedMSL = THREE.MathUtils.clamp(terrainElevationMSL, -500, 9_000);
     const targetBaseMSL = groundedMSL + cloudBaseAGLForWeather(weather);
-    const jumped = Number.isFinite(this.cloudBaseMSL)
-      && Math.abs(targetBaseMSL - this.cloudBaseMSL) > 1_500;
-    this.cloudBaseMSL = !Number.isFinite(this.cloudBaseMSL) || jumped
-      ? targetBaseMSL
-      : THREE.MathUtils.lerp(this.cloudBaseMSL, targetBaseMSL, 1 - Math.exp(-0.08 * dt));
+    const jumped =
+      Number.isFinite(this.cloudBaseMSL) && Math.abs(targetBaseMSL - this.cloudBaseMSL) > 1_500;
+    this.cloudBaseMSL =
+      !Number.isFinite(this.cloudBaseMSL) || jumped
+        ? targetBaseMSL
+        : THREE.MathUtils.lerp(this.cloudBaseMSL, targetBaseMSL, 1 - Math.exp(-0.08 * dt));
     const localBase = this.cloudBaseMSL - originAltitudeMSL;
     const deckTopMSL = cloudDeckTopMSL(weather, groundedMSL);
     const deckRadius = cloudFieldRadiusForAltitude(cameraAltitudeMSL, deckTopMSL);
@@ -705,12 +746,9 @@ export class CloudLayer {
       .multiplyScalar(THREE.MathUtils.lerp(0.95, 0.58, storminess) * (0.4 + 0.6 * dayFactor));
 
     const span = volumeRadius * 2;
-    const qualityCount = QUALITY[this.quality].count;
-    const detailFade = 1 - THREE.MathUtils.smoothstep(
-      cameraAltitudeMSL - deckTopMSL,
-      18_000,
-      48_000
-    );
+    const qualityCount = this.adaptiveVolumeCount;
+    const detailFade =
+      1 - THREE.MathUtils.smoothstep(cameraAltitudeMSL - deckTopMSL, 18_000, 48_000);
     for (let index = 0; index < this.volumes.length; index += 1) {
       const volume = this.volumes[index];
       let relativeX = volume.offset.x * fieldScale + this.drift.x - cameraPosition.x;
@@ -729,33 +767,31 @@ export class CloudLayer {
         cameraPosition.z + relativeZ
       );
 
-      const bandCoverage = volume.band === "low"
-        ? weather.lowCloudiness ?? weather.cloudiness
-        : volume.band === "mid"
-          ? weather.midCloudiness ?? weather.cloudiness * 0.45
-          : weather.highCloudiness ?? weather.cloudiness * 0.3;
-      const coverageFade = 1 - THREE.MathUtils.smoothstep(
-        volume.bandRank,
-        bandCoverage - 0.12,
-        bandCoverage
-      );
+      const bandCoverage =
+        volume.band === "low"
+          ? (weather.lowCloudiness ?? weather.cloudiness)
+          : volume.band === "mid"
+            ? (weather.midCloudiness ?? weather.cloudiness * 0.45)
+            : (weather.highCloudiness ?? weather.cloudiness * 0.3);
+      const coverageFade =
+        1 - THREE.MathUtils.smoothstep(volume.bandRank, bandCoverage - 0.12, bandCoverage);
       const edge = Math.max(Math.abs(relativeX), Math.abs(relativeZ)) / volumeRadius;
       const edgeFade = 1 - THREE.MathUtils.smoothstep(edge, 0.78, 1);
-      const opacity = coverageFade
-        * edgeFade
-        * detailFade
-        * THREE.MathUtils.lerp(0.62, 0.96, bandCoverage);
+      const opacity =
+        coverageFade * edgeFade * detailFade * THREE.MathUtils.lerp(0.62, 0.96, bandCoverage);
       volume.mesh.visible = index < qualityCount && opacity > 0.01;
       if (!volume.mesh.visible) continue;
 
       const uniforms = volume.material.uniforms;
       (uniforms.uCameraPosition.value as THREE.Vector3).copy(cameraPosition);
       this.localSunDirection.copy(sunDirection).applyQuaternion(volume.inverseRotation);
-      this.localSunDirection.set(
-        this.localSunDirection.x / volume.mesh.scale.x,
-        this.localSunDirection.y / volume.mesh.scale.y,
-        this.localSunDirection.z / volume.mesh.scale.z
-      ).normalize();
+      this.localSunDirection
+        .set(
+          this.localSunDirection.x / volume.mesh.scale.x,
+          this.localSunDirection.y / volume.mesh.scale.y,
+          this.localSunDirection.z / volume.mesh.scale.z
+        )
+        .normalize();
       (uniforms.uSunDirection.value as THREE.Vector3).copy(this.localSunDirection);
       (uniforms.uSunColor.value as THREE.Color).copy(this.litColor);
       (uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor);
@@ -766,18 +802,17 @@ export class CloudLayer {
         const optical = THREE.MathUtils.clamp(cloudState.opticalThickness / 30, 0, 1);
         uniforms.uThreshold.value -= optical * 0.035;
         uniforms.uExtinction.value *= THREE.MathUtils.lerp(0.85, 1.35, optical);
-        uniforms.uErosion.value = cloudState.phase === "ice"
-          ? 0.32
-          : cloudState.phase === "liquid"
-            ? 0.12
-            : 0.21;
+        uniforms.uErosion.value =
+          cloudState.phase === "ice" ? 0.32 : cloudState.phase === "liquid" ? 0.12 : 0.21;
       }
       // Convective air contorts the shape more, and each cloud in the field
       // gets its own warp so a scattered sky is not one form repeated. The
       // golden-ratio step keeps neighbouring instances visibly different
       // without any of them drifting far from the weather's own character.
-      uniforms.uWarp.value = THREE.MathUtils.lerp(0.11, 0.2, storminess)
-        * (0.82 + ((index * 0.61803398875) % 1) * 0.36);
+      uniforms.uWarp.value =
+        THREE.MathUtils.lerp(0.11, 0.2, storminess) *
+        (0.82 + ((index * 0.61803398875) % 1) * 0.36) *
+        this.microDetail;
       uniforms.uOpacity.value = opacity;
       uniforms.uFrame.value = this.frame + index * 17;
     }
@@ -816,18 +851,27 @@ export class CloudLayer {
     const mid = weather.midCloudiness ?? weather.cloudiness * 0.45;
     const high = weather.highCloudiness ?? weather.cloudiness * 0.3;
     const coverage = THREE.MathUtils.clamp(Math.max(weather.cloudiness, low, mid, high), 0, 1);
-    const cloudOpacity = aboveWeatherDeckOpacity(cameraAltitudeMSL, cloudTopMSL, coverage)
-      * THREE.MathUtils.lerp(0.46, 0.85, coverage);
+    const cloudOpacity =
+      aboveWeatherDeckOpacity(cameraAltitudeMSL, cloudTopMSL, coverage) *
+      THREE.MathUtils.lerp(0.46, 0.85, coverage);
     this.cloudDeck.visible = cloudOpacity > 0.008;
     if (this.cloudDeck.visible) {
-      this.cloudDeck.position.set(cameraPosition.x, cloudTopMSL - originAltitudeMSL, cameraPosition.z);
+      this.cloudDeck.position.set(
+        cameraPosition.x,
+        cloudTopMSL - originAltitudeMSL,
+        cameraPosition.z
+      );
       this.cloudDeck.scale.set(fieldRadius, fieldRadius, 1);
       this.cloudDeckMaterial.uniforms.uLowCoverage.value = low;
       this.cloudDeckMaterial.uniforms.uMidCoverage.value = mid;
       this.cloudDeckMaterial.uniforms.uHighCoverage.value = high;
       this.cloudDeckMaterial.uniforms.uOpacity.value = cloudOpacity;
       this.cloudDeckMaterial.uniforms.uScale.value = THREE.MathUtils.lerp(7.5, 12, high);
-      this.cloudDeckMaterial.uniforms.uSoftness.value = THREE.MathUtils.lerp(0.035, 0.075, coverage);
+      this.cloudDeckMaterial.uniforms.uSoftness.value = THREE.MathUtils.lerp(
+        0.035,
+        0.075,
+        coverage
+      );
       this.cloudDeckMaterial.uniforms.uRadius.value = fieldRadius;
       (this.cloudDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
       (this.cloudDeckMaterial.uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor);
@@ -842,14 +886,19 @@ export class CloudLayer {
       0,
       1
     );
-    const fogOpacity = aboveWeatherDeckOpacity(cameraAltitudeMSL, fogTopMSL, fogStrength)
-      * THREE.MathUtils.lerp(0.2, 0.52, fogStrength);
+    const fogOpacity =
+      aboveWeatherDeckOpacity(cameraAltitudeMSL, fogTopMSL, fogStrength) *
+      THREE.MathUtils.lerp(0.2, 0.52, fogStrength);
     this.fogDeck.visible = fogOpacity > 0.008;
     if (this.fogDeck.visible) {
       const fogRadius = cloudFieldRadiusForAltitude(cameraAltitudeMSL, fogTopMSL);
       this.fogDeck.position.set(cameraPosition.x, fogTopMSL - originAltitudeMSL, cameraPosition.z);
       this.fogDeck.scale.set(fogRadius, fogRadius, 1);
-      this.fogDeckMaterial.uniforms.uLowCoverage.value = THREE.MathUtils.lerp(0.62, 0.94, fogStrength);
+      this.fogDeckMaterial.uniforms.uLowCoverage.value = THREE.MathUtils.lerp(
+        0.62,
+        0.94,
+        fogStrength
+      );
       this.fogDeckMaterial.uniforms.uMidCoverage.value = 0;
       this.fogDeckMaterial.uniforms.uHighCoverage.value = 0;
       this.fogDeckMaterial.uniforms.uOpacity.value = fogOpacity;
@@ -857,7 +906,8 @@ export class CloudLayer {
       this.fogDeckMaterial.uniforms.uSoftness.value = 0.24;
       this.fogDeckMaterial.uniforms.uRadius.value = fogRadius;
       (this.fogDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
-      (this.fogDeckMaterial.uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor)
+      (this.fogDeckMaterial.uniforms.uShadowColor.value as THREE.Color)
+        .copy(this.shadowColor)
         .lerp(this.litColor, 0.55);
       (this.fogDeckMaterial.uniforms.uOffset.value as THREE.Vector2).set(
         longitude * 0.11 + this.drift.x / 64_000,

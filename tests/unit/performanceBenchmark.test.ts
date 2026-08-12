@@ -10,6 +10,8 @@ describe("performance benchmark capture", () => {
       return {
         frameMs,
         cpuMs: frameMs * 0.6,
+        cesiumGpuMs: frameMs * 0.8,
+        threeGpuMs: frameMs * 0.4,
         gpuMs: frameMs * 0.8,
         drawCalls: 100,
         triangles: 20_000,
@@ -34,5 +36,8 @@ describe("performance benchmark capture", () => {
     expect(result.maxFrameMs).toBe(24);
     expect(result.drawCalls).toBe(100);
     expect(result.medianJsHeapBytes).toBe(100_000_000);
+    expect(result.gpuTimingModel).toBe("concurrent-context-max");
+    expect(result.cesiumGpuMedianMs).toBe(6.4);
+    expect(result.threeGpuMedianMs).toBe(3.2);
   });
 });

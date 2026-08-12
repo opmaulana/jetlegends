@@ -4,6 +4,9 @@ import type { QualityPreset } from "./store";
 export interface PerformanceBenchmarkFrame {
   frameMs: number;
   cpuMs: number;
+  cesiumGpuMs?: number | null;
+  threeGpuMs?: number | null;
+  /** Max of independent context timers; not a serial sum or wall GPU time. */
   gpuMs: number | null;
   drawCalls: number;
   triangles: number;
@@ -53,6 +56,11 @@ export interface PerformanceBenchmarkResult {
   cpuP95Ms: number;
   gpuMedianMs: number | null;
   gpuP95Ms: number | null;
+  cesiumGpuMedianMs: number | null;
+  cesiumGpuP95Ms: number | null;
+  threeGpuMedianMs: number | null;
+  threeGpuP95Ms: number | null;
+  gpuTimingModel: "concurrent-context-max";
   drawCalls: number;
   triangles: number;
   roadVertices: number;
@@ -111,6 +119,12 @@ export function summarizePerformanceBenchmark(
   const gpuTimes = frames
     .map((frame) => frame.gpuMs)
     .filter((value): value is number => value !== null && value > 0);
+  const cesiumGpuTimes = frames
+    .map((frame) => frame.cesiumGpuMs)
+    .filter((value): value is number => value != null && value > 0);
+  const threeGpuTimes = frames
+    .map((frame) => frame.threeGpuMs)
+    .filter((value): value is number => value != null && value > 0);
   const fpsForFrame = (frameMs: number) => (frameMs > 0 ? 1000 / frameMs : 0);
   const budgets = frames.map((frame) => frame.frameBudget.budget);
   const heapBytes = frames
@@ -131,11 +145,18 @@ export function summarizePerformanceBenchmark(
     p95FrameMs: percentile(frameTimes, 0.95),
     p99FrameMs: percentile(frameTimes, 0.99),
     maxFrameMs: Math.max(0, ...frameTimes),
-    longFrames: frameTimes.filter((value) => value > Math.max(20, (last?.targetFrameMs ?? 16.67) * 2)).length,
+    longFrames: frameTimes.filter(
+      (value) => value > Math.max(20, (last?.targetFrameMs ?? 16.67) * 2)
+    ).length,
     cpuMedianMs: percentile(cpuTimes, 0.5),
     cpuP95Ms: percentile(cpuTimes, 0.95),
     gpuMedianMs: gpuTimes.length ? percentile(gpuTimes, 0.5) : null,
     gpuP95Ms: gpuTimes.length ? percentile(gpuTimes, 0.95) : null,
+    cesiumGpuMedianMs: cesiumGpuTimes.length ? percentile(cesiumGpuTimes, 0.5) : null,
+    cesiumGpuP95Ms: cesiumGpuTimes.length ? percentile(cesiumGpuTimes, 0.95) : null,
+    threeGpuMedianMs: threeGpuTimes.length ? percentile(threeGpuTimes, 0.5) : null,
+    threeGpuP95Ms: threeGpuTimes.length ? percentile(threeGpuTimes, 0.95) : null,
+    gpuTimingModel: "concurrent-context-max",
     drawCalls: Math.round(average(frames.map((frame) => frame.drawCalls))),
     triangles: Math.round(average(frames.map((frame) => frame.triangles))),
     roadVertices: Math.round(average(frames.map((frame) => frame.roadVertices))),
@@ -167,9 +188,7 @@ export function summarizePerformanceBenchmark(
     averageCityClusterDensity: average(budgets.map((budget) => budget.cityClusterDensity)),
     averageTerrainSse: average(frames.map((frame) => frame.terrainSse)),
     averageOsmBuildingSse: average(frames.map((frame) => frame.osmBuildingSse)),
-    proceduralBuildings: Math.round(
-      average(frames.map((frame) => frame.proceduralBuildings))
-    ),
+    proceduralBuildings: Math.round(average(frames.map((frame) => frame.proceduralBuildings))),
     irregularBuildings: Math.round(average(frames.map((frame) => frame.irregularBuildings))),
     premiumMatchedIdentities: Math.round(
       average(frames.map((frame) => frame.premiumMatchedIdentities))

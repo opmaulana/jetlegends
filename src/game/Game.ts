@@ -30,7 +30,10 @@ import {
 import { configuredNwpProvider } from "../world/weather/NwpProvider";
 import { CloudObservationField } from "../world/weather/CloudObservationField";
 import { CloudStateField, type CloudStateSample } from "../world/weather/CloudStateField";
-import { deriveIcingEnvironment, type IcingEnvironmentState } from "../world/weather/IcingEnvironmentState";
+import {
+  deriveIcingEnvironment,
+  type IcingEnvironmentState
+} from "../world/weather/IcingEnvironmentState";
 import { WakeVortexField } from "../aircraft/WakeVortexField";
 import { getPlanetaryState } from "../world/PlanetaryState";
 import { CachedCloudObservationProvider } from "../world/weather/CachedCloudObservationProvider";
@@ -74,7 +77,7 @@ import { FloatingOrigin, rebaseRenderPosition, renderFrameRotation } from "./Flo
 import { GameLoop } from "./GameLoop";
 import { InputManager } from "./InputManager";
 import { PerformanceManager } from "./PerformanceManager";
-import { FrameBudgetGovernor } from "./AdaptiveQuality";
+import { concurrentGpuPressureMs, FrameBudgetGovernor } from "./AdaptiveQuality";
 import { Renderer } from "./Renderer";
 import { RenderPipeline } from "./RenderPipeline";
 import { WebGlGpuTimer } from "./WebGlGpuTimer";
@@ -300,6 +303,11 @@ export class Game {
   private readonly rain = new RainSystem();
   private readonly contrails = new ContrailSystem();
   private readonly wakeVortices = new WakeVortexField();
+  private readonly aeroWind = new THREE.Vector3();
+  private readonly wakeFlow = new THREE.Vector3();
+  private readonly trafficWakePosition = new THREE.Vector3();
+  private readonly trafficWakeOrientation = new THREE.Quaternion();
+  private readonly trafficWakeEuler = new THREE.Euler(0, 0, 0, "YXZ");
   private icingEnvironment: IcingEnvironmentState = deriveIcingEnvironment({
     temperatureKelvin: 288.15,
     relativeHumidity: 0.5,
@@ -574,10 +582,11 @@ export class Game {
           flow: this.atmosphericState.flowSource,
           icing: this.icingEnvironment,
           wakeVortices: this.wakeVortices.activeCount,
-          satelliteProvider: this.satelliteProviders.select(
-            this.origin.currentObserverGeodetic.latitude,
-            this.origin.currentObserverGeodetic.longitude
-          )?.id ?? "none",
+          satelliteProvider:
+            this.satelliteProviders.select(
+              this.origin.currentObserverGeodetic.latitude,
+              this.origin.currentObserverGeodetic.longitude
+            )?.id ?? "none",
           debugMode: this.planetaryDebug.mode
         })
       };
@@ -622,6 +631,7 @@ export class Game {
     this.airport = new AirportBuilder(this.chooseAirportSite(), !this.usesCesium);
 
     this.sceneManager.scene.add(this.world.build());
+    this.sceneManager.scene.add(this.world.overlayGroup);
     // Fill the terrain ring before the first frame rather than streaming it in.
     this.world.primeAround(this.airport.site.x, this.airport.site.z);
     this.sceneManager.scene.add(this.airport.group);
@@ -1067,7 +1077,9 @@ export class Game {
         .then((column) => {
           if (!this.disposed && column) this.atmosphericFlow.installColumn(column);
         })
-        .catch((error) => console.warn("NWP column unavailable; using surface weather flow.", error));
+        .catch((error) =>
+          console.warn("NWP column unavailable; using surface weather flow.", error)
+        );
     }
   }
 
@@ -1936,10 +1948,12 @@ export class Game {
     capture.frames.push({
       frameMs,
       cpuMs,
-      gpuMs:
-        this.cesiumGpuTimer || this.threeGpuTimer
-          ? (this.cesiumGpuTimer?.milliseconds ?? 0) + (this.threeGpuTimer?.milliseconds ?? 0)
-          : null,
+      cesiumGpuMs: this.cesiumGpuTimer?.milliseconds ?? null,
+      threeGpuMs: this.threeGpuTimer?.milliseconds ?? null,
+      gpuMs: concurrentGpuPressureMs(
+        this.cesiumGpuTimer?.milliseconds,
+        this.threeGpuTimer?.milliseconds
+      ),
       drawCalls: this.renderer.renderer.info.render.calls + (civilization?.cesiumCommands ?? 0),
       triangles:
         this.renderer.renderer.info.render.triangles + (civilization?.cesiumTriangles ?? 0),
@@ -2357,14 +2371,24 @@ export class Game {
       ? this.frameGovernor.update({
           frameMs: rawDt * 1000,
           cpuMs: this.frameCpuEmaMs,
-          gpuMs:
-            this.cesiumGpuTimer || this.threeGpuTimer
-              ? (this.cesiumGpuTimer?.milliseconds ?? 0) + (this.threeGpuTimer?.milliseconds ?? 0)
-              : null,
+          gpuMs: concurrentGpuPressureMs(
+            this.cesiumGpuTimer?.milliseconds,
+            this.threeGpuTimer?.milliseconds
+          ),
           streamingQueue:
             (civilizationQueue?.roadTilesPending ?? 0) +
             (civilizationQueue?.buildingTilesPending ?? 0) +
-            (civilizationQueue?.buildingChunksPending ?? 0)
+            (civilizationQueue?.buildingChunksPending ?? 0),
+          memoryPressure: (() => {
+            const memory = (
+              performance as Performance & {
+                memory?: { usedJSHeapSize?: number; jsHeapSizeLimit?: number };
+              }
+            ).memory;
+            return memory?.usedJSHeapSize && memory.jsHeapSizeLimit
+              ? memory.usedJSHeapSize / memory.jsHeapSizeLimit
+              : 0;
+          })()
         })
       : this.frameGovernor.state.budget;
     if (active && this.renderer.setRenderScale(renderBudget.resolutionScale)) {
@@ -2653,34 +2677,37 @@ export class Game {
     // One sampled 3D flow for physics and effects. The flight model subtracts
     // this vector exactly once to obtain air-relative velocity.
     this.wind.copy(this.atmosphericState.wind).multiplyScalar(flightWindScale);
+    const airframe = airframeFor(this.player.spec);
+    const wakeEncounter = this.wakeVortices.sampleEncounter(
+      this.player.position,
+      airframe.span,
+      "player"
+    );
+    this.wakeFlow.set(0, wakeEncounter.verticalVelocityMetersPerSecond, 0);
+    this.aeroWind.copy(this.wind).add(this.wakeFlow);
 
     // Ground height is a *planetary* query now: render-local → geodetic →
     // provider elevation → back to render-local Y. The old flat getTerrainHeight
     // took raw XZ, which only had meaning in the abandoned flat world.
     let ground = this.groundElevationBelowAircraft();
     const playerGeoBefore = this.origin.renderLocalToGeodetic(this.player.position);
-    this.player.update(
-      input,
-      config,
-      this.wind,
-      ground,
-      dt,
-      playerGeoBefore.altitude,
-      {
-        windWorld: this.wind,
-        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
-        pressurePascals: this.atmosphericState.pressurePascals,
-        temperatureKelvin: this.atmosphericState.temperatureKelvin,
-        speedOfSoundMetersPerSecond: Math.sqrt(
-          1.4 * 287.05 * this.atmosphericState.temperatureKelvin
-        ),
-        relativeHumidity: this.atmosphericState.humidity,
-        turbulence: this.atmosphericState.turbulence,
-        precipitation: this.atmosphericState.precipitation,
-        icingRisk: this.atmosphericState.icingRisk,
-        source: "atmospheric-flow"
-      }
-    );
+    this.player.update(input, config, this.aeroWind, ground, dt, playerGeoBefore.altitude, {
+      windWorld: this.aeroWind,
+      wakeInducedFlowWorld: this.wakeFlow,
+      wakeRollRateRadiansPerSecond: wakeEncounter.rollRateRadiansPerSecond,
+      wakeStrength: wakeEncounter.strength,
+      densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+      pressurePascals: this.atmosphericState.pressurePascals,
+      temperatureKelvin: this.atmosphericState.temperatureKelvin,
+      speedOfSoundMetersPerSecond: Math.sqrt(
+        1.4 * 287.05 * this.atmosphericState.temperatureKelvin
+      ),
+      relativeHumidity: this.atmosphericState.humidity,
+      turbulence: this.atmosphericState.turbulence,
+      precipitation: this.atmosphericState.precipitation,
+      icingRisk: this.atmosphericState.icingRisk,
+      source: "atmospheric-flow"
+    });
     if (this.origin.setObserverRenderLocal(this.player.position)) {
       // The old value was a Y coordinate in the previous tangent frame. Using
       // it after a rebase corrupts AGL and camera clearance for one frame,
@@ -2821,7 +2848,6 @@ export class Game {
 
     this.updateCrash(dt);
     this.fire.update(dt);
-    const airframe = airframeFor(this.player.spec);
     this.wakeVortices.emit(
       {
         id: "player",
@@ -2837,25 +2863,27 @@ export class Game {
       this.player.orientation,
       dt
     );
-    this.wakeVortices.update(dt, this.wind, this.atmosphericState.turbulence);
-    this.contrails.update(
+    this.wakeVortices.update(
       dt,
-      this.player,
-      this.altitudeState.altitudeAGL,
       this.wind,
-      {
-        windWorld: this.wind,
-        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
-        pressurePascals: this.atmosphericState.pressurePascals,
-        temperatureKelvin: this.atmosphericState.temperatureKelvin,
-        speedOfSoundMetersPerSecond: Math.sqrt(1.4 * 287.05 * this.atmosphericState.temperatureKelvin),
-        relativeHumidity: this.atmosphericState.humidity,
-        turbulence: this.atmosphericState.turbulence,
-        precipitation: this.atmosphericState.precipitation,
-        icingRisk: this.atmosphericState.icingRisk,
-        source: "atmospheric-flow"
-      }
+      this.atmosphericState.turbulence,
+      0,
+      this.frameGovernor.state.budget.wakeVortexCount
     );
+    this.contrails.update(dt, this.player, this.altitudeState.altitudeAGL, this.wind, {
+      windWorld: this.wind,
+      densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+      pressurePascals: this.atmosphericState.pressurePascals,
+      temperatureKelvin: this.atmosphericState.temperatureKelvin,
+      speedOfSoundMetersPerSecond: Math.sqrt(
+        1.4 * 287.05 * this.atmosphericState.temperatureKelvin
+      ),
+      relativeHumidity: this.atmosphericState.humidity,
+      turbulence: this.atmosphericState.turbulence,
+      precipitation: this.atmosphericState.precipitation,
+      icingRisk: this.atmosphericState.icingRisk,
+      source: "atmospheric-flow"
+    });
     this.updateTraffic(dt);
     this.updateExhaust(dt);
     this.updateSonicBoom(dt, controls.shockwaveTrigger && !zenActive, zenActive);
@@ -2908,6 +2936,48 @@ export class Game {
     // anything whose model has not finished loading, falls through to the
     // instanced impostor layer — one draw call for the whole distant sky.
     const nearby = this.traffic.collect(this.trafficViews);
+    const wakeCandidates = nearby
+      .filter((entity) => !entity.suppressed && !entity.onGround && entity.confidence > 0.35)
+      .sort((left, right) => right.groundSpeedMps - left.groundSpeedMps)
+      .slice(0, this.frameGovernor.state.budget.trafficWakeCount);
+    for (const entity of wakeCandidates) {
+      project(
+        {
+          latitude: entity.latitudeDeg,
+          longitude: entity.longitudeDeg,
+          altitude: entity.altitudeMeters
+        },
+        this.trafficWakePosition
+      );
+      const category = this.trafficMetadata.resolve(entity.id).category;
+      const dimensions =
+        category === "boeing"
+          ? { span: 60, mass: 250_000 }
+          : category === "airbus"
+            ? { span: 36, mass: 72_000 }
+            : { span: 18, mass: 8_000 };
+      this.trafficWakeEuler.set(
+        -entity.pitchRad,
+        THREE.MathUtils.degToRad(entity.headingDeg),
+        -entity.bankRad
+      );
+      this.trafficWakeOrientation.setFromEuler(this.trafficWakeEuler);
+      this.wakeVortices.emit(
+        {
+          id: `traffic:${entity.id}`,
+          position: this.trafficWakePosition,
+          spanMeters: dimensions.span,
+          massKilograms: dimensions.mass,
+          airspeedMetersPerSecond: Math.max(0, entity.groundSpeedMps),
+          densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+          loadFactor: 1,
+          wind: this.wind,
+          turbulence: this.atmosphericState.turbulence
+        },
+        this.trafficWakeOrientation,
+        dt
+      );
+    }
     this.trafficAircraft.update(
       nearby,
       project,
@@ -3165,6 +3235,9 @@ export class Game {
         threeDrawingBufferHeight: this.renderer.renderer.domElement.height,
         cesiumDrawingBufferWidth: this.cesium?.viewer.canvas.width ?? 0,
         cesiumDrawingBufferHeight: this.cesium?.viewer.canvas.height ?? 0,
+        cloudRaymarchSteps: this.clouds.telemetry.raymarchSteps,
+        cloudVisibleVolumes: this.clouds.telemetry.visibleVolumes,
+        cloudResolutionScale: this.clouds.telemetry.resolutionScale,
         frameBudget: this.frameGovernor.state
       },
       plumeLength: this.exhaust.plumeLength,
@@ -3323,12 +3396,24 @@ export class Game {
     if (this.terrainFlowRefreshTimer <= 0) {
       this.terrainFlowRefreshTimer = 1;
       const latitudeStep = 250 / 111_132;
-      const longitudeStep = 250 /
-        (111_320 * Math.max(0.05, Math.cos(observer.latitude * Math.PI / 180)));
-      const west = this.world.rawGroundElevationAt(observer.latitude, observer.longitude - longitudeStep);
-      const east = this.world.rawGroundElevationAt(observer.latitude, observer.longitude + longitudeStep);
-      const south = this.world.rawGroundElevationAt(observer.latitude - latitudeStep, observer.longitude);
-      const north = this.world.rawGroundElevationAt(observer.latitude + latitudeStep, observer.longitude);
+      const longitudeStep =
+        250 / (111_320 * Math.max(0.05, Math.cos((observer.latitude * Math.PI) / 180)));
+      const west = this.world.rawGroundElevationAt(
+        observer.latitude,
+        observer.longitude - longitudeStep
+      );
+      const east = this.world.rawGroundElevationAt(
+        observer.latitude,
+        observer.longitude + longitudeStep
+      );
+      const south = this.world.rawGroundElevationAt(
+        observer.latitude - latitudeStep,
+        observer.longitude
+      );
+      const north = this.world.rawGroundElevationAt(
+        observer.latitude + latitudeStep,
+        observer.longitude
+      );
       const character = this.planetaryState.regionalCharacter.sampleAt(
         observer.latitude,
         observer.longitude
@@ -3390,6 +3475,7 @@ export class Game {
     const cameraPosition = this.sceneManager.camera.position;
 
     this.clouds.setFog(fog.color, fog.density);
+    this.clouds.setRenderBudget(this.frameGovernor.state.budget);
     this.clouds.update(
       dt,
       this.weather.current,

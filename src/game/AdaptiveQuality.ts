@@ -1,7 +1,7 @@
 import { DEFAULT_TARGET_FPS } from "../utils/constants";
 
 export type FrameRateTarget = "auto" | 60 | 90 | 120 | 144 | "unlimited";
-export type FrameBottleneck = "cpu" | "gpu" | "streaming" | "balanced" | "unknown";
+export type FrameBottleneck = "cpu" | "gpu" | "streaming" | "memory" | "balanced" | "unknown";
 
 type VisualQuality = "low" | "medium" | "high" | "ultra";
 
@@ -84,8 +84,26 @@ export interface FrameBudgetState {
 export interface FrameBudgetSample {
   frameMs: number;
   cpuMs?: number;
+  /**
+   * Conservative wall-pressure proxy. When Cesium and Three use different
+   * contexts this must be the slower context, never their sum: the browser may
+   * overlap both command streams and the timer queries do not establish a
+   * serial GPU timeline.
+   */
   gpuMs?: number | null;
   streamingQueue?: number;
+  memoryPressure?: number;
+}
+
+/** Convert independent WebGL timers into an honest bottleneck estimate. */
+export function concurrentGpuPressureMs(
+  cesiumMs: number | null | undefined,
+  threeMs: number | null | undefined
+): number | null {
+  const values = [cesiumMs, threeMs].filter(
+    (value): value is number => value != null && Number.isFinite(value) && value >= 0
+  );
+  return values.length ? Math.max(...values) : null;
 }
 
 export interface FrameGovernorDebugOverride {
@@ -103,9 +121,9 @@ const UNSUSTAINABLE_EVIDENCE_SECONDS = 2;
 
 const QUALITY_FLOORS: Record<VisualQuality, number> = {
   low: 0.55,
-  medium: 0.6,
-  high: 0.65,
-  ultra: 0.72
+  medium: 0.57,
+  high: 0.58,
+  ultra: 0.6
 };
 
 export function frameBudgetMs(targetFps: number): number {
@@ -144,6 +162,10 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+function stagedPressure(pressure: number, start: number, end: number): number {
+  return clamp01((pressure - start) / Math.max(0.001, end - start));
+}
+
 function budgetFor(
   quality: VisualQuality,
   qualityPressure: number,
@@ -151,11 +173,20 @@ function budgetFor(
 ): CivilizationRenderBudget {
   const pressure = clamp01(qualityPressure);
   const floor = QUALITY_FLOORS[quality];
-  const gpuPressure =
-    pressure * (bottleneck === "gpu" ? 1 : bottleneck === "balanced" ? 0.78 : 0.38);
+  const gpuPressure = pressure * (bottleneck === "gpu" || bottleneck === "balanced" ? 1 : 0.38);
+  // Fragment/detail work is shed first. Main resolution is the final lever,
+  // but it still has to reach its floor once a proven GPU/balanced overload
+  // reaches the upper governor bands. Independent GPU timers corrected the
+  // attribution model; they must not accidentally weaken the controller.
+  const resolutionPressure =
+    bottleneck === "gpu" || bottleneck === "balanced"
+      ? stagedPressure(pressure, 0.22, 0.82)
+      : stagedPressure(gpuPressure, 0.72, 1);
+  const cloudMicroPressure = stagedPressure(gpuPressure, 0, 0.42);
+  const reflectionPressure = stagedPressure(gpuPressure, 0.08, 0.58);
   const cpuPressure =
     pressure *
-    (bottleneck === "cpu" || bottleneck === "streaming"
+    (bottleneck === "cpu" || bottleneck === "streaming" || bottleneck === "memory"
       ? 1
       : bottleneck === "balanced"
         ? 0.82
@@ -163,11 +194,11 @@ function budgetFor(
   const detail = 1 - cpuPressure;
   return {
     qualityPressure: pressure,
-    resolutionScale: 1 - gpuPressure * (1 - floor),
+    resolutionScale: 1 - resolutionPressure * (1 - floor),
     // Cesium owns the full-screen terrain/imagery/premium-building pass and is
     // the dominant Retina fill cost. Let that world buffer move farther than
     // the transparent Three aircraft/HUD layer under proven GPU pressure.
-    cesiumResolutionScale: 1 - gpuPressure * (1 - Math.max(0.56, floor - 0.08)),
+    cesiumResolutionScale: 1 - resolutionPressure * (1 - Math.max(0.52, floor - 0.06)),
     terrainSseMultiplier: 1 + gpuPressure * 0.8,
     premiumBuildingSseMultiplier: 1 + Math.max(cpuPressure, gpuPressure) * 1.5,
     roadDetail: 0.35 + detail * 0.65,
@@ -214,13 +245,13 @@ function budgetFor(
     riverGeometryRadius: 18_000 + detail * 82_000,
     oceanSurfaceRadius: 48_000 + detail * 44_000,
     oceanWaveComplexity: 0.25 + detail * 0.75,
-    oceanReflectionQuality: 0.12 + (1 - gpuPressure) * 0.88,
+    oceanReflectionQuality: 0.12 + (1 - reflectionPressure) * 0.88,
     regionalCharacterDetail: 0.35 + detail * 0.65,
     weatherObservationRadius: 240_000,
     cloudMacroQuality: 1,
-    cloudMesoQuality: 0.3 + detail * 0.7,
-    cloudRaymarchSteps: Math.round(20 + (1 - gpuPressure) * 52),
-    cloudShadowQuality: 0.15 + (1 - gpuPressure) * 0.85,
+    cloudMesoQuality: 0.3 + (1 - cloudMicroPressure) * 0.7,
+    cloudRaymarchSteps: Math.round(16 + (1 - cloudMicroPressure) * 56),
+    cloudShadowQuality: 0.15 + (1 - cloudMicroPressure) * 0.85,
     atmosphericFlowRadius: 160_000,
     terrainFlowRadius: 8_000 + detail * 34_000,
     terrainFlowResolution: 0.25 + detail * 0.75,
@@ -327,7 +358,13 @@ export class FrameBudgetGovernor {
     const pressure = effectiveTarget === "unlimited" ? 0 : this.shortAverageMs / targetMs;
     const gpuMs = sample.gpuMs ?? null;
     const cpuMs = Math.max(0, sample.cpuMs ?? 0);
-    const bottleneck = this.classifyBottleneck(cpuMs, gpuMs, sample.streamingQueue ?? 0, targetMs);
+    const bottleneck = this.classifyBottleneck(
+      cpuMs,
+      gpuMs,
+      sample.streamingQueue ?? 0,
+      sample.memoryPressure ?? 0,
+      targetMs
+    );
 
     if (this.debugOverride.disabled) this.qualityPressure = 0;
     else if (this.debugOverride.forcePressure != null)
@@ -417,10 +454,14 @@ export class FrameBudgetGovernor {
     cpuMs: number,
     gpuMs: number | null,
     streamingQueue: number,
+    memoryPressure: number,
     targetMs: number
   ): FrameBottleneck {
     if (streamingQueue > 8 && cpuMs > targetMs * 0.7) return "streaming";
-    if (gpuMs === null || gpuMs <= 0) return cpuMs > targetMs ? "cpu" : "unknown";
+    if (gpuMs === null || gpuMs <= 0) {
+      if (memoryPressure >= 0.88) return "memory";
+      return cpuMs > targetMs ? "cpu" : "unknown";
+    }
     const cpuHeavy = cpuMs > targetMs * 0.75;
     const gpuHeavy = gpuMs > targetMs * 0.75;
     if (
@@ -430,7 +471,10 @@ export class FrameBudgetGovernor {
     ) {
       return "balanced";
     }
-    return gpuMs > cpuMs * 1.2 ? "gpu" : cpuMs > gpuMs * 1.2 ? "cpu" : "balanced";
+    if (gpuMs > cpuMs * 1.2) return "gpu";
+    if (cpuMs > gpuMs * 1.2) return memoryPressure >= 0.88 ? "memory" : "cpu";
+    if (gpuHeavy) return "balanced";
+    return memoryPressure >= 0.88 ? "memory" : "balanced";
   }
 
   private createState(

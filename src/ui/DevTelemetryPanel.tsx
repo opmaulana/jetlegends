@@ -330,8 +330,12 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.renderProfile.frameCpuMs.toFixed(1)} / ${telemetry.renderProfile.cesiumCpuMs.toFixed(1)} / ${telemetry.renderProfile.threeCpuMs.toFixed(1)} ms`}
                 />
                 <Row
-                  label="GPU Cesium / Three"
+                  label="GPU contexts Cesium / Three"
                   value={`${telemetry.renderProfile.cesiumGpuMs?.toFixed(1) ?? "n/a"} / ${telemetry.renderProfile.threeGpuMs?.toFixed(1) ?? "n/a"} ms`}
+                />
+                <Row
+                  label="GPU pressure estimate"
+                  value={`${telemetry.renderProfile.frameBudget.gpuFrameMs?.toFixed(1) ?? "n/a"} ms · concurrent max, not summed`}
                 />
                 <Row
                   label="resolution Cesium / Three"
@@ -374,11 +378,19 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={telemetry.renderProfile.frameBudget.budget.maxGpuUploadsPerFrame.toString()}
                 />
                 <Row
+                  label="cloud steps / volumes / scale"
+                  value={`${telemetry.renderProfile.cloudRaymarchSteps} / ${telemetry.renderProfile.cloudVisibleVolumes} / ${telemetry.renderProfile.cloudResolutionScale.toFixed(2)}×`}
+                />
+                <Row
                   label="terrain / OSM SSE"
                   value={`${telemetry.renderProfile.terrainSse.toFixed(1)} / ${telemetry.renderProfile.osmBuildingSse.toFixed(1)}`}
                 />
                 <Row label="semantic world" value={`OVERTURE ${telemetry.civilization.release}`} />
                 <Row label="semantic manifest" value={telemetry.civilization.manifestUrl} />
+                <Row
+                  label="hydrology river / lake"
+                  value={`${telemetry.civilization.hydroRiverTiles} tiles · ${telemetry.civilization.hydroRiverReaches} reaches / ${telemetry.civilization.hydroLakeTiles} tiles · ${telemetry.civilization.hydroLakes} lakes`}
+                />
                 <Row
                   label="semantic stream camera"
                   value={`${telemetry.civilization.streamLatitude.toFixed(5)} ${telemetry.civilization.streamLongitude.toFixed(5)}`}
