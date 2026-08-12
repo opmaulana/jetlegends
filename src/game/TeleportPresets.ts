@@ -16,9 +16,11 @@ export const TELEPORT_PRESETS: TeleportPreset[] = [
   },
   {
     id: "nyc",
-    name: "Midtown Manhattan (New York)",
+    name: "Lower Manhattan (New York)",
     description: "Semantic civilization and metropolitan LOD acceptance corridor",
-    coord: { latitude: 40.7527, longitude: -73.9772, altitude: 11_846 }
+    // Centred on the checked-in RoadGraph/building QA extract so browser
+    // descent captures exercise the semantic renderers, not just nearby tiles.
+    coord: { latitude: 40.713, longitude: -74.006, altitude: 11_846 }
   },
   {
     id: "everest",

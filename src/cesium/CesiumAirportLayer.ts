@@ -18,6 +18,7 @@ import type { AirportElevationFix, RunwayElevationFix } from "./CesiumRunwayElev
 
 export const RUNWAY_SURFACE_LIGHT_OFFSET_METERS = 0.08;
 export const APPROACH_LIGHT_SUPPORT_HEIGHT_METERS = 0.35;
+export const AIRPORT_LIGHT_MAX_GROUND_MPP = 180;
 
 export type AirportLightKind =
   | "edge"
@@ -26,6 +27,20 @@ export type AirportLightKind =
   | "runway-end"
   | "approach"
   | "beacon";
+
+export type AirportLightCounts = Record<AirportLightKind, number>;
+
+export interface AirportLightTelemetry {
+  activeAirport: string | null;
+  activeRunways: readonly string[];
+  forcedVisible: boolean;
+  groundMetresPerPixel: number;
+  detailRadiusMeters: number;
+  generated: AirportLightCounts;
+  visible: AirportLightCounts;
+  generatedTotal: number;
+  visibleTotal: number;
+}
 
 export interface AirportLightProfile {
   kind: AirportLightKind;
@@ -36,12 +51,48 @@ export interface AirportLightProfile {
 }
 
 export const AIRPORT_LIGHT_PROFILES: Readonly<Record<AirportLightKind, AirportLightProfile>> = {
-  edge: { kind: "edge", color: Color.fromBytes(236, 244, 242), pixelSize: 2.2, nearScale: 0.9, farScale: 0.55 },
-  centerline: { kind: "centerline", color: Color.fromBytes(225, 238, 235), pixelSize: 1.45, nearScale: 0.85, farScale: 0.5 },
-  threshold: { kind: "threshold", color: Color.fromBytes(0, 255, 74), pixelSize: 2.9, nearScale: 1, farScale: 0.72 },
-  "runway-end": { kind: "runway-end", color: Color.fromBytes(255, 18, 20), pixelSize: 3, nearScale: 1, farScale: 0.74 },
-  approach: { kind: "approach", color: Color.fromBytes(240, 248, 245), pixelSize: 1.9, nearScale: 0.9, farScale: 0.58 },
-  beacon: { kind: "beacon", color: Color.fromBytes(40, 255, 100), pixelSize: 3.5, nearScale: 1.05, farScale: 0.7 }
+  edge: {
+    kind: "edge",
+    color: Color.fromBytes(236, 244, 242),
+    pixelSize: 2.2,
+    nearScale: 0.9,
+    farScale: 0.55
+  },
+  centerline: {
+    kind: "centerline",
+    color: Color.fromBytes(225, 238, 235),
+    pixelSize: 1.45,
+    nearScale: 0.85,
+    farScale: 0.5
+  },
+  threshold: {
+    kind: "threshold",
+    color: Color.fromBytes(0, 255, 74),
+    pixelSize: 2.9,
+    nearScale: 1,
+    farScale: 0.72
+  },
+  "runway-end": {
+    kind: "runway-end",
+    color: Color.fromBytes(255, 18, 20),
+    pixelSize: 3,
+    nearScale: 1,
+    farScale: 0.74
+  },
+  approach: {
+    kind: "approach",
+    color: Color.fromBytes(240, 248, 245),
+    pixelSize: 1.9,
+    nearScale: 0.9,
+    farScale: 0.58
+  },
+  beacon: {
+    kind: "beacon",
+    color: Color.fromBytes(40, 255, 100),
+    pixelSize: 3.5,
+    nearScale: 1.05,
+    farScale: 0.7
+  }
 };
 
 export interface RunwayFixtureAnchor {
@@ -107,9 +158,13 @@ export class CesiumAirportLayer {
   private lightVisibility = true;
   private lightDetailRadius = 90_000;
   private atmosphericScatter = 0;
+  private groundMetresPerPixel = Number.POSITIVE_INFINITY;
   private lastLatitude = Number.NaN;
   private lastLongitude = Number.NaN;
   private maximumSurfaceFixtureDelta = 0;
+  private readonly forceLightVisibility =
+    import.meta.env.DEV &&
+    new URLSearchParams(window.location.search).get("forceAirportLightsVisible") === "1";
 
   constructor(private readonly viewer: Viewer) {}
 
@@ -223,10 +278,16 @@ export class CesiumAirportLayer {
     this.lastLongitude = Number.NaN;
   }
 
-  setNightState(nightFactor: number, detailRadius = 90_000, atmosphericScatter = 0): void {
+  setNightState(
+    nightFactor: number,
+    detailRadius = 90_000,
+    atmosphericScatter = 0,
+    groundMetresPerPixel = Number.POSITIVE_INFINITY
+  ): void {
     this.nightFactor = Math.max(0, Math.min(1, nightFactor));
     this.lightDetailRadius = Math.max(10_000, detailRadius);
     this.atmosphericScatter = Math.max(0, Math.min(1, atmosphericScatter));
+    this.groundMetresPerPixel = Math.max(0, groundMetresPerPixel);
     for (const lights of this.lightCollections.values()) this.updateLightCollection(lights);
   }
 
@@ -239,6 +300,37 @@ export class CesiumAirportLayer {
     let count = 0;
     for (const lights of this.lightCollections.values()) count += lights.length;
     return count;
+  }
+
+  get telemetry(): AirportLightTelemetry {
+    const generated = emptyAirportLightCounts();
+    const visible = emptyAirportLightCounts();
+    const collections = this.focusAirport
+      ? [this.lightCollections.get(this.focusAirport.id)].filter(
+          (collection): collection is PointPrimitiveCollection => collection !== undefined
+        )
+      : [...this.lightCollections.values()];
+    for (const collection of collections) {
+      for (let index = 0; index < collection.length; index += 1) {
+        const point = collection.get(index);
+        const kind = point.id as AirportLightKind | undefined;
+        if (!kind || !(kind in generated)) continue;
+        generated[kind] += 1;
+        if (collection.show && point.show && this.pointVisible(point.position)) visible[kind] += 1;
+      }
+    }
+    return {
+      activeAirport: this.focusAirport?.id ?? null,
+      activeRunways:
+        this.focusAirport?.runways.filter(validRunway).map((runway) => runway.id) ?? [],
+      forcedVisible: this.forceLightVisibility,
+      groundMetresPerPixel: this.groundMetresPerPixel,
+      detailRadiusMeters: this.lightDetailRadius,
+      generated,
+      visible,
+      generatedTotal: Object.values(generated).reduce((sum, count) => sum + count, 0),
+      visibleTotal: Object.values(visible).reduce((sum, count) => sum + count, 0)
+    };
   }
 
   get surfaceFixtureMaxDeltaMeters(): number {
@@ -272,9 +364,8 @@ export class CesiumAirportLayer {
     // The survey only ever covers the focus field; other nearby airports share
     // the runway id strings ("09/27" is everywhere) and must not borrow heights
     // measured hundreds of kilometres away.
-    const surveyed = airport.id === this.focusAirport?.id
-      ? this.elevations?.runways.get(runway.id)
-      : undefined;
+    const surveyed =
+      airport.id === this.focusAirport?.id ? this.elevations?.runways.get(runway.id) : undefined;
 
     const material = new PolylineDashMaterialProperty({
       color: Color.fromCssColorString("#f1f5f7"),
@@ -300,54 +391,72 @@ export class CesiumAirportLayer {
     // so is the whole point of drawing it in 3D.
     const centreline = surveyed
       ? {
-        positions: Cartesian3.fromDegreesArrayHeights([
-          runway.leLon, runway.leLat, surveyed.leHeight + CENTRELINE_LIFT_METERS,
-          runway.heLon, runway.heLat, surveyed.heHeight + CENTRELINE_LIFT_METERS
-        ]),
-        clampToGround: false
-      }
-      // Without a survey the only heights available are catalogue MSL, which is
-      // the wrong datum for this globe by tens of metres. Draping is imperfect
-      // but stays attached to the ground; these are distant fields where the
-      // ripple is well under a pixel.
-      : {
-        positions: Cartesian3.fromDegreesArray([
-          runway.leLon, runway.leLat, runway.heLon, runway.heLat
-        ]),
-        clampToGround: true,
-        classificationType: ClassificationType.TERRAIN
-      };
+          positions: Cartesian3.fromDegreesArrayHeights([
+            runway.leLon,
+            runway.leLat,
+            surveyed.leHeight + CENTRELINE_LIFT_METERS,
+            runway.heLon,
+            runway.heLat,
+            surveyed.heHeight + CENTRELINE_LIFT_METERS
+          ]),
+          clampToGround: false
+        }
+      : // Without a survey the only heights available are catalogue MSL, which is
+        // the wrong datum for this globe by tens of metres. Draping is imperfect
+        // but stays attached to the ground; these are distant fields where the
+        // ripple is well under a pixel.
+        {
+          positions: Cartesian3.fromDegreesArray([
+            runway.leLon,
+            runway.leLat,
+            runway.heLon,
+            runway.heLat
+          ]),
+          clampToGround: true,
+          classificationType: ClassificationType.TERRAIN
+        };
 
-    this.add(new Entity({
-      id: `${prefix}-centreline`,
-      polyline: {
-        ...centreline,
-        width: 2,
-        material,
-        // Centrelines are approach and rollout guidance, not cartography. At
-        // 60 km every runway within a metro area painted a dashed line across
-        // the sky at eye level — from Mumbai's 14 you saw 09/27, Juhu and Navi
-        // Mumbai all at once, striping the horizon. Inside 6 km the line marks
-        // the runway you are actually using or turning onto; past that it is
-        // sub-pixel noise that only reads as a glitch.
-        distanceDisplayCondition: new DistanceDisplayCondition(0, 6_000),
-        // zIndex only applies to ground-clamped polylines. Supplying it to the
-        // surveyed, straight 3D line is ignored and emits a warning every time a
-        // focus airport is rebuilt.
-        ...(surveyed ? {} : { zIndex: 30 })
-      }
-    }));
+    this.add(
+      new Entity({
+        id: `${prefix}-centreline`,
+        polyline: {
+          ...centreline,
+          width: 2,
+          material,
+          // Centrelines are approach and rollout guidance, not cartography. At
+          // 60 km every runway within a metro area painted a dashed line across
+          // the sky at eye level — from Mumbai's 14 you saw 09/27, Juhu and Navi
+          // Mumbai all at once, striping the horizon. Inside 6 km the line marks
+          // the runway you are actually using or turning onto; past that it is
+          // sub-pixel noise that only reads as a glitch.
+          distanceDisplayCondition: new DistanceDisplayCondition(0, 6_000),
+          // zIndex only applies to ground-clamped polylines. Supplying it to the
+          // surveyed, straight 3D line is ignored and emits a warning every time a
+          // focus airport is rebuilt.
+          ...(surveyed ? {} : { zIndex: 30 })
+        }
+      })
+    );
 
     const names = runwayNames(runway.id);
-    this.addThresholdLabel(`${prefix}-le`, names[0], runway.leLon, runway.leLat, surveyed?.leHeight);
-    this.addThresholdLabel(`${prefix}-he`, names[1], runway.heLon, runway.heLat, surveyed?.heHeight);
+    this.addThresholdLabel(
+      `${prefix}-le`,
+      names[0],
+      runway.leLon,
+      runway.leLat,
+      surveyed?.leHeight
+    );
+    this.addThresholdLabel(
+      `${prefix}-he`,
+      names[1],
+      runway.heLon,
+      runway.heLat,
+      surveyed?.heHeight
+    );
     if (runway.lighted) this.addRunwayLights(runway, surveyed);
   }
 
-  private addRunwayLights(
-    runway: CatalogRunway,
-    surveyed?: RunwayElevationFix
-  ): void {
+  private addRunwayLights(runway: CatalogRunway, surveyed?: RunwayElevationFix): void {
     const collection = this.buildingLights;
     if (!collection) return;
     const length = Math.max(1, runway.lengthM);
@@ -430,8 +539,7 @@ export class CesiumAirportLayer {
         const endEast = (east / magnitude) * endpoint.direction * 2.5;
         const endNorth = (north / magnitude) * endpoint.direction * 2.5;
         addSurface(
-          endpoint.longitude +
-            (acrossEast + endEast) / Math.max(1, 111_320 * Math.cos(meanLat)),
+          endpoint.longitude + (acrossEast + endEast) / Math.max(1, 111_320 * Math.cos(meanLat)),
           endpoint.latitude + (acrossNorth + endNorth) / 110_540,
           endpoint.t,
           AIRPORT_LIGHT_PROFILES["runway-end"]
@@ -441,9 +549,18 @@ export class CesiumAirportLayer {
     // Conservative symmetric approach bars: the catalogue identifies the
     // runway axis but not a certified ALS family, so no standard is claimed.
     for (const direction of [-1, 1]) {
-      const origin = direction < 0
-        ? { longitude: runway.leLon, latitude: runway.leLat, height: runwaySurfaceHeightAt(runway, 0, surveyed) }
-        : { longitude: runway.heLon, latitude: runway.heLat, height: runwaySurfaceHeightAt(runway, 1, surveyed) };
+      const origin =
+        direction < 0
+          ? {
+              longitude: runway.leLon,
+              latitude: runway.leLat,
+              height: runwaySurfaceHeightAt(runway, 0, surveyed)
+            }
+          : {
+              longitude: runway.heLon,
+              latitude: runway.heLat,
+              height: runwaySurfaceHeightAt(runway, 1, surveyed)
+            };
       for (let index = 1; index <= 6; index += 1) {
         const alongEast = (east / magnitude) * 50 * index * direction;
         const alongNorth = (north / magnitude) * 50 * index * direction;
@@ -490,7 +607,11 @@ export class CesiumAirportLayer {
   }
 
   private updateLightCollection(lights: PointPrimitiveCollection): void {
-    lights.show = this.lightVisibility && this.nightFactor > 0.16;
+    lights.show =
+      this.forceLightVisibility ||
+      (this.lightVisibility &&
+        this.nightFactor > 0.16 &&
+        this.groundMetresPerPixel <= AIRPORT_LIGHT_MAX_GROUND_MPP);
     for (let index = 0; index < lights.length; index += 1) {
       const point = lights.get(index);
       const kind = point.id as AirportLightKind | undefined;
@@ -507,6 +628,14 @@ export class CesiumAirportLayer {
       }
       point.distanceDisplayCondition = new DistanceDisplayCondition(0, this.lightDetailRadius);
     }
+  }
+
+  private pointVisible(position: Cartesian3): boolean {
+    // "Visible" here means the fixture survived the explicit show/night/MPP
+    // chain and its DistanceDisplayCondition. Frustum culling is intentionally
+    // left to Cesium: an approach bar just outside the current viewport is
+    // still operationally available and must not be diagnosed as switched off.
+    return Cartesian3.distance(this.viewer.camera.positionWC, position) <= this.lightDetailRadius;
   }
 
   /**
@@ -527,26 +656,28 @@ export class CesiumAirportLayer {
   ): void {
     if (!text) return;
     const pinned = Number.isFinite(height);
-    this.add(new Entity({
-      id,
-      position: pinned
-        ? Cartesian3.fromDegrees(longitude, latitude, height! + CENTRELINE_LIFT_METERS)
-        : Cartesian3.fromDegrees(longitude, latitude),
-      label: {
-        text,
-        font: "700 19px Inter, Arial, sans-serif",
-        fillColor: Color.WHITE,
-        outlineColor: Color.BLACK,
-        outlineWidth: 3,
-        style: LabelStyle.FILL_AND_OUTLINE,
-        verticalOrigin: VerticalOrigin.CENTER,
-        heightReference: pinned ? HeightReference.NONE : HeightReference.CLAMP_TO_GROUND,
-        scaleByDistance: new NearFarScalar(200, 1.15, 30_000, 0.35),
-        translucencyByDistance: new NearFarScalar(200, 1, 45_000, 0),
-        distanceDisplayCondition: new DistanceDisplayCondition(0, 45_000),
-        disableDepthTestDistance: 0
-      }
-    }));
+    this.add(
+      new Entity({
+        id,
+        position: pinned
+          ? Cartesian3.fromDegrees(longitude, latitude, height! + CENTRELINE_LIFT_METERS)
+          : Cartesian3.fromDegrees(longitude, latitude),
+        label: {
+          text,
+          font: "700 19px Inter, Arial, sans-serif",
+          fillColor: Color.WHITE,
+          outlineColor: Color.BLACK,
+          outlineWidth: 3,
+          style: LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: VerticalOrigin.CENTER,
+          heightReference: pinned ? HeightReference.NONE : HeightReference.CLAMP_TO_GROUND,
+          scaleByDistance: new NearFarScalar(200, 1.15, 30_000, 0.35),
+          translucencyByDistance: new NearFarScalar(200, 1, 45_000, 0),
+          distanceDisplayCondition: new DistanceDisplayCondition(0, 45_000),
+          disableDepthTestDistance: 0
+        }
+      })
+    );
   }
 
   private add(entity: Entity): void {
@@ -569,11 +700,26 @@ export class CesiumAirportLayer {
   }
 }
 
+function emptyAirportLightCounts(): AirportLightCounts {
+  return {
+    edge: 0,
+    centerline: 0,
+    threshold: 0,
+    "runway-end": 0,
+    approach: 0,
+    beacon: 0
+  };
+}
+
 function validRunway(runway: CatalogRunway): boolean {
-  return Number.isFinite(runway.leLat) && Number.isFinite(runway.leLon)
-    && Number.isFinite(runway.heLat) && Number.isFinite(runway.heLon)
-    && Math.hypot(runway.heLat - runway.leLat, runway.heLon - runway.leLon) > 1e-6
-    && runway.widthM > 0;
+  return (
+    Number.isFinite(runway.leLat) &&
+    Number.isFinite(runway.leLon) &&
+    Number.isFinite(runway.heLat) &&
+    Number.isFinite(runway.heLon) &&
+    Math.hypot(runway.heLat - runway.leLat, runway.heLon - runway.leLon) > 1e-6 &&
+    runway.widthM > 0
+  );
 }
 
 function runwayNames(id: string): [string, string] {
@@ -588,7 +734,7 @@ function approximateDistanceMeters(
   longitudeB: number
 ): number {
   const radians = Math.PI / 180;
-  const meanLatitude = ((latitudeA + latitudeB) * 0.5) * radians;
+  const meanLatitude = (latitudeA + latitudeB) * 0.5 * radians;
   const north = (latitudeB - latitudeA) * 111_320;
   const longitudeDelta = ((longitudeB - longitudeA + 540) % 360) - 180;
   const east = longitudeDelta * 111_320 * Math.cos(meanLatitude);

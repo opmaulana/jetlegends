@@ -5,6 +5,8 @@ import {
   type EarthAtNightSettings
 } from "./PlanetImagery";
 
+export const DEVELOPMENT_NYC_SEMANTIC_MANIFEST_URL = "/world/v1/2026-06-17.0/nyc/manifest.json";
+
 const DEFAULTS = {
   ionToken: "",
   googleMapsApiKey: "",
@@ -165,10 +167,7 @@ export function readCesiumFlightConfig(
     ),
     earthAtNight: {
       ...DEFAULT_EARTH_AT_NIGHT,
-      enabled: readBoolean(
-        environment.VITE_EARTH_AT_NIGHT,
-        DEFAULT_EARTH_AT_NIGHT.enabled
-      ),
+      enabled: readBoolean(environment.VITE_EARTH_AT_NIGHT, DEFAULT_EARTH_AT_NIGHT.enabled),
       nightAlpha: clamp(
         readNumber(environment.VITE_EARTH_AT_NIGHT_ALPHA, DEFAULT_EARTH_AT_NIGHT.nightAlpha),
         0,
@@ -184,10 +183,7 @@ export function readCesiumFlightConfig(
       )
     },
     googleImageryIonAssetId: Math.round(
-      readNumber(
-        environment.VITE_GOOGLE_IMAGERY_ION_ASSET_ID,
-        DEFAULTS.googleImageryIonAssetId
-      )
+      readNumber(environment.VITE_GOOGLE_IMAGERY_ION_ASSET_ID, DEFAULTS.googleImageryIonAssetId)
     ),
     osmBuildings: readBoolean(environment.VITE_CESIUM_OSM_BUILDINGS, DEFAULTS.osmBuildings),
     imageryUrl: environment.VITE_CESIUM_IMAGERY_URL || DEFAULTS.imageryUrl,
@@ -229,8 +225,7 @@ export function readCesiumFlightConfig(
     ),
     semanticWorld: readBoolean(environment.VITE_SEMANTIC_WORLD, DEFAULTS.semanticWorld),
     semanticWorldManifestUrl:
-      environment.VITE_SEMANTIC_WORLD_MANIFEST_URL?.trim()
-      || DEFAULTS.semanticWorldManifestUrl,
+      environment.VITE_SEMANTIC_WORLD_MANIFEST_URL?.trim() || DEFAULTS.semanticWorldManifestUrl,
     googleMaximumScreenSpaceError: clamp(
       readNumber(
         environment.VITE_CESIUM_GOOGLE_MAXIMUM_SSE,
@@ -257,4 +252,28 @@ export function readCesiumFlightConfig(
       )
     )
   };
+}
+
+/**
+ * Development builds prefer the checked-out real Manhattan pack when it is
+ * present. A query override or configured endpoint remains authoritative, and
+ * a checkout without the ignored pack safely falls back to the tiny fixture.
+ */
+export async function resolveDevelopmentSemanticManifestUrl(
+  configuredUrl: string,
+  queryOverride: string | null,
+  fetchImpl: typeof fetch = fetch
+): Promise<string> {
+  if (queryOverride?.trim()) return queryOverride.trim();
+  if (configuredUrl !== DEFAULTS.semanticWorldManifestUrl) return configuredUrl;
+  try {
+    const response = await fetchImpl(DEVELOPMENT_NYC_SEMANTIC_MANIFEST_URL, {
+      method: "HEAD",
+      cache: "no-store"
+    });
+    if (response.ok) return DEVELOPMENT_NYC_SEMANTIC_MANIFEST_URL;
+  } catch {
+    // The fixture is intentionally retained for tests and lightweight clones.
+  }
+  return configuredUrl;
 }

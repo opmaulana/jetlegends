@@ -26,6 +26,18 @@ export interface CivilizationRenderBudget {
   obstructionLightRadius: number;
   generatedMassingRadius: number;
   semanticBuildingLightRadius: number;
+  semanticBuildingHorizon: number;
+  buildingBlueprintHorizon: number;
+  buildingClusterRadius: number;
+  buildingMassingRadius: number;
+  buildingStructuralRadius: number;
+  buildingFullGeometryRadius: number;
+  buildingFacadeRadius: number;
+  buildingWindowRadius: number;
+  maxMassingInstances: number;
+  maxStructuralBuildings: number;
+  maxFullBuildings: number;
+  maxBuildingVertices: number;
   artificialLightFieldQuality: number;
   buildingDetail: number;
   windowDetail: number;
@@ -157,6 +169,23 @@ function budgetFor(
     obstructionLightRadius: 12_000 + detail * 58_000,
     generatedMassingRadius: 120_000 + detail * 60_000,
     semanticBuildingLightRadius: 90_000 + detail * 90_000,
+    // World existence is protected. Pressure shortens expensive tiers first;
+    // it never shrinks semantic/blueprint residency into an empty hemisphere.
+    semanticBuildingHorizon: 220_000,
+    buildingBlueprintHorizon: 200_000,
+    buildingClusterRadius: 180_000,
+    buildingMassingRadius: 115_000 + detail * 35_000,
+    buildingStructuralRadius: 24_000 + detail * 24_000,
+    buildingFullGeometryRadius: 3_000 + detail * 5_000,
+    buildingFacadeRadius: 1_200 + detail * 2_300,
+    buildingWindowRadius: 500 + detail * 1_000,
+    // The mass tier is semantic existence, not optional detail. The current
+    // real NYC pack expands to ~39.6k identities; pressure may remove roofs,
+    // façades and full geometry, but it may not erase half the city.
+    maxMassingInstances: 50_000,
+    maxStructuralBuildings: Math.round(1_000 + detail * 3_000),
+    maxFullBuildings: Math.round(180 + detail * 820),
+    maxBuildingVertices: Math.round(500_000 + detail * 2_500_000),
     artificialLightFieldQuality: 0.62 + detail * 0.38,
     buildingDetail: 0.48 + detail * 0.52,
     windowDetail: (quality === "ultra" ? 0.22 : quality === "high" ? 0.12 : 0.04) + detail * 0.78,
@@ -360,7 +389,11 @@ export class FrameBudgetGovernor {
     if (gpuMs === null || gpuMs <= 0) return cpuMs > targetMs ? "cpu" : "unknown";
     const cpuHeavy = cpuMs > targetMs * 0.75;
     const gpuHeavy = gpuMs > targetMs * 0.75;
-    if (cpuHeavy && gpuHeavy && Math.max(cpuMs, gpuMs) / Math.max(0.1, Math.min(cpuMs, gpuMs)) < 1.35) {
+    if (
+      cpuHeavy &&
+      gpuHeavy &&
+      Math.max(cpuMs, gpuMs) / Math.max(0.1, Math.min(cpuMs, gpuMs)) < 1.35
+    ) {
       return "balanced";
     }
     return gpuMs > cpuMs * 1.2 ? "gpu" : cpuMs > gpuMs * 1.2 ? "cpu" : "balanced";

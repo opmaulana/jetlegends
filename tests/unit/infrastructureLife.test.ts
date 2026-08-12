@@ -65,6 +65,7 @@ describe("procedural RoadGraph traffic", () => {
     const first = createRoadTrafficStreams(tile, 18, 1, 1, 100);
     const second = createRoadTrafficStreams(tile, 18, 1, 1, 100);
     expect(first).toEqual(second);
+    expect(createRoadTrafficStreams(tile, 22, 0.21, 1, 100).length).toBeGreaterThan(0);
     expect(trafficActivityAt(18)).toBeGreaterThan(trafficActivityAt(3.5));
     if (first[0]) {
       expect(sampleTrafficStream(first[0], 0)).toEqual(sampleTrafficStream(first[0], 0));

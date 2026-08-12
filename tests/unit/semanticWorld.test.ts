@@ -5,7 +5,9 @@ import {
   SemanticTileCodec,
   SemanticTileStreamer,
   assertCompatibleManifest,
+  geodesicDistanceMeters,
   neighboringTiles,
+  semanticTileIntersectsRadius,
   semanticTileKey,
   semanticTileUrl,
   webMercatorTileFor,
@@ -42,6 +44,52 @@ describe("semantic world contract", () => {
     expect(webMercatorTileFor(40.7128, -74.006, 10)).toEqual({ z: 10, x: 301, y: 385 });
     expect(semanticTileKey(webMercatorTileFor(40.7128, -74.006, 10))).toBe("10/301/385");
     expect(neighboringTiles({ z: 10, x: 301, y: 385 }, 1)).toHaveLength(9);
+  });
+
+  it("selects adaptive leaves by a real geodesic radius instead of a fixed tile square", () => {
+    const manhattan = webMercatorTileFor(40.7128, -74.006, 14);
+    const losAngeles = webMercatorTileFor(34.0522, -118.2437, 14);
+    expect(semanticTileIntersectsRadius(manhattan, 40.7128, -74.006, 0)).toBe(true);
+    expect(semanticTileIntersectsRadius(losAngeles, 40.7128, -74.006, 220_000)).toBe(false);
+    expect(geodesicDistanceMeters(40.7128, -74.006, 34.0522, -118.2437)).toBeGreaterThan(3_900_000);
+  });
+
+  it("requests only indexed adaptive leaves intersecting aircraft and predicted probes", () => {
+    const requested: string[] = [];
+    const manhattan = webMercatorTileFor(40.7128, -74.006, 14);
+    const nearby = { ...manhattan, x: manhattan.x + 1 };
+    const losAngeles = webMercatorTileFor(34.0522, -118.2437, 14);
+    const streamer = new SemanticTileStreamer<{ id: string }>({
+      kind: "buildings",
+      endpoint: { template: "/buildings/{z}/{x}/{y}.jlst", format: "jlst" },
+      overtureRelease: manifest.overtureRelease,
+      availableLevels: [11, 14],
+      indexedAddresses: [manhattan, nearby, losAngeles],
+      maximumConcurrentRequests: 8,
+      fetchImpl: async (input) => {
+        requested.push(String(input));
+        return new Response(null, { status: 404 });
+      }
+    });
+
+    streamer.update(
+      [
+        { latitude: 40.7128, longitude: -74.006, radiusMeters: 220_000 },
+        { latitude: 34.0522, longitude: -118.2437, radiusMeters: 0, priority: 1 }
+      ],
+      17.3
+    );
+
+    expect(requested).toEqual(
+      expect.arrayContaining([
+        semanticTileUrl({ template: "/buildings/{z}/{x}/{y}.jlst", format: "jlst" }, manhattan),
+        semanticTileUrl({ template: "/buildings/{z}/{x}/{y}.jlst", format: "jlst" }, nearby),
+        semanticTileUrl({ template: "/buildings/{z}/{x}/{y}.jlst", format: "jlst" }, losAngeles)
+      ])
+    );
+    expect(streamer.stats.expectedTiles).toBe(3);
+    expect(streamer.stats.targetRadiusMeters).toBe(220_000);
+    streamer.destroy();
   });
 
   it("substitutes URL-encoded manifest template tokens", () => {
@@ -97,6 +145,34 @@ describe("semantic world contract", () => {
 
     expect(requests).toBe(1);
     expect(streamer.stats.failed).toBe(0);
+    streamer.destroy();
+  });
+
+  it("keeps the aircraft residency disk bounded when predicted samples prefetch", () => {
+    let requests = 0;
+    const streamer = new SemanticTileStreamer<{ id: string }>({
+      kind: "roads",
+      endpoint: { template: "/roads/{z}/{x}/{y}.jlst", format: "jlst" },
+      overtureRelease: manifest.overtureRelease,
+      availableLevels: [10],
+      maximumConcurrentRequests: 64,
+      fetchImpl: async () => {
+        requests += 1;
+        return new Response(null, { status: 404 });
+      }
+    });
+
+    streamer.update(
+      [
+        { latitude: 40.7128, longitude: -74.006, radius: 2 },
+        { latitude: 34.0522, longitude: -118.2437, radius: 0 }
+      ],
+      17.3,
+      2
+    );
+
+    // 5×5 circular aircraft neighbourhood plus one predicted centre tile.
+    expect(requests).toBe(26);
     streamer.destroy();
   });
 });

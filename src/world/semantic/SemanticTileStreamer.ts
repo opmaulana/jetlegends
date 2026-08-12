@@ -1,6 +1,8 @@
 import { SemanticTileCodec } from "./SemanticTileCodec";
 import {
   neighboringTiles,
+  semanticTileCenterDistanceMeters,
+  semanticTileIntersectsRadius,
   semanticTileKey,
   semanticTileUrl,
   webMercatorTileFor,
@@ -14,6 +16,10 @@ export interface SemanticStreamPosition {
   latitude: number;
   longitude: number;
   priority?: number;
+  /** Optional per-sample probe radius. Predicted samples normally use zero. */
+  radius?: number;
+  /** Geodesic residency radius used when the manifest supplies an adaptive leaf index. */
+  radiusMeters?: number;
 }
 
 export interface SemanticTileStreamerStats {
@@ -32,6 +38,12 @@ export interface SemanticTileStreamerStats {
   decodeMaxMs: number;
   activationLastMs: number;
   activationMaxMs: number;
+  expectedTiles: number;
+  resolvedTiles: number;
+  missingTiles: number;
+  negativeCachedTiles: number;
+  targetRadiusMeters: number;
+  actualResidentRadiusMeters: number;
 }
 
 interface ResidentTile<T> {
@@ -45,6 +57,7 @@ export interface SemanticTileStreamerOptions<T> {
   endpoint: SemanticTileEndpoint;
   overtureRelease: string;
   availableLevels: readonly number[];
+  indexedAddresses?: readonly SemanticTileAddress[];
   maximumResidentTiles?: number;
   maximumConcurrentRequests?: number;
   maximumActivationsPerUpdate?: number;
@@ -73,6 +86,13 @@ export class SemanticTileStreamer<T> {
   private decodeMaxMs = 0;
   private activationLastMs = 0;
   private activationMaxMs = 0;
+  private expectedTiles = 0;
+  private resolvedTiles = 0;
+  private missingTiles = 0;
+  private negativeCachedTiles = 0;
+  private targetRadiusMeters = 0;
+  private actualResidentRadiusMeters = 0;
+  private lastPrimaryPosition?: SemanticStreamPosition;
 
   constructor(private readonly options: SemanticTileStreamerOptions<T>) {}
 
@@ -94,8 +114,21 @@ export class SemanticTileStreamer<T> {
       decodeLastMs: this.decodeLastMs,
       decodeMaxMs: this.decodeMaxMs,
       activationLastMs: this.activationLastMs,
-      activationMaxMs: this.activationMaxMs
+      activationMaxMs: this.activationMaxMs,
+      expectedTiles: this.expectedTiles,
+      resolvedTiles: this.resolvedTiles,
+      missingTiles: this.missingTiles,
+      negativeCachedTiles: this.negativeCachedTiles,
+      targetRadiusMeters: this.targetRadiusMeters,
+      actualResidentRadiusMeters: this.actualResidentRadiusMeters
     };
+  }
+
+  get activeTileUrls(): readonly string[] {
+    return [...this.active]
+      .map((key) => this.resident.get(key)?.envelope.address)
+      .filter((address): address is SemanticTileAddress => address !== undefined)
+      .map((address) => semanticTileUrl(this.options.endpoint, address));
   }
 
   get activeTiles(): readonly SemanticTileEnvelope<T>[] {
@@ -113,27 +146,58 @@ export class SemanticTileStreamer<T> {
     const levels = [...this.options.availableLevels].sort((a, b) => a - b);
     if (levels.length === 0) return;
     this.wanted.clear();
-    positions.forEach((position, index) => {
-      for (const [levelIndex, level] of levels.entries()) {
-        const center = webMercatorTileFor(position.latitude, position.longitude, level);
-        // Adaptive ETL writes either a parent or its children, never both. Probe every
-        // advertised level so sparse parent tiles and subdivided dense tiles coexist.
-        // At coarse view scales only the centre is needed from finer levels.
-        const levelRadius =
-          levelIndex === 0 || groundMetresPerPixel < 100 ? radius : Math.min(radius, 0);
-        for (const address of neighboringTiles(center, levelRadius)) {
+    this.lastPrimaryPosition = positions[0];
+    this.targetRadiusMeters = Math.max(0, positions[0]?.radiusMeters ?? 0);
+    const indexed = this.options.indexedAddresses;
+    if (indexed?.length) {
+      positions.forEach((position, index) => {
+        const radiusMeters = Math.max(0, position.radiusMeters ?? 0);
+        for (const address of indexed) {
+          if (
+            !semanticTileIntersectsRadius(
+              address,
+              position.latitude,
+              position.longitude,
+              radiusMeters
+            )
+          )
+            continue;
           const key = semanticTileKey(address);
           const priority =
             (position.priority ?? index) +
-            levelIndex * 0.01 +
-            Math.hypot(address.x - center.x, address.y - center.y);
+            semanticTileCenterDistanceMeters(address, position.latitude, position.longitude) /
+              1_000_000;
           const previous = this.wanted.get(key);
           if (!previous || priority < previous.priority) {
             this.wanted.set(key, { address, priority });
           }
         }
-      }
-    });
+      });
+    } else {
+      positions.forEach((position, index) => {
+        const positionRadius = Math.max(0, Math.floor(position.radius ?? radius));
+        for (const [levelIndex, level] of levels.entries()) {
+          const center = webMercatorTileFor(position.latitude, position.longitude, level);
+          // Legacy manifests have no leaf index. Probe every advertised level so
+          // sparse parents and subdivided dense tiles can still coexist.
+          const levelRadius =
+            levelIndex === 0 || groundMetresPerPixel < 100
+              ? positionRadius
+              : Math.min(positionRadius, 0);
+          for (const address of neighboringTiles(center, levelRadius)) {
+            const key = semanticTileKey(address);
+            const priority =
+              (position.priority ?? index) +
+              levelIndex * 0.01 +
+              Math.hypot(address.x - center.x, address.y - center.y);
+            const previous = this.wanted.get(key);
+            if (!previous || priority < previous.priority) {
+              this.wanted.set(key, { address, priority });
+            }
+          }
+        }
+      });
+    }
 
     for (const key of [...this.active]) {
       if (this.wanted.has(key)) continue;
@@ -154,6 +218,7 @@ export class SemanticTileStreamer<T> {
       }
     }
     this.drainActivationQueue();
+    this.refreshCoverageStats();
     this.evict();
   }
 
@@ -263,6 +328,29 @@ export class SemanticTileStreamer<T> {
 
   private enqueueActivation(key: string, envelope: SemanticTileEnvelope<T>): void {
     if (!this.active.has(key)) this.activationQueue.set(key, envelope);
+  }
+
+  private refreshCoverageStats(): void {
+    this.expectedTiles = this.wanted.size;
+    this.resolvedTiles = 0;
+    this.negativeCachedTiles = 0;
+    this.actualResidentRadiusMeters = 0;
+    for (const [key, wanted] of this.wanted) {
+      if (this.resident.has(key)) {
+        this.resolvedTiles += 1;
+        const primary = this.lastPrimaryPosition;
+        if (primary) {
+          this.actualResidentRadiusMeters = Math.max(
+            this.actualResidentRadiusMeters,
+            semanticTileCenterDistanceMeters(wanted.address, primary.latitude, primary.longitude)
+          );
+        }
+      }
+      if ((this.failedUntil.get(key) ?? 0) === Number.POSITIVE_INFINITY) {
+        this.negativeCachedTiles += 1;
+      }
+    }
+    this.missingTiles = Math.max(0, this.expectedTiles - this.resolvedTiles);
   }
 
   private drainActivationQueue(): void {

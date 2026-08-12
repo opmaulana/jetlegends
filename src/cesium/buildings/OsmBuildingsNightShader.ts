@@ -17,9 +17,11 @@ function createOsmNightShader(): CustomShader {
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
       u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
+      u_proxyWeight: { type: UniformType.FLOAT, value: 0 },
       u_aggregateWeight: { type: UniformType.FLOAT, value: 0 },
       u_floorWeight: { type: UniformType.FLOAT, value: 0 },
-      u_windowWeight: { type: UniformType.FLOAT, value: 0 }
+      u_windowWeight: { type: UniformType.FLOAT, value: 0 },
+      u_localLightInteractionWeight: { type: UniformType.FLOAT, value: 0 }
     },
     varyings: {
       v_osmPosition: VaryingType.VEC3,
@@ -51,9 +53,11 @@ function createOsmNightShader(): CustomShader {
         float windowState = step(osmHash(index + buildingSeed * 37.0), schedule);
         float dark = step(0.15, osmHash(vec2(buildingSeed, 71.0)));
         float emission = dark * u_nightFactor * (
-          u_aggregateWeight * schedule * 0.035 * wall
+          u_proxyWeight * (0.35 + 0.65 * schedule) * 0.05 * wall
+          + u_aggregateWeight * schedule * 0.035 * wall
           + u_floorWeight * floorState * pane * 0.28
           + u_windowWeight * windowState * pane * 0.85
+          + u_localLightInteractionWeight * windowState * (1.0 - pane) * wall * 0.09
         );
         material.emissive += vec3(1.0, 0.69, 0.38) * emission;
       }
@@ -77,9 +81,11 @@ export class OsmBuildingsNightShader {
   update(state: NightLightingState): void {
     this.shader.setUniform("u_nightFactor", state.nightFactor);
     this.shader.setUniform("u_localTimeHours", state.localTimeHours);
+    this.shader.setUniform("u_proxyWeight", state.buildingProxyWeight);
     this.shader.setUniform("u_aggregateWeight", state.buildingAggregateWeight);
     this.shader.setUniform("u_floorWeight", state.floorWeight);
     this.shader.setUniform("u_windowWeight", state.windowWeight);
+    this.shader.setUniform("u_localLightInteractionWeight", state.localLightInteractionWeight);
   }
 
   destroy(): void {

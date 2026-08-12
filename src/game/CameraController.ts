@@ -328,6 +328,16 @@ export class CameraController {
     return { yaw: this.lookYaw, pitch: this.lookPitch };
   }
 
+  /** Deterministic development/visual-QA pose; ordinary input still uses look(). */
+  setLookAngles(yawRadians: number, pitchRadians: number): void {
+    this.lookYaw = THREE.MathUtils.clamp(yawRadians, -Math.PI, Math.PI);
+    this.lookPitch = THREE.MathUtils.clamp(
+      pitchRadians,
+      -LOOK_PITCH_LIMIT,
+      LOOK_PITCH_LIMIT
+    );
+  }
+
   cycle(): CameraMode {
     this.modeIndex = (this.modeIndex + 1) % MODES.length;
     this.recentre();

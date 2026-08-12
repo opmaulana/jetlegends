@@ -58,6 +58,13 @@ interface RepresentationEntry {
  */
 export class BuildingRepresentationResolver {
   private readonly entries = new Map<string, RepresentationEntry>();
+  private readonly stateCounts: Record<BuildingRepresentationState, number> = {
+    procedural: 0,
+    "premium-pending": 0,
+    premium: 0,
+    "procedural-recovery": 0
+  };
+  private readonly pendingTransitions = new Set<string>();
 
   constructor(
     private readonly premiumAdmissionMs = 750,
@@ -73,61 +80,50 @@ export class BuildingRepresentationResolver {
         premiumMatched
       };
       this.entries.set(buildingId, entry);
+      this.stateCounts[entry.state] += 1;
+      this.syncPending(buildingId, entry);
     }
 
     switch (entry.state) {
       case "procedural":
         if (premiumMatched) {
-          entry.state = "premium-pending";
-          entry.sinceMs = nowMs;
-          entry.premiumMatched = true;
+          this.transition(buildingId, entry, "premium-pending", true, nowMs);
         }
         return "procedural";
       case "premium-pending":
         if (!premiumMatched) {
-          entry.state = "procedural";
-          entry.sinceMs = nowMs;
-          entry.premiumMatched = false;
+          this.transition(buildingId, entry, "procedural", false, nowMs);
           return "procedural";
         }
         if (nowMs - entry.sinceMs >= this.premiumAdmissionMs) {
-          entry.state = "premium";
-          entry.sinceMs = nowMs;
+          this.transition(buildingId, entry, "premium", true, nowMs);
           return "premium";
         }
         return "procedural";
       case "premium":
         if (!premiumMatched) {
-          entry.state = "procedural-recovery";
-          entry.sinceMs = nowMs;
-          entry.premiumMatched = false;
+          this.transition(buildingId, entry, "procedural-recovery", false, nowMs);
           return "procedural";
         }
         return "premium";
       case "procedural-recovery":
         if (!premiumMatched) {
           entry.premiumMatched = false;
+          this.syncPending(buildingId, entry);
           return "procedural";
         }
         entry.premiumMatched = true;
         if (nowMs - entry.sinceMs >= this.recoveryCooldownMs) {
-          entry.state = "premium-pending";
-          entry.sinceMs = nowMs;
+          this.transition(buildingId, entry, "premium-pending", true, nowMs);
+        } else {
+          this.syncPending(buildingId, entry);
         }
         return "procedural";
     }
   }
 
   get hasPendingTransitions(): boolean {
-    for (const entry of this.entries.values()) {
-      if (
-        entry.state === "premium-pending" ||
-        (entry.state === "procedural-recovery" && entry.premiumMatched)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return this.pendingTransitions.size > 0;
   }
 
   stateFor(buildingId: string): BuildingRepresentationState | undefined {
@@ -135,22 +131,52 @@ export class BuildingRepresentationResolver {
   }
 
   get counts(): Record<BuildingRepresentationState, number> {
-    const counts: Record<BuildingRepresentationState, number> = {
-      procedural: 0,
-      "premium-pending": 0,
-      premium: 0,
-      "procedural-recovery": 0
-    };
-    for (const entry of this.entries.values()) counts[entry.state] += 1;
-    return counts;
+    return { ...this.stateCounts };
   }
 
   forget(buildingId: string): void {
+    const entry = this.entries.get(buildingId);
+    if (!entry) return;
+    this.stateCounts[entry.state] -= 1;
+    this.pendingTransitions.delete(buildingId);
     this.entries.delete(buildingId);
   }
 
   clear(): void {
     this.entries.clear();
+    this.pendingTransitions.clear();
+    this.stateCounts.procedural = 0;
+    this.stateCounts["premium-pending"] = 0;
+    this.stateCounts.premium = 0;
+    this.stateCounts["procedural-recovery"] = 0;
+  }
+
+  private transition(
+    buildingId: string,
+    entry: RepresentationEntry,
+    state: BuildingRepresentationState,
+    premiumMatched: boolean,
+    nowMs: number
+  ): void {
+    if (entry.state !== state) {
+      this.stateCounts[entry.state] -= 1;
+      this.stateCounts[state] += 1;
+      entry.state = state;
+    }
+    entry.sinceMs = nowMs;
+    entry.premiumMatched = premiumMatched;
+    this.syncPending(buildingId, entry);
+  }
+
+  private syncPending(buildingId: string, entry: RepresentationEntry): void {
+    if (
+      entry.state === "premium-pending" ||
+      (entry.state === "procedural-recovery" && entry.premiumMatched)
+    ) {
+      this.pendingTransitions.add(buildingId);
+    } else {
+      this.pendingTransitions.delete(buildingId);
+    }
   }
 }
 

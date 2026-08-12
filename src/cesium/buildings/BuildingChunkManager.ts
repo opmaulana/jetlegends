@@ -10,12 +10,17 @@ import {
 } from "cesium";
 import { createBuildingFacadeShader } from "./BuildingFacadeShader";
 import { createIrregularBuildingFacadeShader } from "./IrregularBuildingFacadeShader";
+import { buildBuildingChunkGlb } from "./buildBuildingChunkGlb";
 import type {
   BuildingChunkDescriptor,
   BuildingChunkMetrics,
   BuildingChunkWorkerRequest,
   BuildingChunkWorkerResponse
 } from "./BuildingTypes";
+
+function clampUnit(value: number): number {
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+}
 
 interface PendingRequest {
   resolve: (generated: GeneratedChunk) => void;
@@ -57,8 +62,10 @@ interface UploadWaiter {
 
 /**
  * Streams one draw-call model per city chunk. Geometry creation stays in a
- * worker; the main thread only uploads completed GLBs and attaches Cesium
- * models at local East-North-Up anchors.
+ * worker. The massing tier is the deliberate exception: its tiny shared-cube
+ * instancing GLB is generated immediately so city existence never waits behind
+ * structural/facade work. The main thread attaches every model at a local ENU
+ * anchor.
  */
 export class BuildingChunkManager {
   private readonly shader: CustomShader;
@@ -75,6 +82,9 @@ export class BuildingChunkManager {
   private uploadFrameCounter = 0;
   private detailBudget = 1;
   private generatedMassingRadius = 160_000;
+  private structuralRadius = 48_000;
+  private fullGeometryRadius = 8_000;
+  private forcedTier?: BuildingChunkDescriptor["representationTier"];
   private destroyed = false;
   private workerLastMs = 0;
   private workerMaxMs = 0;
@@ -126,9 +136,12 @@ export class BuildingChunkManager {
 
     const generation = (this.generations.get(descriptor.id) ?? 0) + 1;
     this.generations.set(descriptor.id, generation);
-    const generated = await this.generateChunk(descriptor);
+    const immediateMassing = descriptor.representationTier === "massing";
+    const generated = immediateMassing
+      ? this.generateImmediateMassingChunk(descriptor)
+      : await this.generateChunk(descriptor);
     if (this.destroyed || this.generations.get(descriptor.id) !== generation) return undefined;
-    await this.acquireUploadSlot();
+    if (!immediateMassing) await this.acquireUploadSlot();
     if (this.destroyed || this.generations.get(descriptor.id) !== generation) return undefined;
 
     const uploadStarted = performance.now();
@@ -154,7 +167,7 @@ export class BuildingChunkManager {
         backFaceCulling: true,
         shadows: ShadowMode.RECEIVE_ONLY,
         enableVerticalExaggeration: false,
-        distanceDisplayCondition: new DistanceDisplayCondition(0, this.drawDistance(descriptor))
+        distanceDisplayCondition: this.distanceDisplayCondition(descriptor)
       });
     } finally {
       URL.revokeObjectURL(objectUrl);
@@ -187,10 +200,7 @@ export class BuildingChunkManager {
     if (Math.abs(next - this.detailBudget) < 0.05) return;
     this.detailBudget = next;
     for (const chunk of this.loaded.values()) {
-      chunk.model.distanceDisplayCondition = new DistanceDisplayCondition(
-        0,
-        this.drawDistance(chunk.descriptor)
-      );
+      chunk.model.distanceDisplayCondition = this.distanceDisplayCondition(chunk.descriptor);
     }
   }
 
@@ -199,8 +209,31 @@ export class BuildingChunkManager {
     if (Math.abs(next - this.generatedMassingRadius) < 5_000) return;
     this.generatedMassingRadius = next;
     for (const chunk of this.loaded.values()) {
-      if (!chunk.descriptor.generatedMassing) continue;
-      chunk.model.distanceDisplayCondition = new DistanceDisplayCondition(0, next);
+      if (!chunk.descriptor.generatedMassing && chunk.descriptor.representationTier !== "massing")
+        continue;
+      chunk.model.distanceDisplayCondition = this.distanceDisplayCondition(chunk.descriptor);
+    }
+  }
+
+  setRepresentationRadii(input: {
+    massingRadius: number;
+    structuralRadius: number;
+    fullGeometryRadius: number;
+  }): void {
+    const massing = Math.max(60_000, input.massingRadius);
+    const structural = Math.max(5_000, Math.min(massing, input.structuralRadius));
+    const full = Math.max(1_000, Math.min(structural, input.fullGeometryRadius));
+    if (
+      Math.abs(massing - this.generatedMassingRadius) < 2_000 &&
+      Math.abs(structural - this.structuralRadius) < 1_000 &&
+      Math.abs(full - this.fullGeometryRadius) < 500
+    )
+      return;
+    this.generatedMassingRadius = massing;
+    this.structuralRadius = structural;
+    this.fullGeometryRadius = full;
+    for (const chunk of this.loaded.values()) {
+      chunk.model.distanceDisplayCondition = this.distanceDisplayCondition(chunk.descriptor);
     }
   }
 
@@ -212,6 +245,33 @@ export class BuildingChunkManager {
   setVisibility(simple: boolean, irregular: boolean): void {
     for (const chunk of this.loaded.values()) {
       chunk.model.show = chunk.descriptor.irregularBuildings?.length ? irregular : simple;
+    }
+  }
+
+  setTierVisibility(input: { massing: boolean; structural: boolean; full: boolean }): void {
+    const forced =
+      input.massing && !input.structural && !input.full
+        ? "massing"
+        : input.structural && !input.massing && !input.full
+          ? "structural"
+          : input.full && !input.massing && !input.structural
+            ? "full"
+            : undefined;
+    const rangeChanged = forced !== this.forcedTier;
+    this.forcedTier = forced;
+    for (const chunk of this.loaded.values()) {
+      const tier = chunk.descriptor.representationTier;
+      chunk.model.show =
+        tier === "massing"
+          ? input.massing
+          : tier === "structural"
+            ? input.structural
+            : tier === "full"
+              ? input.full
+              : true;
+      if (rangeChanged) {
+        chunk.model.distanceDisplayCondition = this.distanceDisplayCondition(chunk.descriptor);
+      }
     }
   }
 
@@ -231,26 +291,29 @@ export class BuildingChunkManager {
   setNightState(state: {
     nightFactor: number;
     localTimeHours: number;
+    buildingProxyWeight: number;
     buildingAggregateWeight: number;
     floorWeight: number;
     windowWeight: number;
+    localLightInteractionWeight: number;
   }): void {
-    this.shader.setUniform("u_nightFactor", Math.min(1, Math.max(0, state.nightFactor)));
-    this.shader.setUniform("u_localTimeHours", ((state.localTimeHours % 24) + 24) % 24);
-    this.shader.setUniform(
-      "u_buildingAggregateWeight",
-      Math.min(1, Math.max(0, state.buildingAggregateWeight))
-    );
-    this.shader.setUniform("u_floorWeight", Math.min(1, Math.max(0, state.floorWeight)));
-    this.shader.setUniform("u_windowWeight", Math.min(1, Math.max(0, state.windowWeight)));
-    this.irregularShader.setUniform("u_nightFactor", Math.min(1, Math.max(0, state.nightFactor)));
-    this.irregularShader.setUniform("u_localTimeHours", ((state.localTimeHours % 24) + 24) % 24);
-    this.irregularShader.setUniform(
-      "u_buildingAggregateWeight",
-      Math.min(1, Math.max(0, state.buildingAggregateWeight))
-    );
-    this.irregularShader.setUniform("u_floorWeight", Math.min(1, Math.max(0, state.floorWeight)));
-    this.irregularShader.setUniform("u_windowWeight", Math.min(1, Math.max(0, state.windowWeight)));
+    // Both façade shaders read the identical ladder. Driving them from one
+    // table keeps the regular and irregular geometry on the same rung — a
+    // divergence here reads to the player as a city where half the blocks are
+    // at a different time of night.
+    const uniforms: readonly (readonly [string, number])[] = [
+      ["u_nightFactor", clampUnit(state.nightFactor)],
+      ["u_localTimeHours", ((state.localTimeHours % 24) + 24) % 24],
+      ["u_buildingProxyWeight", clampUnit(state.buildingProxyWeight)],
+      ["u_buildingAggregateWeight", clampUnit(state.buildingAggregateWeight)],
+      ["u_floorWeight", clampUnit(state.floorWeight)],
+      ["u_windowWeight", clampUnit(state.windowWeight)],
+      ["u_localLightInteractionWeight", clampUnit(state.localLightInteractionWeight)]
+    ];
+    for (const [name, value] of uniforms) {
+      this.shader.setUniform(name, value);
+      this.irregularShader.setUniform(name, value);
+    }
   }
 
   get stats(): BuildingChunkManagerStats {
@@ -305,8 +368,30 @@ export class BuildingChunkManager {
   }
 
   private drawDistance(descriptor: BuildingChunkDescriptor): number {
-    if (descriptor.generatedMassing) return this.generatedMassingRadius;
+    if (descriptor.generatedMassing || descriptor.representationTier === "massing") {
+      return this.generatedMassingRadius;
+    }
+    if (descriptor.representationTier === "structural") return this.structuralRadius;
+    if (descriptor.representationTier === "full") return this.fullGeometryRadius;
     return (descriptor.maximumDrawDistanceMeters ?? 60_000) * this.detailBudget;
+  }
+
+  private distanceDisplayCondition(descriptor: BuildingChunkDescriptor): DistanceDisplayCondition {
+    if (descriptor.representationTier && descriptor.representationTier === this.forcedTier) {
+      return new DistanceDisplayCondition(0, Number.MAX_VALUE);
+    }
+    return new DistanceDisplayCondition(
+      // Massing is the persistent semantic identity layer, not merely the far
+      // half of a mutually-exclusive distance band. Keeping it resident from
+      // zero prevents a high-altitude camera (small slant distance, coarse MPP)
+      // from replacing a 40k-building city with the capped 4k structural tier.
+      descriptor.representationTier === "massing"
+        ? 0
+        : descriptor.representationTier === "structural"
+          ? this.fullGeometryRadius * 0.86
+          : Math.max(0, descriptor.minimumDrawDistanceMeters ?? 0),
+      this.drawDistance(descriptor)
+    );
   }
 
   private generateChunk(descriptor: BuildingChunkDescriptor): Promise<GeneratedChunk> {
@@ -325,6 +410,19 @@ export class BuildingChunkManager {
       this.nextWorker = (this.nextWorker + 1) % this.workers.length;
       worker.postMessage(request);
     });
+  }
+
+  private generateImmediateMassingChunk(descriptor: BuildingChunkDescriptor): GeneratedChunk {
+    const glb = buildBuildingChunkGlb(descriptor.buildings);
+    return {
+      glb,
+      metrics: {
+        vertices: descriptor.buildings.length * 24,
+        triangles: descriptor.buildings.length * 12,
+        instances: descriptor.buildings.length,
+        glbBytes: glb.byteLength
+      }
+    };
   }
 
   private onWorkerResponse(response: BuildingChunkWorkerResponse): void {

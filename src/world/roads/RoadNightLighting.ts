@@ -158,9 +158,18 @@ export function roadLightingProfile(
           ? "alternating"
           : "one-side";
   const probability = roadLightingProbability(segment, settlementIntensity, regionalEmission);
+  const urbanContext = Math.max(settlementIntensity, regionalEmission);
+  const requiredUrbanCorridor =
+    urbanContext >= 0.18 &&
+    ["motorway", "trunk", "primary"].includes(segment.roadClass) &&
+    !activeRoadFlags(segment).has("tunnel");
   return {
     stableSeed,
-    enabled: roadStableUnit(`${seedKey}:enabled`) <= probability,
+    // Major urban corridors carry continuous network luminance. Stochastic
+    // outages belong to fixtures, not to the existence of the entire RoadGraph
+    // rung; otherwise a small streamed tile can deterministically lose every
+    // visible major road at once.
+    enabled: requiredUrbanCorridor || roadStableUnit(`${seedKey}:enabled`) <= probability,
     family,
     spacingMinMeters: minimum * corridorMultiplier,
     spacingMaxMeters: maximum * corridorMultiplier,

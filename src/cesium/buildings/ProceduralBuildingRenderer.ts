@@ -12,6 +12,7 @@ import { BuildingChunkManager } from "./BuildingChunkManager";
 import type { BuildingInstance, IrregularBuildingInstance } from "./BuildingTypes";
 import {
   fitSimpleBuilding,
+  DEFAULT_BUILDING_WORLD_RADII,
   inferBuildingDimensions,
   representationForBuilding,
   resolveRoof,
@@ -32,6 +33,10 @@ interface RenderedBuildingTile {
   simpleCount: number;
   irregularCount: number;
   generatedCount: number;
+  massingCount: number;
+  structuralCount: number;
+  fullVertexCost: number;
+  massingSignature: string;
   candidateSignature: string;
   obstruction?: BillboardCollection;
   obstructionProfiles: readonly BuildingObstructionProfile[];
@@ -45,6 +50,10 @@ export interface ProceduralBuildingStats {
   simpleInstances: number;
   irregularBuildings: number;
   generatedBuildings: number;
+  blueprintBuildings: number;
+  massingInstances: number;
+  structuralBuildings: number;
+  fullBuildings: number;
   drawBatches: number;
   residentChunks: number;
   pendingChunks: number;
@@ -132,6 +141,10 @@ export class ProceduralBuildingRenderer {
   private lastObstructionUpdateMs = 0;
   private obstructionVisible = true;
   private obstructionDetailRadius = 70_000;
+  private maximumMassingInstances = 40_000;
+  private maximumStructuralBuildings = 4_000;
+  private maximumFullBuildings = 1_000;
+  private maximumBuildingVertices = 3_000_000;
 
   constructor(private readonly viewer: Viewer) {
     this.simple = new BuildingChunkManager(viewer);
@@ -149,26 +162,58 @@ export class ProceduralBuildingRenderer {
       collection.push(part);
       parts.set(part.buildingId, collection);
     }
-    const candidates = tile.buildings
-      .flatMap((building) => {
-        const buildingParts = building.parts ?? parts.get(building.id) ?? [];
-        return buildingParts.length > 0
-          ? buildingParts.map((part) => partAsBuilding(part, building))
-          : [building];
-      })
-      .filter(
-        (building) =>
-          representationForBuilding(building, {
-            osmTilesetHealthy,
-            proceduralEnabled: true,
-            premiumMatched: premiumMatch?.(building) ?? false
-          }) === "procedural"
-      );
-    const candidateSignature = candidateSignatureFor(candidates);
-    if (this.tiles.get(key)?.candidateSignature === candidateSignature) return;
-    this.deactivateTile(key);
+    const identities = tile.buildings.flatMap((building) => {
+      const buildingParts = building.parts ?? parts.get(building.id) ?? [];
+      return buildingParts.length > 0
+        ? buildingParts.map((part) => partAsBuilding(part, building))
+        : [building];
+    });
+    const eligibleCandidates = identities.filter(
+      (building) =>
+        representationForBuilding(building, {
+          osmTilesetHealthy,
+          proceduralEnabled: true,
+          premiumMatched: premiumMatch?.(building) ?? false
+        }) === "procedural"
+    );
+    const rank = (left: SemanticBuilding, right: SemanticBuilding) =>
+      inferBuildingDimensions(right).heightMeters - inferBuildingDimensions(left).heightMeters ||
+      left.id.localeCompare(right.id);
+    const otherMassing = [...this.tiles.entries()].reduce(
+      (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.massingCount),
+      0
+    );
+    const otherStructural = [...this.tiles.entries()].reduce(
+      (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.structuralCount),
+      0
+    );
+    const otherFull = [...this.tiles.entries()].reduce(
+      (sum, [tileKey, rendered]) =>
+        sum + (tileKey === key ? 0 : rendered.simpleCount + rendered.irregularCount),
+      0
+    );
+    const otherFullVertices = [...this.tiles.entries()].reduce(
+      (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.fullVertexCost),
+      0
+    );
+    const massingIdentities = [...identities]
+      .sort(rank)
+      .slice(0, Math.max(0, this.maximumMassingInstances - otherMassing));
+    const candidates = [...eligibleCandidates]
+      .sort(rank)
+      .slice(0, Math.max(0, this.maximumStructuralBuildings - otherStructural));
+    const massingSignature = candidateSignatureFor(massingIdentities);
+    const candidateSignature = `${massingSignature}:${candidateSignatureFor(candidates)}`;
+    const previous = this.tiles.get(key);
+    if (previous?.candidateSignature === candidateSignature) return;
+    // Premium coverage only owns the close representation. Its tile refinement
+    // may alter `candidates`, but the semantic massing identities are unchanged.
+    // Preserve that already-uploaded GLB so a detail handoff cannot churn the
+    // persistent city-existence layer on the main thread.
+    const preserveMassing = previous?.massingSignature === massingSignature;
+    this.deactivateTile(key, preserveMassing);
 
-    const allPoints = candidates.flatMap((building) =>
+    const allPoints = identities.flatMap((building) =>
       building.footprint.polygons.flatMap((polygon) => polygon.outer)
     );
     if (allPoints.length === 0) {
@@ -178,6 +223,10 @@ export class ProceduralBuildingRenderer {
         simpleCount: 0,
         irregularCount: 0,
         generatedCount: 0,
+        massingCount: 0,
+        structuralCount: 0,
+        fullVertexCost: 0,
+        massingSignature,
         candidateSignature,
         obstructionProfiles: []
       });
@@ -191,14 +240,14 @@ export class ProceduralBuildingRenderer {
     const originHeight = this.viewer.scene.globe.getHeight(originCartographic) ?? 0;
     const cosLatitude = Math.cos(CesiumMath.toRadians(originLatitude));
     const simpleBuildings: BuildingInstance[] = [];
+    const massingBuildings: BuildingInstance[] = [];
+    const structuralBuildings: BuildingInstance[] = [];
     const irregularBuildings: IrregularBuildingInstance[] = [];
-    const generatedOnly = candidates.every((building) =>
-      building.sources.some((source) => source.dataset.includes("synthetic fallback"))
-    );
+    const proceduralIds = new Set(candidates.map((building) => building.id));
     const obstruction = new BillboardCollection({ scene: this.viewer.scene });
     const obstructionProfiles: BuildingObstructionProfile[] = [];
 
-    for (const building of candidates) {
+    for (const building of massingIdentities) {
       const dimensions = inferBuildingDimensions(building);
       const center = centroid(building);
       const fit = fitSimpleBuilding(building);
@@ -212,6 +261,29 @@ export class ProceduralBuildingRenderer {
           2_166_136_261
         ) >>> 0;
       const minHeight = Math.max(0, building.minHeightMeters ?? (building.minFloor ?? 0) * 3.1);
+      const proxy: BuildingInstance = {
+        eastMeters: (center.longitude - originLongitude) * 111_320 * cosLatitude,
+        northMeters: (center.latitude - originLatitude) * 110_540,
+        baseHeightMeters: terrain - originHeight + minHeight,
+        widthMeters: Math.max(2, fit.widthMeters),
+        depthMeters: Math.max(2, fit.depthMeters),
+        heightMeters: Math.max(2.5, dimensions.heightMeters - minHeight),
+        headingRadians: fit.headingRadians,
+        stableSeed,
+        archetypeCode: archetypeCode(building),
+        numFloors: dimensions.numFloors,
+        styleCode: building.facadeMaterial?.includes("brick")
+          ? 2
+          : building.facadeMaterial?.includes("stucco")
+            ? 1
+            : 0
+      };
+      massingBuildings.push(proxy);
+      // Premium controls the closest representation only. Its semantic
+      // identity and cheap mass remain resident, so de-refinement cannot punch
+      // a skyline hole at medium/far range.
+      if (!proceduralIds.has(building.id)) continue;
+      structuralBuildings.push({ ...proxy });
       const obstructionProfile = buildingObstructionProfile(building);
       if (obstructionProfile.eligible) {
         const vertices = building.footprint.polygons[0]?.outer ?? [];
@@ -219,7 +291,12 @@ export class ProceduralBuildingRenderer {
           const anchor =
             lightIndex === 0 || vertices.length === 0
               ? center
-              : vertices[Math.min(vertices.length - 1, Math.floor((lightIndex * vertices.length) / obstructionProfile.lightCount))];
+              : vertices[
+                  Math.min(
+                    vertices.length - 1,
+                    Math.floor((lightIndex * vertices.length) / obstructionProfile.lightCount)
+                  )
+                ];
           obstruction.add({
             position: Cartesian3.fromDegrees(
               anchor.longitude,
@@ -232,10 +309,7 @@ export class ProceduralBuildingRenderer {
             color: Color.RED.withAlpha(0),
             heightReference: HeightReference.NONE,
             disableDepthTestDistance: 20_000,
-            distanceDisplayCondition: new DistanceDisplayCondition(
-              0,
-              this.obstructionDetailRadius
-            )
+            distanceDisplayCondition: new DistanceDisplayCondition(0, this.obstructionDetailRadius)
           });
           obstructionProfiles.push(obstructionProfile);
         }
@@ -272,37 +346,93 @@ export class ProceduralBuildingRenderer {
       });
     }
 
-    if (simpleBuildings.length > 0) {
+    if (massingBuildings.length > 0 && !preserveMassing) {
       void this.simple
         .loadChunk({
-          id: key,
+          id: `${key}:massing`,
           longitudeDegrees: originLongitude,
           latitudeDegrees: originLatitude,
           originHeightMeters: originHeight,
-          buildings: simpleBuildings,
-          maximumDrawDistanceMeters: generatedOnly ? 160_000 : 90_000,
-          generatedMassing: generatedOnly
+          buildings: massingBuildings,
+          minimumDrawDistanceMeters: DEFAULT_BUILDING_WORLD_RADII.structuralRadius * 0.86,
+          maximumDrawDistanceMeters: DEFAULT_BUILDING_WORLD_RADII.massingRadius,
+          generatedMassing: true,
+          representationTier: "massing"
         })
-        .catch((error) => reportChunkError(`Unable to build simple building tile ${key}.`, error));
+        .catch((error) => reportChunkError(`Unable to build massing tile ${key}.`, error));
     }
-    const irregularChunks = Math.ceil(
-      irregularBuildings.length / MAX_IRREGULAR_BUILDINGS_PER_CHUNK
+    if (structuralBuildings.length > 0) {
+      void this.simple
+        .loadChunk({
+          id: `${key}:structural`,
+          longitudeDegrees: originLongitude,
+          latitudeDegrees: originLatitude,
+          originHeightMeters: originHeight,
+          buildings: structuralBuildings,
+          maximumDrawDistanceMeters: DEFAULT_BUILDING_WORLD_RADII.structuralRadius,
+          generatedMassing: false,
+          representationTier: "structural"
+        })
+        .catch((error) => reportChunkError(`Unable to build structural tile ${key}.`, error));
+    }
+    const remainingFull = Math.max(0, this.maximumFullBuildings - otherFull);
+    const fullVertexBudget = Math.max(0, this.maximumBuildingVertices - otherFullVertices);
+    let remainingFullVertices = fullVertexBudget;
+    const admittedSimple = simpleBuildings.slice(
+      0,
+      Math.min(remainingFull, Math.floor(remainingFullVertices / 24))
     );
+    remainingFullVertices -= admittedSimple.length * 24;
+    if (admittedSimple.length > 0) {
+      void this.simple
+        .loadChunk({
+          id: `${key}:full:simple`,
+          longitudeDegrees: originLongitude,
+          latitudeDegrees: originLatitude,
+          originHeightMeters: originHeight,
+          buildings: admittedSimple,
+          maximumDrawDistanceMeters: DEFAULT_BUILDING_WORLD_RADII.fullGeometryRadius,
+          generatedMassing: false,
+          representationTier: "full"
+        })
+        .catch((error) => reportChunkError(`Unable to build full simple tile ${key}.`, error));
+    }
+    const remainingIrregular = Math.max(0, remainingFull - admittedSimple.length);
+    const admittedIrregular: IrregularBuildingInstance[] = [];
+    for (const irregular of irregularBuildings.slice(0, remainingIrregular)) {
+      const footprintVertices = irregular.building.footprint.polygons.reduce(
+        (sum, polygon) =>
+          sum +
+          Math.max(0, polygon.outer.length - 1) +
+          (polygon.holes ?? []).reduce(
+            (holeSum, hole) => holeSum + Math.max(0, hole.length - 1),
+            0
+          ),
+        0
+      );
+      // Conservative proxy for duplicated wall, roof, normal and bevel vertices.
+      const vertexCost = Math.max(24, footprintVertices * 12);
+      if (vertexCost > remainingFullVertices) continue;
+      admittedIrregular.push(irregular);
+      remainingFullVertices -= vertexCost;
+    }
+    const irregularChunks = Math.ceil(admittedIrregular.length / MAX_IRREGULAR_BUILDINGS_PER_CHUNK);
     for (let chunkIndex = 0; chunkIndex < irregularChunks; chunkIndex += 1) {
-      const chunk = irregularBuildings.slice(
+      const chunk = admittedIrregular.slice(
         chunkIndex * MAX_IRREGULAR_BUILDINGS_PER_CHUNK,
         (chunkIndex + 1) * MAX_IRREGULAR_BUILDINGS_PER_CHUNK
       );
       void this.simple
         .loadChunk({
-          id: `${key}:irregular:${chunkIndex}`,
+          id: `${key}:full:irregular:${chunkIndex}`,
           longitudeDegrees: originLongitude,
           latitudeDegrees: originLatitude,
           originHeightMeters: originHeight,
           buildings: [],
           irregularBuildings: chunk,
-          maximumDrawDistanceMeters: generatedOnly ? 160_000 : 90_000,
-          generatedMassing: generatedOnly
+          maximumDrawDistanceMeters: DEFAULT_BUILDING_WORLD_RADII.fullGeometryRadius,
+          generatedMassing: false,
+          representationTier: "full"
         })
         .catch((error) =>
           reportChunkError(`Unable to build irregular building tile ${key}:${chunkIndex}.`, error)
@@ -313,24 +443,30 @@ export class ProceduralBuildingRenderer {
     else obstruction.destroy();
     this.tiles.set(key, {
       irregularChunks,
-      buildingCount: candidates.length,
-      simpleCount: simpleBuildings.length,
-      irregularCount: irregularBuildings.length,
+      buildingCount: identities.length,
+      simpleCount: admittedSimple.length,
+      irregularCount: admittedIrregular.length,
       generatedCount: candidates.filter((building) =>
         building.sources.some((source) => source.dataset.includes("synthetic fallback"))
       ).length,
+      massingCount: massingBuildings.length,
+      structuralCount: structuralBuildings.length,
+      fullVertexCost: fullVertexBudget - remainingFullVertices,
+      massingSignature,
       candidateSignature,
       obstruction: hasObstruction ? obstruction : undefined,
       obstructionProfiles
     });
   }
 
-  deactivateTile(key: string): void {
+  deactivateTile(key: string, preserveMassing = false): void {
     const tile = this.tiles.get(key);
-    this.simple.unloadChunk(key);
+    if (!preserveMassing) this.simple.unloadChunk(`${key}:massing`);
+    this.simple.unloadChunk(`${key}:structural`);
+    this.simple.unloadChunk(`${key}:full:simple`);
     if (tile?.obstruction) this.viewer.scene.primitives.remove(tile.obstruction);
     for (let chunkIndex = 0; chunkIndex < (tile?.irregularChunks ?? 0); chunkIndex += 1) {
-      this.simple.unloadChunk(`${key}:irregular:${chunkIndex}`);
+      this.simple.unloadChunk(`${key}:full:irregular:${chunkIndex}`);
     }
     this.tiles.delete(key);
   }
@@ -347,9 +483,9 @@ export class ProceduralBuildingRenderer {
       for (let index = 0; index < tile.obstructionProfiles.length; index += 1) {
         const profile = tile.obstructionProfiles[index];
         const intensity = obstructionLightIntensity(profile, simulationSeconds) * state.nightFactor;
-        tile.obstruction.get(index).color = (profile.whiteStrobe ? Color.WHITE : Color.RED).withAlpha(
-          intensity
-        );
+        tile.obstruction.get(index).color = (
+          profile.whiteStrobe ? Color.WHITE : Color.RED
+        ).withAlpha(intensity);
       }
     }
   }
@@ -366,6 +502,26 @@ export class ProceduralBuildingRenderer {
     this.simple.setGeneratedMassingRadius(radiusMeters);
   }
 
+  setRepresentationRadii(input: {
+    massingRadius: number;
+    structuralRadius: number;
+    fullGeometryRadius: number;
+  }): void {
+    this.simple.setRepresentationRadii(input);
+  }
+
+  setRepresentationCaps(input: {
+    maxMassingInstances: number;
+    maxStructuralBuildings: number;
+    maxFullBuildings: number;
+    maxBuildingVertices: number;
+  }): void {
+    this.maximumMassingInstances = Math.max(1_000, Math.floor(input.maxMassingInstances));
+    this.maximumStructuralBuildings = Math.max(100, Math.floor(input.maxStructuralBuildings));
+    this.maximumFullBuildings = Math.max(25, Math.floor(input.maxFullBuildings));
+    this.maximumBuildingVertices = Math.max(50_000, Math.floor(input.maxBuildingVertices));
+  }
+
   setObstructionDetailRadius(radius: number): void {
     const next = Math.max(1_000, radius);
     if (Math.abs(next - this.obstructionDetailRadius) < 1_000) return;
@@ -373,7 +529,10 @@ export class ProceduralBuildingRenderer {
     for (const tile of this.tiles.values()) {
       if (!tile.obstruction) continue;
       for (let index = 0; index < tile.obstruction.length; index += 1) {
-        tile.obstruction.get(index).distanceDisplayCondition = new DistanceDisplayCondition(0, next);
+        tile.obstruction.get(index).distanceDisplayCondition = new DistanceDisplayCondition(
+          0,
+          next
+        );
       }
     }
   }
@@ -381,7 +540,12 @@ export class ProceduralBuildingRenderer {
   setVisibility(simple: boolean, irregular: boolean, obstruction = simple): void {
     this.obstructionVisible = obstruction;
     this.simple.setVisibility(simple, irregular);
-    for (const tile of this.tiles.values()) if (tile.obstruction) tile.obstruction.show = obstruction;
+    for (const tile of this.tiles.values())
+      if (tile.obstruction) tile.obstruction.show = obstruction;
+  }
+
+  setTierVisibility(input: { massing: boolean; structural: boolean; full: boolean }): void {
+    this.simple.setTierVisibility(input);
   }
 
   get stats(): ProceduralBuildingStats {
@@ -389,6 +553,9 @@ export class ProceduralBuildingRenderer {
     let simpleInstances = 0;
     let irregularBuildings = 0;
     let generatedBuildings = 0;
+    let massingInstances = 0;
+    let structuralBuildings = 0;
+    let fullBuildings = 0;
     let batches = 0;
     let obstructionLights = 0;
     for (const tile of this.tiles.values()) {
@@ -396,7 +563,14 @@ export class ProceduralBuildingRenderer {
       simpleInstances += tile.simpleCount;
       irregularBuildings += tile.irregularCount;
       generatedBuildings += tile.generatedCount;
-      batches += Number(tile.simpleCount > 0) + tile.irregularChunks;
+      massingInstances += tile.massingCount;
+      structuralBuildings += tile.structuralCount;
+      fullBuildings += tile.simpleCount + tile.irregularCount;
+      batches +=
+        Number(tile.massingCount > 0) +
+        Number(tile.structuralCount > 0) +
+        Number(tile.simpleCount > 0) +
+        tile.irregularChunks;
       obstructionLights += tile.obstruction?.length ?? 0;
     }
     const chunks = this.simple.stats;
@@ -406,6 +580,10 @@ export class ProceduralBuildingRenderer {
       simpleInstances,
       irregularBuildings,
       generatedBuildings,
+      blueprintBuildings: buildings,
+      massingInstances,
+      structuralBuildings,
+      fullBuildings,
       drawBatches: batches,
       residentChunks: chunks.residentChunks,
       pendingChunks: chunks.pendingChunks,

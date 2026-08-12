@@ -23,6 +23,7 @@ import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
 import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
 import { nextImageryDebugMode } from "../cesium/PlanetImagery";
+import { nextCivilizationDebugMode } from "../cesium/SemanticCivilizationSystem";
 import { deriveAtmosphericState, type AtmosphericState } from "../world/weather/AtmosphericState";
 import { WEATHER_PRESETS } from "../world/weather/WeatherDirector";
 import { ContrailSystem } from "../effects/ContrailSystem";
@@ -99,7 +100,10 @@ import {
   type AirportElevationFix
 } from "../cesium/CesiumRunwayElevations";
 import type { RenderLocalCameraState } from "../cesium/CesiumCameraMath";
-import { readCesiumFlightConfig } from "../cesium/CesiumFlightConfig";
+import {
+  readCesiumFlightConfig,
+  resolveDevelopmentSemanticManifestUrl
+} from "../cesium/CesiumFlightConfig";
 import {
   buildRegionalTerrainSnapshot,
   buildRegionalTerrainSnapshotFromElevations,
@@ -743,12 +747,15 @@ export class Game {
   ): Promise<void> {
     try {
       const baseConfig = readCesiumFlightConfig();
-      const devManifest = import.meta.env.DEV
-        ? new URLSearchParams(window.location.search).get("semanticManifest")
-        : null;
+      const semanticWorldManifestUrl = import.meta.env.DEV
+        ? await resolveDevelopmentSemanticManifestUrl(
+            baseConfig.semanticWorldManifestUrl,
+            new URLSearchParams(window.location.search).get("semanticManifest")
+          )
+        : baseConfig.semanticWorldManifestUrl;
       const runtime = await createCesiumFlightViewer(host, {
         ...baseConfig,
-        semanticWorldManifestUrl: devManifest || baseConfig.semanticWorldManifestUrl,
+        semanticWorldManifestUrl,
         worldSource
       });
       if (this.disposed || !this.acceptCesiumRuntime || generation !== this.worldSourceGeneration) {
@@ -1755,29 +1762,10 @@ export class Game {
   private readonly onCivilizationDebug = (): void => {
     const performance = this.cesium?.performance;
     if (!performance) return;
-    const modes = [
-      "final",
-      "imagery-only",
-      "roadgraph",
-      "procedural-roads",
-      "building-footprints",
-      "premium-only",
-      "procedural-only",
-      "fallback-only",
-      "clusters-only",
-      "aggregate-only",
-      "floors-only",
-      "windows-only",
-      "road-lights-only",
-      "road-glow-only",
-      "streetlamps-only",
-      "traffic-only",
-      "airport-lights-only",
-      "obstruction-lights-only",
-      "no-lighting"
-    ] as const;
-    const current = modes.indexOf(performance.civilizationDebug);
-    performance.setCivilizationDebug(modes[(current + 1) % modes.length]);
+    // Cycles through `CIVILIZATION_DEBUG_MODES` itself rather than a copy of
+    // it: this list had already drifted once, and a mode the hotkey cannot
+    // reach is a debug mode that effectively does not exist.
+    performance.setCivilizationDebug(nextCivilizationDebugMode(performance.civilizationDebug));
   };
 
   /** DEV benchmark entry point; completion is returned as `jla-benchmark-complete`. */
@@ -1799,7 +1787,7 @@ export class Game {
     durationSeconds?: number;
   }): void {
     if (!import.meta.env.DEV) return;
-    const target = detail.target ?? (this.settings.frameRateTarget ?? "auto");
+    const target = detail.target ?? this.settings.frameRateTarget ?? "auto";
     useGameStore.getState().updateSettings({ frameRateTarget: target });
     this.benchmarkCapture = {
       benchmark: detail.benchmark,
@@ -1825,9 +1813,7 @@ export class Game {
     });
   }
 
-  private readonly onGovernorDebug = (
-    event: CustomEvent<FrameGovernorDebugOverride>
-  ): void => {
+  private readonly onGovernorDebug = (event: CustomEvent<FrameGovernorDebugOverride>): void => {
     this.setGovernorDebug(event.detail);
   };
 
@@ -1848,10 +1834,7 @@ export class Game {
     // delta so a background-tab pause cannot consume the whole interval.
     const frameSeconds = Math.min(0.25, Math.max(0, frameMs / 1000));
     if (capture.warmupSecondsRemaining > 0) {
-      capture.warmupSecondsRemaining = Math.max(
-        0,
-        capture.warmupSecondsRemaining - frameSeconds
-      );
+      capture.warmupSecondsRemaining = Math.max(0, capture.warmupSecondsRemaining - frameSeconds);
       const status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
       if (status) {
         status.textContent = JSON.stringify({
@@ -1871,11 +1854,9 @@ export class Game {
       cpuMs,
       gpuMs:
         this.cesiumGpuTimer || this.threeGpuTimer
-          ? (this.cesiumGpuTimer?.milliseconds ?? 0) +
-            (this.threeGpuTimer?.milliseconds ?? 0)
+          ? (this.cesiumGpuTimer?.milliseconds ?? 0) + (this.threeGpuTimer?.milliseconds ?? 0)
           : null,
-      drawCalls:
-        this.renderer.renderer.info.render.calls + (civilization?.cesiumCommands ?? 0),
+      drawCalls: this.renderer.renderer.info.render.calls + (civilization?.cesiumCommands ?? 0),
       triangles:
         this.renderer.renderer.info.render.triangles + (civilization?.cesiumTriangles ?? 0),
       roadVertices: civilization?.roadRenderedVertices ?? 0,
@@ -1909,17 +1890,13 @@ export class Game {
       irregularBuildings: civilization?.irregularBuildings ?? 0,
       premiumMatchedIdentities: civilization?.premiumMatchedIdentities ?? 0,
       premiumPendingRepresentations: civilization?.premiumPendingRepresentations ?? 0,
-      proceduralRecoveryRepresentations:
-        civilization?.proceduralRecoveryRepresentations ?? 0,
+      proceduralRecoveryRepresentations: civilization?.proceduralRecoveryRepresentations ?? 0,
       frameBudget: {
         ...this.frameGovernor.state,
         budget: { ...this.frameGovernor.state.budget }
       }
     });
-    capture.sampleSecondsRemaining = Math.max(
-      0,
-      capture.sampleSecondsRemaining - frameSeconds
-    );
+    capture.sampleSecondsRemaining = Math.max(0, capture.sampleSecondsRemaining - frameSeconds);
     if (capture.frames.length % 30 === 0) {
       const status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
       if (status) {
@@ -2180,6 +2157,18 @@ export class Game {
     this.cameraController.snapTo(this.player);
   }
 
+  setDebugCameraLook(yawDegrees: number, pitchDegrees: number): void {
+    this.cameraController.snapTo(this.player);
+    this.cameraController.setLookAngles(
+      THREE.MathUtils.degToRad(Number.isFinite(yawDegrees) ? yawDegrees : 0),
+      THREE.MathUtils.degToRad(Number.isFinite(pitchDegrees) ? pitchDegrees : 0)
+    );
+  }
+
+  setDebugAircraftVisibility(visible: boolean): void {
+    this.player.group.visible = visible;
+  }
+
   /** Live planetary telemetry for the debug overlay. */
   getPlanetaryDebug() {
     const geo = this.origin.renderLocalToGeodetic(this.player.position);
@@ -2229,6 +2218,12 @@ export class Game {
   };
 
   private readonly update = (dt: number, elapsed: number, rawDt: number): void => {
+    if (import.meta.env.DEV) {
+      // Keep the live-QA handle authoritative across React StrictMode/HMR
+      // cleanup races. Browser acceptance uses it to pose the camera and pulse
+      // a deterministic turn; production never exposes the instance.
+      (window as unknown as Record<string, unknown>).__JL = this;
+    }
     const frameStartedAt = performance.now();
     this.frameGovernor.observeDisplayFrame(rawDt * 1000);
     const store = useGameStore.getState();
@@ -2280,8 +2275,7 @@ export class Game {
           cpuMs: this.frameCpuEmaMs,
           gpuMs:
             this.cesiumGpuTimer || this.threeGpuTimer
-              ? (this.cesiumGpuTimer?.milliseconds ?? 0) +
-                (this.threeGpuTimer?.milliseconds ?? 0)
+              ? (this.cesiumGpuTimer?.milliseconds ?? 0) + (this.threeGpuTimer?.milliseconds ?? 0)
               : null,
           streamingQueue:
             (civilizationQueue?.roadTilesPending ?? 0) +
@@ -2404,7 +2398,8 @@ export class Game {
         this.atmosphericState.atmosphericDensity,
         this.atmosphericState.cloudCoverage * 0.55,
         this.atmosphericState.precipitation * 0.8
-      )
+      ),
+      cesium.performance.imageryTelemetry.groundMetresPerPixel
     );
     cesium.airports.setLightVisibility(
       ["final", "airport-lights-only"].includes(cesium.performance.civilizationDebug)
@@ -3012,6 +3007,7 @@ export class Game {
         ? {
             ...this.cesium.performance.civilizationTelemetry,
             airportLights: this.cesium.airports.lightCount,
+            airportLightTelemetry: this.cesium.airports.telemetry,
             airportSurfaceDeltaMeters: this.cesium.airports.surfaceFixtureMaxDeltaMeters
           }
         : null,

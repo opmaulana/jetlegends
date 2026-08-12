@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { roadAwareFallbackBuildings } from "../../src/world/buildings";
+import {
+  footprintClearsRoadGraph,
+  roadAwareFallbackBuildings,
+  roadExclusionHalfWidth
+} from "../../src/world/buildings";
 import type { RoadGraphTile, RoadSegment } from "../../src/world/roads";
 
 const road: RoadSegment = {
@@ -38,6 +42,29 @@ describe("road-aware synthetic fallback", () => {
     expect(roadAwareFallbackBuildings(tile, { ...context, placementAllowed: () => false })).toEqual(
       []
     );
+    expect(
+      first.every((building) =>
+        building.footprint.polygons.every((polygon) =>
+          footprintClearsRoadGraph(polygon.outer, tile)
+        )
+      )
+    ).toBe(true);
+  });
+
+  it("rejects a footprint whose edge enters the pavement corridor even when its center is safe", () => {
+    expect(roadExclusionHalfWidth(road)).toBeGreaterThan(3);
+    expect(
+      footprintClearsRoadGraph(
+        [
+          { longitude: 0.004, latitude: 0.0002 },
+          { longitude: 0.006, latitude: 0.0002 },
+          { longitude: 0.006, latitude: -0.00001 },
+          { longitude: 0.004, latitude: -0.00001 },
+          { longitude: 0.004, latitude: 0.0002 }
+        ],
+        tile
+      )
+    ).toBe(false);
   });
 
   it("fills only local gaps when real footprint geometry is available", () => {
@@ -67,14 +94,18 @@ describe("road-aware synthetic fallback", () => {
       realBuildings: [known],
       placementAllowed: () => true
     });
+    const before = JSON.stringify(known);
     expect(generated.length).toBeGreaterThan(0);
-    expect(roadAwareFallbackBuildings(tile, {
-      populationDensity: 5_000,
-      realBuildingCount: 1,
-      realBuildings: [known],
-      placementAllowed: () => true
-    })).toEqual(generated);
+    expect(
+      roadAwareFallbackBuildings(tile, {
+        populationDensity: 5_000,
+        realBuildingCount: 1,
+        realBuildings: [known],
+        placementAllowed: () => true
+      })
+    ).toEqual(generated);
     expect(generated.every((building) => building.id.startsWith("jl:fallback:street:"))).toBe(true);
+    expect(JSON.stringify(known)).toBe(before);
   });
 
   it("does not place frontage beside motorways, tracks or paths", () => {

@@ -38,6 +38,15 @@ export interface SemanticWorldManifest {
   attribution: readonly string[];
   sourceAttribution?: Readonly<Record<string, readonly string[]>>;
   featureFlags?: Readonly<Record<string, boolean>>;
+  /** Exact adaptive leaf addresses emitted for each theme. */
+  tileIndex?: Partial<Record<SemanticTileKind, readonly SemanticTileAddress[]>>;
+}
+
+export interface SemanticTileBounds {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
 }
 
 export interface SemanticTileEnvelope<T> {
@@ -118,6 +127,66 @@ export function webMercatorTileFor(
       )
     )
   };
+}
+
+export function semanticTileBounds(address: SemanticTileAddress): SemanticTileBounds {
+  const scale = 2 ** address.z;
+  const longitude = (x: number) => (x / scale) * 360 - 180;
+  const latitude = (y: number) =>
+    (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / scale))) * 180) / Math.PI;
+  return {
+    west: longitude(address.x),
+    east: longitude(address.x + 1),
+    north: latitude(address.y),
+    south: latitude(address.y + 1)
+  };
+}
+
+export function geodesicDistanceMeters(
+  latitudeA: number,
+  longitudeA: number,
+  latitudeB: number,
+  longitudeB: number
+): number {
+  const radians = Math.PI / 180;
+  const aLatitude = latitudeA * radians;
+  const bLatitude = latitudeB * radians;
+  const deltaLatitude = (latitudeB - latitudeA) * radians;
+  const deltaLongitude = ((((longitudeB - longitudeA + 540) % 360) - 180) * Math.PI) / 180;
+  const chord =
+    Math.sin(deltaLatitude * 0.5) ** 2 +
+    Math.cos(aLatitude) * Math.cos(bLatitude) * Math.sin(deltaLongitude * 0.5) ** 2;
+  return 6_371_008.8 * 2 * Math.atan2(Math.sqrt(chord), Math.sqrt(Math.max(0, 1 - chord)));
+}
+
+/** Conservative circle/mercator-cell intersection for indexed adaptive leaves. */
+export function semanticTileIntersectsRadius(
+  address: SemanticTileAddress,
+  latitude: number,
+  longitude: number,
+  radiusMeters: number
+): boolean {
+  const bounds = semanticTileBounds(address);
+  const nearestLatitude = Math.max(bounds.south, Math.min(bounds.north, latitude));
+  const nearestLongitude = Math.max(bounds.west, Math.min(bounds.east, longitude));
+  return (
+    geodesicDistanceMeters(latitude, longitude, nearestLatitude, nearestLongitude) <=
+    Math.max(0, radiusMeters)
+  );
+}
+
+export function semanticTileCenterDistanceMeters(
+  address: SemanticTileAddress,
+  latitude: number,
+  longitude: number
+): number {
+  const bounds = semanticTileBounds(address);
+  return geodesicDistanceMeters(
+    latitude,
+    longitude,
+    (bounds.south + bounds.north) * 0.5,
+    (bounds.west + bounds.east) * 0.5
+  );
 }
 
 export function neighboringTiles(

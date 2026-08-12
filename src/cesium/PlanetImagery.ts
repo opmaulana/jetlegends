@@ -22,17 +22,16 @@ import type { CesiumWorldSource } from "./CesiumWorldSource";
  *            ↓
  *   Sentinel-2  (3954)       THE EARTH — always, day and night
  *            ↓
- *   local detail             Cesium or Google, where close enough to matter
+ *   Earth at Night (3812)    far-scale human emission; fades by 50 m/px
  *            ↓
- *   Earth at Night (3812)    human light emission, night side, every altitude
+ *   local detail             Cesium or Google, where close enough to matter
  * ```
  *
- * The ordering is load-bearing, and night is on **top**. Putting it beneath the
- * detail layer meant a descent buried it and the ground reverted to what the
- * imagery really is — daytime satellite. Night is a lighting condition, not a
- * zoom level, so it stays above everything and is *faded* with ground
- * resolution instead of covered: full strength from orbit, a luminous wash on
- * the runway. See `earthAtNightAlphaFor` and `IMAGERY_ORDER`.
+ * The ordering is load-bearing: Earth at Night augments the global base, while
+ * local photographic detail owns descent. Black Marble is faded to zero by
+ * 50 m/px before its coarse texels can be magnified. Darkness itself comes from
+ * globe lighting plus the night tone applied to both photographic layers. See
+ * `earthAtNightAlphaFor` and `IMAGERY_ORDER`.
  *
  * ## Natural Earth II is deliberately absent
  *
@@ -57,18 +56,13 @@ export const NATURAL_EARTH_II_ION_ASSET_ID = 3813;
 /**
  * Where a layer sits in the stack. Lower renders first, higher paints over.
  *
- * ## Why night sits on top, above local detail
+ * ## Why local detail sits above Earth at Night
  *
- * The earlier ordering put Earth at Night beneath local detail, so descending
- * toward an airport buried the night layer and the ground reverted to what it
- * really is — *daytime* satellite imagery. Flying at 2 a.m. over a city that
- * looks like noon is a worse failure than the one that ordering was avoiding.
- *
- * Night is a lighting condition, not a zoom level. It therefore stays on top at
- * every altitude, and the smearing problem is solved by *fading* it instead of
- * *covering* it — see `earthAtNightAlphaFor`. Black Marble is roughly 500 m per
- * pixel, so at runway scale it must contribute a luminous wash rather than a
- * magnified texture.
+ * Black Marble is roughly 500 m per pixel, so it is a global emission tier, not
+ * a local night basemap. It sits above Sentinel but below local detail and fades
+ * completely before its source resolution becomes visible. Sentinel and local
+ * detail are darkened directly at night, so removing 3812 during descent cannot
+ * reveal a daytime-looking surface.
  *
  * Cesium orders by insertion index, so these are the indices the layers are
  * added at — expressed as a named scale so the intent survives someone adding a
@@ -166,6 +160,30 @@ export const DEFAULT_EARTH_AT_NIGHT: EarthAtNightSettings = {
   colorKeyThreshold: 0.03
 };
 
+/** Tone controls applied to daytime photography as local night deepens. */
+export interface NightImageryTone {
+  brightness: number;
+  contrast: number;
+  gamma: number;
+  saturation: number;
+}
+
+/**
+ * Make Sentinel and local-detail photography unmistakably nocturnal without
+ * fading either layer. Cesium globe lighting remains enabled for the physical
+ * terminator, while this bounded tone curve closes the gap on render paths
+ * where imagery otherwise retains near-daytime luminance after sunset.
+ */
+export function nightImageryTone(nightFactor: number): NightImageryTone {
+  const night = Number.isFinite(nightFactor) ? Math.min(1, Math.max(0, nightFactor)) : 0;
+  return {
+    brightness: 1 - night * 0.76,
+    contrast: 1 + night * 0.12,
+    gamma: 1 - night * 0.16,
+    saturation: 1 - night * 0.58
+  };
+}
+
 /** Which global imagery a world source uses. */
 export interface PlanetImageryPlan {
   /** Sentinel-2 as layer zero. */
@@ -221,9 +239,7 @@ export function applyEarthAtNightSettings(
   // `colorToAlpha` keys a colour toward transparency; null disables it.
   // Cesium types `colorToAlpha` as non-optional but treats undefined as "no
   // keying", which is the only way to turn it off once set.
-  layer.colorToAlpha = (settings.colorKeyEnabled
-    ? Color.BLACK.clone()
-    : undefined) as Color;
+  layer.colorToAlpha = (settings.colorKeyEnabled ? Color.BLACK.clone() : undefined) as Color;
   layer.colorToAlphaThreshold = settings.colorKeyThreshold;
 }
 
@@ -361,25 +377,24 @@ export function detailBlendFor(
   return Math.min(1, Math.max(0, t));
 }
 
-
 /**
- * Earth-at-Night's effective layer alpha, coupled to the local-detail blend.
+ * Earth-at-Night's effective layer alpha, coupled to civilization LOD.
  *
  * ## The rule this encodes
  *
- * Earth at Night belongs to the **global imagery tier**, exactly like Sentinel's
- * coarse levels. It is not a night texture for local flight — Black Marble has
- * nowhere near the resolution — so its strength is simply the inverse of how
- * much the local-detail provider has taken over:
+ * Earth at Night belongs to the **global imagery tier**. It is not a night
+ * texture for local flight, so its strength follows `earthNightWeight` from the
+ * civilization ladder rather than waiting for the independent basemap-detail
+ * blend to finish:
  *
  * ```
- *   alpha = nightStrength × (1 − smoothstep(detailBlend))
+ *   alpha = nightStrength × earthNightWeight
  * ```
  *
  * ```
- *   detailBlend  0.00   orbit      alpha ≈ 0.18
- *   detailBlend  0.50   descent    alpha ≈ 0.09
- *   detailBlend  1.00   local      alpha  = 0
+ *   weight  1.00   orbit       alpha ≈ 0.18
+ *   weight  0.45   transition  alpha ≈ 0.08
+ *   weight  0.00   ≤50 m/px     alpha  = 0
  * ```
  *
  * ## Why there is no floor any more
@@ -396,14 +411,12 @@ export function detailBlendFor(
  * add it from a global dataset.
  */
 export function earthAtNightAlphaFor(
-  detailBlend: number,
+  earthNightWeight: number,
   settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT
 ): number {
-  const blend = Number.isFinite(detailBlend)
-    ? Math.min(1, Math.max(0, detailBlend))
+  const globalTier = Number.isFinite(earthNightWeight)
+    ? Math.min(1, Math.max(0, earthNightWeight))
     : 0;
-  // Smoothstep so the handover has no visible step as detail arrives.
-  const globalTier = 1 - blend * blend * (3 - 2 * blend);
   const strength = Math.max(0, settings.nightStrength);
   return Math.min(EARTH_AT_NIGHT_MAX_ALPHA, strength * globalTier);
 }
@@ -502,9 +515,13 @@ export interface ImageryLayerTargets {
 export function imageryDebugTargets(
   mode: ImageryDebugMode,
   detailBlend: number,
-  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT
+  settings: EarthAtNightSettings = DEFAULT_EARTH_AT_NIGHT,
+  earthNightWeight?: number
 ): ImageryLayerTargets {
   const blend = Math.min(1, Math.max(0, Number.isFinite(detailBlend) ? detailBlend : 0));
+  // Preserve the imagery-only helper contract when no LOD is supplied. The
+  // live renderer always provides the actual civilization-ladder weight.
+  const nightLod = earthNightWeight ?? 1 - blend * blend * (3 - 2 * blend);
 
   switch (mode) {
     case "sentinel":
@@ -549,9 +566,9 @@ export function imageryDebugTargets(
     default:
       return {
         sentinelAlpha: 1,
-        nightAlpha: earthAtNightAlphaFor(blend, settings),
+        nightAlpha: earthAtNightAlphaFor(nightLod, settings),
         nightDayAlpha: settings.dayAlpha,
-        nightShow: earthAtNightAlphaFor(blend, settings) > 0.002,
+        nightShow: earthAtNightAlphaFor(nightLod, settings) > 0.002,
         detailAlpha: blend,
         detailShow: blend > 0.001
       };

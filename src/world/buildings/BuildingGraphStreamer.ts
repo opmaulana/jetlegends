@@ -23,6 +23,7 @@ export class BuildingGraphStreamer {
       endpoint: manifest.buildings,
       overtureRelease: manifest.overtureRelease,
       availableLevels: manifest.availableLevels,
+      indexedAddresses: manifest.tileIndex?.buildings,
       validateFeature: (tile) =>
         Array.isArray(tile.buildings) &&
         tile.buildings.every(isSemanticBuilding) &&
@@ -50,6 +51,9 @@ export class BuildingGraphStreamer {
   }
   get activeTiles(): readonly SemanticTileEnvelope<BuildingGraphTile>[] {
     return this.streamer.activeTiles;
+  }
+  get activeTileUrls(): readonly string[] {
+    return this.streamer.activeTileUrls;
   }
   update(positions: readonly SemanticStreamPosition[], mpp: number, radius = 1): void {
     this.streamer.update(positions, mpp, radius);

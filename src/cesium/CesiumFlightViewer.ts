@@ -25,17 +25,17 @@ import {
   sampleTerrainMostDetailed
 } from "cesium";
 import type { SkyModelState } from "../game/SkyModel";
-import type { NightLightingQuality } from "../world/night";
+import { civilizationLodWeights, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
 import { CesiumAirportLayer } from "./CesiumAirportLayer";
 import {
-  IMAGERY_ORDER,
   detailBlendFor,
   enforceImageryLayerOrder,
   imageryDebugTargets,
+  nightImageryTone,
   type ImageryDebugMode,
   groundMetresPerPixel,
   createEarthAtNightLayer,
@@ -120,7 +120,12 @@ export interface BuildingStreamingTileset {
 }
 
 /** Baseline building refinement error; the performance controller floats above it. */
-export const BUILDING_BASE_SCREEN_SPACE_ERROR = 16;
+// Semantic massing guarantees that the whole city already exists, so the
+// premium tileset is a refinement layer rather than the sole representation.
+// A map-view default of 16 over-refines thousands of individual OSM meshes in
+// a fast flight viewport (roughly 1,600 Cesium commands over Manhattan). Keep
+// the premium silhouette, but spend detail where projected size warrants it.
+export const BUILDING_BASE_SCREEN_SPACE_ERROR = 32;
 
 /**
  * Make city streaming a *regional* decision instead of per-tile pop-in.
@@ -564,13 +569,13 @@ export async function createCesiumFlightViewer(
   // Sentinel is already the base (index 0). Everything else is *appended*, so
   // the stack order is whatever order these blocks run in.
   //
-  // Deliberately not `add(layer, IMAGERY_ORDER.x)`: Cesium's absolute index has
+  // Deliberately not `add(layer, a fixed index)`: Cesium's absolute index has
   // to be within the collection's current length, so adding the night layer at
   // index 2 when only Sentinel exists throws — and because this runs during
   // viewer construction, that failure took the whole world down and dropped the
   // player into the procedural fallback. Appending cannot be out of range.
 
-  // Local detail: above Sentinel, below night. Starts fully transparent and is
+  // Local detail: above Sentinel and Earth at Night. Starts fully transparent and is
   // blended in by ground resolution — see `detailBlendFor`.
   let detailLayer: ImageryLayer | undefined;
   if (planetImageryPlan(worldSource).localDetail && config.useIon) {
@@ -592,12 +597,13 @@ export async function createCesiumFlightViewer(
     }
   }
 
-  // Earth at Night: on top, at every altitude. It contributes nothing on the
+  // Earth at Night: a far-scale emission tier above Sentinel and below local
+  // detail. It contributes nothing on the
   // sunlit side (dayAlpha = 0), so one orbital frame can show daylight, the
   // terminator and city lights at once — Cesium masks it by real illumination
   // geometry rather than by a global "is it night for the player" flag, which
-  // would be wrong for any camera seeing more than one time zone. Faded rather
-  // than covered on descent; see `earthAtNightAlphaFor`.
+  // would be wrong for any camera seeing more than one time zone. Its LOD alpha
+  // reaches zero before local magnification; see `earthAtNightAlphaFor`.
   let earthAtNight: ImageryLayer | undefined;
   if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
     const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
@@ -611,35 +617,17 @@ export async function createCesiumFlightViewer(
     }
   }
 
-  // The stack is produced by the *order these blocks run in*, which no unit
-  // test can protect — reordering them would silently bury the night layer
-  // again, which is exactly the defect this ordering exists to fix. Checked
-  // here, where it is cheap and where a mistake is still obvious.
-  if (earthAtNight && detailLayer) {
-    const layers = viewer.imageryLayers;
-    const nightAboveDetail = layers.indexOf(earthAtNight) > layers.indexOf(detailLayer);
-    if (!nightAboveDetail) {
-      console.error(
-        "Imagery stack is inverted: Earth at Night must sit above local detail" +
-          ` (expected ${IMAGERY_ORDER.earthAtNight} > ${IMAGERY_ORDER.localDetail}).`
-      );
-    }
-  }
-
   // Provider promises resolve independently, so insertion order is not
   // something the code above can guarantee. Force the architectural stack and
-  // report if it had drifted — a night overlay that ends up above the detail
-  // layer is exactly how Black Marble came to cover Google's imagery.
+  // keep the operation silent: correction is an expected consequence of async
+  // provider completion, while the final order is asserted by unit tests.
   {
-    const ordered = enforceImageryLayerOrder(
+    enforceImageryLayerOrder(
       viewer.imageryLayers,
       standardSources?.baseLayer,
       earthAtNight,
       detailLayer ? [detailLayer] : []
     );
-    if (!ordered) {
-      console.warn("Imagery layers were out of order; corrected to Sentinel → night → detail.");
-    }
   }
 
   // Real OpenStreetMap building footprints. This is what replaces the
@@ -880,15 +868,30 @@ export class CesiumFlightPerformanceController {
     }
     // One place decides every layer's alpha, so the shipping path and the
     // isolation modes cannot drift apart. See `imageryDebugTargets`.
+    const imageryLod = civilizationLodWeights(this.groundMpp, {
+      altitudeMeters: this.frameState.altitudeMeters
+    });
+    const basemapTone = nightImageryTone(state.nightFactor ?? 0);
     const targets = imageryDebugTargets(
       this.imageryDebugMode,
       this.detailBlend,
-      this.config.earthAtNight
+      this.config.earthAtNight,
+      imageryLod.earthNightWeight
     );
 
-    if (this.sentinelLayer) this.sentinelLayer.alpha = targets.sentinelAlpha;
+    if (this.sentinelLayer) {
+      this.sentinelLayer.alpha = targets.sentinelAlpha;
+      this.sentinelLayer.brightness = basemapTone.brightness;
+      this.sentinelLayer.contrast = basemapTone.contrast;
+      this.sentinelLayer.gamma = basemapTone.gamma;
+      this.sentinelLayer.saturation = basemapTone.saturation;
+    }
     if (this.detailLayer) {
       this.detailLayer.alpha = targets.detailAlpha;
+      this.detailLayer.brightness = basemapTone.brightness;
+      this.detailLayer.contrast = basemapTone.contrast;
+      this.detailLayer.gamma = basemapTone.gamma;
+      this.detailLayer.saturation = basemapTone.saturation;
       // Nothing to draw at zero: skip the layer entirely rather than
       // compositing a fully transparent globe-sized texture every frame.
       this.detailLayer.show = targets.detailShow;
@@ -906,11 +909,18 @@ export class CesiumFlightPerformanceController {
       this.earthAtNight.show = targets.nightShow;
     }
     const position = this.viewer.camera.positionCartographic;
+    // Globe lighting is what makes Sentinel/Google photography nocturnal.
+    // Keep Cesium's sun synchronized with the simulation clock; layer alpha
+    // remains 1 because darkness comes from illumination, not transparency.
+    if (position && state.dayFraction !== undefined) {
+      setCesiumLocalTime(this.viewer, state.dayFraction, CesiumMath.toDegrees(position.longitude));
+    }
     if (position && this.semanticCivilization) {
       this.semanticCivilization.update({
         latitude: CesiumMath.toDegrees(position.latitude),
         longitude: CesiumMath.toDegrees(position.longitude),
         groundMetresPerPixel: this.groundMpp,
+        altitudeMeters: this.frameState.altitudeMeters,
         dayFraction: state.dayFraction ?? 0.5,
         nightFactor: state.nightFactor ?? 0,
         atmosphericScatter: state.atmosphericScatter,
@@ -1002,7 +1012,7 @@ export class CesiumFlightPerformanceController {
         BUILDING_BASE_SCREEN_SPACE_ERROR * (budget?.premiumBuildingSseMultiplier ?? 1) +
           travelPressure * 4,
         BUILDING_BASE_SCREEN_SPACE_ERROR,
-        36
+        80
       );
       this.osmBuildings.maximumScreenSpaceError +=
         (buildingDesiredSse - this.osmBuildings.maximumScreenSpaceError) * 0.35;

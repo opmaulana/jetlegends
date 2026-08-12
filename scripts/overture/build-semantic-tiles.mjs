@@ -139,7 +139,11 @@ const manifest = createManifest({
   schemaVersion,
   generatedAt,
   levels: tiles.availableLevels,
-  format
+  format,
+  tileIndex: {
+    roads: tiles.complexity.roads.map((tile) => tile.address),
+    buildings: tiles.complexity.buildings.map((tile) => tile.address)
+  }
 });
 await writeFile(resolve(outputDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 await writeFile(

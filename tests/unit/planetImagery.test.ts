@@ -10,6 +10,7 @@ import {
   EARTH_AT_NIGHT_MAX_ALPHA,
   enforceImageryLayerOrder,
   imageryDebugTargets,
+  nightImageryTone,
   nextImageryDebugMode,
   IMAGERY_DEBUG_MODES,
   DEFAULT_DETAIL_THRESHOLDS,
@@ -33,6 +34,28 @@ import type { CesiumWorldSource } from "../../src/cesium/CesiumWorldSource";
  */
 
 const ALL: CesiumWorldSource[] = ["cesium-standard", "hybrid", "google-photorealistic"];
+
+describe("nocturnal basemap tone", () => {
+  it("keeps full alpha but darkens and desaturates the photography", () => {
+    expect(nightImageryTone(0)).toEqual({
+      brightness: 1,
+      contrast: 1,
+      gamma: 1,
+      saturation: 1
+    });
+    const night = nightImageryTone(1);
+    expect(night.brightness).toBeLessThan(0.3);
+    expect(night.gamma).toBeLessThan(0.9);
+    expect(night.saturation).toBeLessThan(0.5);
+    expect(night.contrast).toBeGreaterThan(1);
+  });
+
+  it("is bounded for invalid and out-of-range factors", () => {
+    expect(nightImageryTone(Number.NaN)).toEqual(nightImageryTone(0));
+    expect(nightImageryTone(-1)).toEqual(nightImageryTone(0));
+    expect(nightImageryTone(2)).toEqual(nightImageryTone(1));
+  });
+});
 
 describe("the global imagery datasets", () => {
   it("uses Sentinel-2 as the Earth", () => {
@@ -110,8 +133,8 @@ describe("Earth at Night is a light layer, not a night map", () => {
     // nightAlpha is the night-side *mask* and stays at 1; the visible strength
     // is layer alpha, which must be an accent rather than a repaint.
     expect(DEFAULT_EARTH_AT_NIGHT.nightAlpha).toBe(1);
-    expect(earthAtNightAlphaFor(0)).toBeGreaterThan(0);
-    expect(earthAtNightAlphaFor(0)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
+    expect(earthAtNightAlphaFor(1)).toBeGreaterThan(0);
+    expect(earthAtNightAlphaFor(1)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
   it("keys the near-black background out so Sentinel survives underneath", () => {
@@ -264,26 +287,26 @@ describe("Earth at Night follows the global imagery tier", () => {
   it("is an accent, never a basemap", () => {
     // The reported defect: giant blurred beige blobs repainting the land.
     expect(DEFAULT_EARTH_AT_NIGHT.nightStrength).toBeLessThanOrEqual(0.25);
-    expect(earthAtNightAlphaFor(0)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
+    expect(earthAtNightAlphaFor(1)).toBeLessThanOrEqual(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
   it("cannot exceed the hard ceiling even if misconfigured", () => {
     const reckless = { ...DEFAULT_EARTH_AT_NIGHT, nightStrength: 0.9 };
-    expect(earthAtNightAlphaFor(0, reckless)).toBe(EARTH_AT_NIGHT_MAX_ALPHA);
+    expect(earthAtNightAlphaFor(1, reckless)).toBe(EARTH_AT_NIGHT_MAX_ALPHA);
   });
 
   it("weakens as local detail takes over", () => {
-    const orbit = earthAtNightAlphaFor(0);
+    const orbit = earthAtNightAlphaFor(1);
     const descent = earthAtNightAlphaFor(0.5);
-    const approach = earthAtNightAlphaFor(0.85);
+    const approach = earthAtNightAlphaFor(0.1);
     expect(orbit).toBeGreaterThan(descent);
     expect(descent).toBeGreaterThan(approach);
   });
 
   it("is effectively invisible once detail owns the ground", () => {
     // Hard invariant: detail always wins.
-    expect(earthAtNightAlphaFor(0.98)).toBeLessThanOrEqual(0.005);
-    expect(earthAtNightAlphaFor(1)).toBe(0);
+    expect(earthAtNightAlphaFor(0.02)).toBeLessThanOrEqual(0.005);
+    expect(earthAtNightAlphaFor(0)).toBe(0);
   });
 
   it("controls strength through alpha, leaving the night mask alone", () => {
@@ -403,7 +426,8 @@ describe("imagery isolation modes", () => {
     for (const blend of [0, 0.5, 1]) {
       const t = imageryDebugTargets("composite", blend);
       expect(t.detailAlpha).toBe(blend);
-      expect(t.nightAlpha).toBeCloseTo(earthAtNightAlphaFor(blend), 9);
+      const fallbackNightLod = 1 - blend * blend * (3 - 2 * blend);
+      expect(t.nightAlpha).toBeCloseTo(earthAtNightAlphaFor(fallbackNightLod), 9);
       expect(t.nightDayAlpha).toBe(0);
     }
   });

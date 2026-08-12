@@ -21,9 +21,11 @@ export function createBuildingFacadeShader(): CustomShader {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
       u_windowBrightness: { type: UniformType.FLOAT, value: 1 },
       u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
+      u_buildingProxyWeight: { type: UniformType.FLOAT, value: 0 },
       u_buildingAggregateWeight: { type: UniformType.FLOAT, value: 0 },
       u_floorWeight: { type: UniformType.FLOAT, value: 0 },
-      u_windowWeight: { type: UniformType.FLOAT, value: 0 }
+      u_windowWeight: { type: UniformType.FLOAT, value: 0 },
+      u_localLightInteractionWeight: { type: UniformType.FLOAT, value: 0 }
     },
     varyings: {
       v_buildingPosition: VaryingType.VEC3,
@@ -116,11 +118,24 @@ export function createBuildingFacadeShader(): CustomShader {
 
         material.diffuse = surface;
         material.roughness = mix(0.84, 0.28, windowMask);
+        // The night ladder, innermost first. Proxy is whole-mass light with no
+        // window structure at all — the honest reading of a building at the
+        // altitude where its facade is a few pixels wide. It fades as
+        // aggregate, floors and panes resolve, and because the LOD weights are
+        // a normalized family the four can never sum to an overexposed city.
+        float proxy = u_buildingProxyWeight * (0.35 + 0.65 * occupancyLevel) * 0.10;
         float aggregate = u_buildingAggregateWeight * occupancyLevel * 0.08 * (1.0 - roof);
         float floors = u_floorWeight * floorState * windowMask * 0.45;
         float windowsDetail = u_windowWeight * paneState * windowMask;
+        // Facade spill: close in, a lit window throws light onto the wall
+        // around it rather than ending at the pane's edge. Deliberately weak —
+        // this is the contrast between dark surface and bright source (§12),
+        // so the wall must stay clearly dimmer than the window lighting it.
+        float spill = u_localLightInteractionWeight * occupancy
+          * (1.0 - windowMask) * (1.0 - roof) * 0.10;
         material.emissive = vec3(1.0, 0.55, 0.22) * buildingDark
-          * (aggregate + floors + windowsDetail) * u_nightFactor * 0.72 * u_windowBrightness;
+          * (proxy + aggregate + floors + windowsDetail + spill)
+          * u_nightFactor * 0.72 * u_windowBrightness;
         material.alpha = 1.0;
       }
     `

@@ -36,6 +36,16 @@ export class GameLoop {
       if (!this.reportedErrors.has(message)) {
         this.reportedErrors.add(message);
         console.error("[GameLoop] tick failed:", error);
+        if (import.meta.env.DEV) {
+          let diagnostic = document.querySelector<HTMLPreElement>("[data-jl-loop-error]");
+          if (!diagnostic) {
+            diagnostic = document.createElement("pre");
+            diagnostic.dataset.jlLoopError = "true";
+            diagnostic.hidden = true;
+            document.body.appendChild(diagnostic);
+          }
+          diagnostic.textContent += `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`;
+        }
       }
     }
     this.animationFrame = window.requestAnimationFrame(this.frame);

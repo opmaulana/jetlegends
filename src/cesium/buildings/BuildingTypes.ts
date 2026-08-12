@@ -29,6 +29,8 @@ export interface BuildingChunkDescriptor {
   /** Arbitrary real footprints generated into one worker-built mesh. */
   irregularBuildings?: IrregularBuildingInstance[];
   maximumDrawDistanceMeters?: number;
+  minimumDrawDistanceMeters?: number;
+  representationTier?: "massing" | "structural" | "full";
   /** Persistent low-cost generated city massing, protected ahead of facade detail. */
   generatedMassing?: boolean;
 }

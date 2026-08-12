@@ -1,5 +1,6 @@
 import type { SourceIdentity } from "../semantic";
 import type { GeoPoint } from "../roads";
+import { buildingBlueprint, type BuildingBlueprint } from "./BuildingWorldLod";
 
 export interface BuildingPolygon {
   outer: readonly GeoPoint[];
@@ -101,6 +102,7 @@ export function isSemanticBuilding(building: SemanticBuilding): boolean {
 export class BuildingGraph {
   private readonly tiles = new Map<string, readonly SemanticBuilding[]>();
   private readonly buildings = new Map<string, SemanticBuilding>();
+  private readonly blueprints = new Map<string, BuildingBlueprint>();
   private readonly parts = new Map<string, SemanticBuildingPart>();
 
   activateTile(key: string, tile: BuildingGraphTile): void {
@@ -118,12 +120,16 @@ export class BuildingGraph {
       parts: building.parts ?? byParent.get(building.id)
     }));
     this.tiles.set(key, accepted);
-    for (const building of accepted) this.buildings.set(building.id, building);
+    for (const building of accepted) {
+      this.buildings.set(building.id, building);
+      this.blueprints.set(building.id, buildingBlueprint(building));
+    }
   }
 
   deactivateTile(key: string): void {
     for (const building of this.tiles.get(key) ?? []) {
       this.buildings.delete(building.id);
+      this.blueprints.delete(building.id);
       for (const part of building.parts ?? []) this.parts.delete(part.id);
     }
     this.tiles.delete(key);
@@ -135,7 +141,16 @@ export class BuildingGraph {
   get partCount(): number {
     return this.parts.size;
   }
+  get blueprintCount(): number {
+    return this.blueprints.size;
+  }
   values(): readonly SemanticBuilding[] {
     return [...this.buildings.values()];
+  }
+  blueprintValues(): readonly BuildingBlueprint[] {
+    return [...this.blueprints.values()];
+  }
+  blueprintFor(buildingId: string): BuildingBlueprint | undefined {
+    return this.blueprints.get(buildingId);
   }
 }

@@ -99,6 +99,7 @@ export function App(): JSX.Element {
             const altitudeParam = Number(params.get("altitude"));
             const captureMode = params.get("capture") === "1";
             const liveQaMode = params.get("liveQa") === "1";
+            const freezeLiveQa = liveQaMode && params.get("qaFreeze") !== "0";
             if (captureMode || liveQaMode) useGameStore.getState().startFlight();
             // Arm the capture before teleporting or applying scene overrides. A
             // destination provider may still be settling here; benchmark warmup
@@ -129,7 +130,7 @@ export function App(): JSX.Element {
             // Let a handful of real flight frames seed telemetry, then hold the
             // aircraft inside the finite QA extract. Short later one-frame pulses
             // refresh diagnostics after Cesium and the semantic workers settle.
-            if (liveQaMode) {
+            if (freezeLiveQa) {
               window.setTimeout(() => booting.setDebugFrozen(true), 250);
               for (const delay of [5_000, 15_000, 30_000]) {
                 window.setTimeout(() => {
@@ -160,6 +161,17 @@ export function App(): JSX.Element {
             if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
             const cameraMode = params.get("camera");
             if (cameraMode) booting.setDebugCamera(cameraMode);
+            const cameraYaw = Number(params.get("cameraYaw"));
+            const cameraPitch = Number(params.get("cameraPitch"));
+            if (Number.isFinite(cameraYaw) || Number.isFinite(cameraPitch)) {
+              booting.setDebugCameraLook(
+                Number.isFinite(cameraYaw) ? cameraYaw : 0,
+                Number.isFinite(cameraPitch) ? cameraPitch : 0
+              );
+            }
+            if (params.get("hideAircraft") === "1") {
+              booting.setDebugAircraftVisibility(false);
+            }
           }
         })
         .catch((caught) => {

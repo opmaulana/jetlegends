@@ -23,6 +23,7 @@ export class RoadGraphStreamer {
       endpoint: manifest.roads,
       overtureRelease: manifest.overtureRelease,
       availableLevels: manifest.availableLevels,
+      indexedAddresses: manifest.tileIndex?.roads,
       validateFeature: (tile) =>
         Array.isArray(tile.segments) &&
         tile.segments.every(isRoadSegment) &&
@@ -48,6 +49,9 @@ export class RoadGraphStreamer {
 
   get stats(): SemanticTileStreamerStats {
     return this.streamer.stats;
+  }
+  get activeTileUrls(): readonly string[] {
+    return this.streamer.activeTileUrls;
   }
   update(positions: readonly SemanticStreamPosition[], mpp: number, radius = 1): void {
     this.streamer.update(positions, mpp, radius);

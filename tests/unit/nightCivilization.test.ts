@@ -31,15 +31,16 @@ function building(id: string, archetype: BuildingArchetype): SemanticBuilding {
 }
 
 describe("living night civilization", () => {
-  it("matches the NYC 17.3 m/px handoff without Black Marble magnification", () => {
-    const lod = civilizationLodWeights(17.3);
-    expect(lod.blackMarbleWeight).toBe(0);
+  it("matches the NYC cruise handoff without Earth-at-Night magnification", () => {
+    const lod = civilizationLodWeights(12.4, { altitudeMeters: 38_000 * 0.3048 });
+    expect(lod.earthNightWeight).toBe(0);
     expect(lod.cityClusterWeight).toBeGreaterThan(0.15);
-    expect(lod.buildingAggregateWeight).toBeGreaterThan(0.7);
-    expect(lod.cityClusterWeight + lod.buildingAggregateWeight).toBeLessThanOrEqual(1);
-    expect(lod.floorWeight).toBeGreaterThan(0.7);
-    expect(lod.windowWeight).toBeGreaterThan(0.1);
-    expect(lod.windowWeight).toBeLessThan(0.8);
+    expect(lod.buildingProxyWeight).toBeGreaterThan(0.1);
+    expect(lod.buildingAggregateWeight).toBeGreaterThan(0.6);
+    expect(lod.floorWeight).toBeGreaterThan(0.1);
+    expect(lod.windowWeight).toBeLessThan(0.25);
+    expect(lod.streetLampWeight).toBeGreaterThan(0.05);
+    expect(lod.trafficWeight).toBeGreaterThan(0.6);
   });
 
   it("keeps every curve smooth and bounded through the scale handoff", () => {
@@ -49,10 +50,18 @@ describe("living night civilization", () => {
         expect(weight).toBeLessThanOrEqual(1);
       }
       const lod = civilizationLodWeights(mpp);
-      expect(lod.cityClusterWeight + lod.buildingAggregateWeight).toBeLessThanOrEqual(1.000001);
+      // The mass family renders one city at four scales. Their total is what
+      // must stay bounded; individually they are free to overlap.
+      expect(
+        lod.earthNightWeight +
+          lod.cityClusterWeight +
+          lod.buildingProxyWeight +
+          lod.buildingAggregateWeight
+      ).toBeLessThanOrEqual(1.000001);
+      expect(lod.majorRoadGlowWeight + lod.localRoadGlowWeight).toBeLessThanOrEqual(1.000001);
     }
-    expect(civilizationLodWeights(250).blackMarbleWeight).toBe(1);
-    expect(civilizationLodWeights(5).windowWeight).toBe(1);
+    expect(civilizationLodWeights(250).earthNightWeight).toBeGreaterThan(0.4);
+    expect(civilizationLodWeights(0.5).windowWeight).toBe(1);
   });
 
   it("distinguishes office, residential, hotel, hospital and warehouse schedules", () => {

@@ -189,7 +189,12 @@ export function createRoadTrafficStreams(
       Math.max(activity, corridorFloor) *
       (0.18 + context * 0.82) *
       densityBudget;
-    if (density <= 0 || roadStableUnit(`${segment.id}:traffic`) > density) continue;
+    const requiredUrbanCorridor =
+      context >= 0.18 && ["motorway", "trunk", "primary"].includes(segment.roadClass);
+    if (
+      density <= 0 ||
+      (!requiredUrbanCorridor && roadStableUnit(`${segment.id}:traffic`) > density)
+    ) continue;
     const direction = directionFor(segment, `${segment.id}:direction`);
     const points = orientedGeometry(segment, direction);
     const connectorId = exitConnector(segment, direction);

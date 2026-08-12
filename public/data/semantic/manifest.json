@@ -5,13 +5,8 @@
   "overtureSchemaVersion": "v1.17.0",
   "generatedAt": "2026-08-11T13:25:29.628Z",
   "tileAddressing": "web-mercator-zxy",
-  "availableLevels": [
-    10
-  ],
-  "themes": [
-    "transportation",
-    "buildings"
-  ],
+  "availableLevels": [10],
+  "themes": ["transportation", "buildings"],
   "roads": {
     "template": "roads/{z}/{x}/{y}.json",
     "format": "json"
@@ -20,16 +15,24 @@
     "template": "buildings/{z}/{x}/{y}.json",
     "format": "json"
   },
-  "attribution": [
-    "© Overture Maps Foundation"
-  ],
-  "sourceAttribution": {
-    "OpenStreetMap": [
-      "© OpenStreetMap contributors"
+  "tileIndex": {
+    "roads": [
+      { "z": 10, "x": 201, "y": 360 },
+      { "z": 10, "x": 232, "y": 393 },
+      { "z": 10, "x": 301, "y": 384 },
+      { "z": 10, "x": 301, "y": 385 }
     ],
-    "Overture": [
-      "© Overture Maps Foundation"
+    "buildings": [
+      { "z": 10, "x": 201, "y": 360 },
+      { "z": 10, "x": 232, "y": 393 },
+      { "z": 10, "x": 301, "y": 384 },
+      { "z": 10, "x": 301, "y": 385 }
     ]
+  },
+  "attribution": ["© Overture Maps Foundation"],
+  "sourceAttribution": {
+    "OpenStreetMap": ["© OpenStreetMap contributors"],
+    "Overture": ["© Overture Maps Foundation"]
   },
   "featureFlags": {
     "roadGraph": true,

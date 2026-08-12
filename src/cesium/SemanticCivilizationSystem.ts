@@ -13,6 +13,7 @@ import {
 import {
   BuildingGraphStreamer,
   roadAwareFallbackBuildings,
+  semanticBuildingTileRadius,
   type BuildingGraphTile,
   type SemanticBuilding
 } from "../world/buildings";
@@ -25,6 +26,8 @@ export interface SemanticCivilizationFrame {
   latitude: number;
   longitude: number;
   groundMetresPerPixel: number;
+  /** Supporting context for the night LOD ladder; never the primary signal. */
+  altitudeMeters?: number;
   dayFraction: number;
   nightFactor: number;
   atmosphericScatter?: number;
@@ -35,6 +38,7 @@ export interface SemanticCivilizationFrame {
 
 export interface SemanticCivilizationTelemetry {
   release: string;
+  manifestUrl: string;
   attribution: readonly string[];
   streamLatitude: number;
   streamLongitude: number;
@@ -42,6 +46,13 @@ export interface SemanticCivilizationTelemetry {
   roadTilesLoaded: number;
   roadTilesPending: number;
   roadTilesFailed: number;
+  roadTilesExpected: number;
+  roadTilesResolved: number;
+  roadTilesMissing: number;
+  roadTilesNegativeCached: number;
+  roadTargetRadiusMeters: number;
+  roadActualResidentRadiusMeters: number;
+  activeRoadTileUrls: readonly string[];
   roadActivationPending: number;
   roadFetchMaxMs: number;
   roadDecodeMaxMs: number;
@@ -52,15 +63,31 @@ export interface SemanticCivilizationTelemetry {
   roadRenderedSegments: number;
   roadRenderedVertices: number;
   roadTriangles: number;
+  metricRoadVertices: number;
+  metricRoadTriangles: number;
+  metricRoadDrawCalls: number;
   roadDrawBatches: number;
   roadLightInstances: number;
+  generatedLampInstances: number;
+  visibleLampInstances: number;
+  eligibleLitRoads: number;
+  roadGlowSegments: number;
+  visibleRoadGlowSegments: number;
   roadGlowVertices: number;
+  visibleRoadGlowVertices: number;
   trafficStreams: number;
   trafficInstances: number;
   buildingTiles: number;
   buildingTilesLoaded: number;
   buildingTilesPending: number;
   buildingTilesFailed: number;
+  buildingTilesExpected: number;
+  buildingTilesResolved: number;
+  buildingTilesMissing: number;
+  buildingTilesNegativeCached: number;
+  buildingTargetRadiusMeters: number;
+  buildingActualResidentRadiusMeters: number;
+  activeBuildingTileUrls: readonly string[];
   buildingActivationPending: number;
   buildingFetchMaxMs: number;
   buildingDecodeMaxMs: number;
@@ -70,6 +97,10 @@ export interface SemanticCivilizationTelemetry {
   proceduralBuildings: number;
   irregularBuildings: number;
   generatedBuildings: number;
+  buildingBlueprints: number;
+  buildingMassingInstances: number;
+  structuralBuildings: number;
+  fullProceduralBuildings: number;
   buildingDrawBatches: number;
   buildingChunksResident: number;
   buildingChunksPending: number;
@@ -145,12 +176,14 @@ function tilesetRenderStatistics(tileset?: Cesium3DTileset): CesiumRenderStatist
   );
 }
 
-function roadTileBounds(tile: RoadGraphTile): {
-  minLongitude: number;
-  minLatitude: number;
-  maxLongitude: number;
-  maxLatitude: number;
-} | undefined {
+function roadTileBounds(tile: RoadGraphTile):
+  | {
+      minLongitude: number;
+      minLatitude: number;
+      maxLongitude: number;
+      maxLatitude: number;
+    }
+  | undefined {
   let minLongitude = Number.POSITIVE_INFINITY;
   let minLatitude = Number.POSITIVE_INFINITY;
   let maxLongitude = Number.NEGATIVE_INFINITY;
@@ -186,12 +219,18 @@ export const CIVILIZATION_DEBUG_MODES = [
   "final",
   "imagery-only",
   "roadgraph",
+  "metric-roads",
   "procedural-roads",
   "building-footprints",
+  "settlement-field",
+  "building-massing",
+  "building-structural",
+  "building-full",
   "premium-only",
   "procedural-only",
   "fallback-only",
   "clusters-only",
+  "building-proxy-only",
   "aggregate-only",
   "floors-only",
   "windows-only",
@@ -199,11 +238,32 @@ export const CIVILIZATION_DEBUG_MODES = [
   "road-glow-only",
   "streetlamps-only",
   "traffic-only",
+  "local-spill-only",
   "airport-lights-only",
   "obstruction-lights-only",
   "no-lighting"
 ] as const;
 export type CivilizationDebugMode = (typeof CIVILIZATION_DEBUG_MODES)[number];
+
+/**
+ * Modes that force `nightFactor` to 1 so a single representation can be
+ * inspected at any hour without flying to the terminator.
+ */
+const ISOLATED_LIGHTING_MODES: readonly CivilizationDebugMode[] = [
+  "settlement-field",
+  "clusters-only",
+  "building-proxy-only",
+  "aggregate-only",
+  "floors-only",
+  "windows-only",
+  "road-lights-only",
+  "road-glow-only",
+  "streetlamps-only",
+  "traffic-only",
+  "local-spill-only",
+  "airport-lights-only",
+  "obstruction-lights-only"
+];
 
 export function nextCivilizationDebugMode(mode: CivilizationDebugMode): CivilizationDebugMode {
   const index = CIVILIZATION_DEBUG_MODES.indexOf(mode);
@@ -250,6 +310,7 @@ export class SemanticCivilizationSystem {
   private debugMode: CivilizationDebugMode = "final";
   private streamLatitude = Number.NaN;
   private streamLongitude = Number.NaN;
+  private lastResidencyLogSignature = "";
 
   static async create(input: {
     viewer: Viewer;
@@ -274,7 +335,12 @@ export class SemanticCivilizationSystem {
       if (import.meta.env.DEV) {
         console.info(`Semantic world ${resolved.overtureRelease}: ${base.toString()}`);
       }
-      return new SemanticCivilizationSystem(input.viewer, resolved, input.osmBuildings);
+      return new SemanticCivilizationSystem(
+        input.viewer,
+        resolved,
+        base.toString(),
+        input.osmBuildings
+      );
     } catch (error) {
       if (import.meta.env.DEV) {
         let diagnostic = document.querySelector<HTMLPreElement>("[data-jl-semantic-error]");
@@ -284,7 +350,10 @@ export class SemanticCivilizationSystem {
           diagnostic.hidden = true;
           document.body.appendChild(diagnostic);
         }
-        diagnostic.textContent = error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ""}` : String(error);
+        diagnostic.textContent =
+          error instanceof Error
+            ? `${error.name}: ${error.message}\n${error.stack ?? ""}`
+            : String(error);
       }
       console.warn(
         "Semantic world unavailable; retaining imagery/premium geometry and sparse fallback.",
@@ -297,6 +366,7 @@ export class SemanticCivilizationSystem {
   private constructor(
     private readonly viewer: Viewer,
     manifest: SemanticWorldManifest,
+    private readonly manifestUrl: string,
     private readonly osmBuildings?: Cesium3DTileset
   ) {
     this.manifest = manifest;
@@ -343,7 +413,10 @@ export class SemanticCivilizationSystem {
         const jobs = tile.features.flatMap((feature, featureIndex) =>
           splitBuildingAdmissions(baseKey, feature, featureIndex)
         );
-        this.buildingRenderKeys.set(baseKey, jobs.map((job) => job.key));
+        this.buildingRenderKeys.set(
+          baseKey,
+          jobs.map((job) => job.key)
+        );
         this.buildingAdmissionQueue.push(...jobs);
         this.clustersDirty = true;
         this.lastClusterMutationMs = performance.now();
@@ -402,14 +475,28 @@ export class SemanticCivilizationSystem {
     if (this.destroyed) return;
     this.streamLatitude = frame.latitude;
     this.streamLongitude = frame.longitude;
+    const semanticRadiusMeters = frame.renderBudget?.semanticBuildingHorizon ?? 220_000;
     const positions: SemanticStreamPosition[] = [
-      { latitude: frame.latitude, longitude: frame.longitude, priority: 0 },
-      ...(frame.predictedPositions ?? []).slice(0, 5)
+      {
+        latitude: frame.latitude,
+        longitude: frame.longitude,
+        priority: 0,
+        radius: semanticBuildingTileRadius(),
+        radiusMeters: semanticRadiusMeters
+      },
+      ...(frame.predictedPositions ?? []).slice(0, 5).map((position) => ({
+        ...position,
+        // Predicted positions prefetch the route centre only. They must not
+        // multiply the circular 360-degree residency footprint.
+        radius: 0,
+        radiusMeters: 0
+      }))
     ];
     const state = this.night.update({
       dayFraction: frame.dayFraction,
       nightFactor: frame.nightFactor,
       groundMetresPerPixel: frame.groundMetresPerPixel,
+      altitudeMeters: frame.altitudeMeters,
       regionalEmission: Math.min(
         1,
         Math.log1p(this.buildings.graph.buildingCount) / Math.log(5_001)
@@ -417,9 +504,13 @@ export class SemanticCivilizationSystem {
       atmosphericScatter: frame.atmosphericScatter,
       quality: frame.quality
     });
-    const radius = frame.groundMetresPerPixel > 100 ? 1 : frame.groundMetresPerPixel > 12 ? 1 : 0;
+    // Residency is aircraft-centred and circular. Camera/frustum/predicted
+    // positions may prioritize refinement, but never define whether the world
+    // exists behind or beside the player.
+    const radius = semanticBuildingTileRadius();
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
     this.buildings.update(positions, frame.groundMetresPerPixel, radius);
+    if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
     const admission = this.buildingAdmissionQueue.shift();
     if (admission) {
@@ -491,64 +582,62 @@ export class SemanticCivilizationSystem {
           ) === "premium"
       );
     }
-    const isolatedLighting = [
-      "clusters-only",
-      "aggregate-only",
-      "floors-only",
-      "windows-only",
-      "road-lights-only",
-      "road-glow-only",
-      "streetlamps-only",
-      "traffic-only",
-      "airport-lights-only",
-      "obstruction-lights-only"
-    ].includes(this.debugMode);
-    const renderState = {
+    const isolatedLighting = ISOLATED_LIGHTING_MODES.includes(this.debugMode);
+    // One table, one rule: `final` ships the ladder untouched, an isolation
+    // mode forces its own representation to full and every other to zero.
+    // Written out per-weight previously, which is how `buildingProxyWeight`
+    // would have quietly shipped as `undefined` when it was added.
+    const forced = (...modes: CivilizationDebugMode[]) =>
+      modes.includes(this.debugMode) ? 1 : this.debugMode === "final" ? undefined : 0;
+    const isolate = <K extends keyof typeof state>(
+      key: K,
+      ...modes: CivilizationDebugMode[]
+    ): number => forced(...modes) ?? (state[key] as number);
+    const renderState: typeof state = {
       ...state,
       nightFactor: isolatedLighting ? 1 : state.nightFactor,
-      cityClusterWeight:
-        this.debugMode === "clusters-only"
-          ? 1
-          : this.debugMode === "final"
-            ? state.cityClusterWeight
-            : 0,
-      roadAggregateWeight:
-        this.debugMode === "road-lights-only" || this.debugMode === "road-glow-only"
-          ? 1
-          : this.debugMode === "final"
-            ? state.roadAggregateWeight
-            : 0,
-      roadDetailWeight:
-        this.debugMode === "road-lights-only" ||
-        this.debugMode === "streetlamps-only" ||
-        this.debugMode === "traffic-only"
-          ? 1
-          : this.debugMode === "final"
-            ? state.roadDetailWeight
-            : 0,
-      buildingAggregateWeight:
-        this.debugMode === "aggregate-only"
-          ? 1
-          : this.debugMode === "final"
-            ? state.buildingAggregateWeight
-            : 0,
-      floorWeight:
-        this.debugMode === "floors-only" ? 1 : this.debugMode === "final" ? state.floorWeight : 0,
-      windowWeight:
-        this.debugMode === "windows-only" ? 1 : this.debugMode === "final" ? state.windowWeight : 0
+      cityClusterWeight: isolate("cityClusterWeight", "clusters-only", "settlement-field"),
+      majorRoadGlowWeight: isolate("majorRoadGlowWeight", "road-lights-only", "road-glow-only"),
+      localRoadGlowWeight: isolate("localRoadGlowWeight", "road-lights-only", "road-glow-only"),
+      buildingProxyWeight: isolate("buildingProxyWeight", "building-proxy-only"),
+      buildingAggregateWeight: isolate("buildingAggregateWeight", "aggregate-only"),
+      floorWeight: isolate("floorWeight", "floors-only"),
+      windowWeight: isolate("windowWeight", "windows-only"),
+      streetLampWeight: isolate("streetLampWeight", "streetlamps-only"),
+      trafficWeight: isolate("trafficWeight", "traffic-only"),
+      localLightInteractionWeight: isolate("localLightInteractionWeight", "local-spill-only")
     };
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
     const budget = frame.renderBudget;
-    this.roadRenderer.setRepresentation(this.debugMode === "roadgraph" ? "semantics" : "surface");
+    this.roadRenderer.setRepresentation(
+      this.debugMode === "roadgraph"
+        ? "semantics"
+        : this.debugMode === "metric-roads"
+          ? "metric"
+          : "surface"
+    );
     this.roadRenderer.update(renderState, renderState.regionalEmission, budget);
     this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
     this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
-    this.buildingRenderer.setGeneratedMassingRadius(budget?.generatedMassingRadius ?? 160_000);
+    this.buildingRenderer.setRepresentationRadii({
+      massingRadius: budget?.buildingMassingRadius ?? 140_000,
+      structuralRadius: budget?.buildingStructuralRadius ?? 48_000,
+      fullGeometryRadius: budget?.buildingFullGeometryRadius ?? 8_000
+    });
+    this.buildingRenderer.setRepresentationCaps({
+      maxMassingInstances: budget?.maxMassingInstances ?? 40_000,
+      maxStructuralBuildings: budget?.maxStructuralBuildings ?? 4_000,
+      maxFullBuildings: budget?.maxFullBuildings ?? 1_000,
+      maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
+    });
     this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
     this.buildingRenderer.updateNight({
       ...renderState,
-      buildingAggregateWeight:
-        renderState.buildingAggregateWeight * (budget?.buildingDetail ?? 1),
+      // The frame budget may thin *detail*, but it must not be able to darken
+      // the city: the proxy and aggregate terms below the detail tiers are what
+      // the budget falls back onto, so they are left at full ladder strength.
+      buildingProxyWeight: renderState.buildingProxyWeight,
+      buildingAggregateWeight: renderState.buildingAggregateWeight,
       floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
       windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
     });
@@ -558,9 +647,16 @@ export class SemanticCivilizationSystem {
     });
     this.osmNight?.update(renderState);
 
-    const roadsVisible = ["final", "roadgraph", "procedural-roads", "no-lighting"].includes(
-      this.debugMode
-    );
+    const roadsVisible = [
+      "final",
+      "roadgraph",
+      "procedural-roads",
+      "metric-roads",
+      // Ground spill lands on the carriageway, so the surface has to be there
+      // to see it.
+      "local-spill-only",
+      "no-lighting"
+    ].includes(this.debugMode);
     const roadLightsVisible = ["final", "road-lights-only", "streetlamps-only"].includes(
       this.debugMode
     );
@@ -571,10 +667,15 @@ export class SemanticCivilizationSystem {
     const proceduralVisible = [
       "final",
       "building-footprints",
+      "building-massing",
+      "building-structural",
+      "building-full",
       "procedural-only",
+      "building-proxy-only",
       "aggregate-only",
       "floors-only",
       "windows-only",
+      "local-spill-only",
       "no-lighting",
       "fallback-only"
     ].includes(this.debugMode);
@@ -584,6 +685,7 @@ export class SemanticCivilizationSystem {
       "aggregate-only",
       "floors-only",
       "windows-only",
+      "local-spill-only",
       "no-lighting"
     ].includes(this.debugMode);
     this.roadRenderer.setVisibility(
@@ -597,7 +699,17 @@ export class SemanticCivilizationSystem {
       proceduralVisible,
       ["final", "obstruction-lights-only"].includes(this.debugMode)
     );
-    this.clusters.setVisible(["final", "clusters-only"].includes(this.debugMode));
+    this.buildingRenderer.setTierVisibility({
+      massing:
+        proceduralVisible && !["building-structural", "building-full"].includes(this.debugMode),
+      structural:
+        proceduralVisible && !["building-massing", "building-full"].includes(this.debugMode),
+      full:
+        proceduralVisible && !["building-massing", "building-structural"].includes(this.debugMode)
+    });
+    this.clusters.setVisible(
+      ["final", "clusters-only", "settlement-field"].includes(this.debugMode)
+    );
     if (this.osmBuildings) this.osmBuildings.show = premiumVisible;
   }
 
@@ -621,6 +733,7 @@ export class SemanticCivilizationSystem {
     };
     return {
       release: this.manifest.overtureRelease,
+      manifestUrl: this.manifestUrl,
       attribution: this.attributions.list(),
       streamLatitude: this.streamLatitude,
       streamLongitude: this.streamLongitude,
@@ -628,6 +741,13 @@ export class SemanticCivilizationSystem {
       roadTilesLoaded: roadStream.loaded,
       roadTilesPending: roadStream.pending,
       roadTilesFailed: roadStream.failed,
+      roadTilesExpected: roadStream.expectedTiles,
+      roadTilesResolved: roadStream.resolvedTiles,
+      roadTilesMissing: roadStream.missingTiles,
+      roadTilesNegativeCached: roadStream.negativeCachedTiles,
+      roadTargetRadiusMeters: roadStream.targetRadiusMeters,
+      roadActualResidentRadiusMeters: roadStream.actualResidentRadiusMeters,
+      activeRoadTileUrls: this.roads.activeTileUrls,
       roadActivationPending: roadStream.activationPending,
       roadFetchMaxMs: roadStream.fetchMaxMs,
       roadDecodeMaxMs: roadStream.decodeMaxMs,
@@ -638,15 +758,31 @@ export class SemanticCivilizationSystem {
       roadRenderedSegments: roadRender.renderedSegments,
       roadRenderedVertices: roadRender.renderedVertices,
       roadTriangles: roadRender.roadTriangles,
+      metricRoadVertices: roadRender.metricRoadVertices,
+      metricRoadTriangles: roadRender.metricRoadTriangles,
+      metricRoadDrawCalls: roadRender.metricRoadDrawCalls,
       roadDrawBatches: roadRender.drawBatches,
       roadLightInstances: roadRender.roadLightInstances,
+      generatedLampInstances: roadRender.generatedLampInstances,
+      visibleLampInstances: roadRender.visibleLampInstances,
+      eligibleLitRoads: roadRender.eligibleLitRoads,
+      roadGlowSegments: roadRender.roadGlowSegments,
+      visibleRoadGlowSegments: roadRender.visibleRoadGlowSegments,
       roadGlowVertices: roadRender.roadGlowVertices,
+      visibleRoadGlowVertices: roadRender.visibleRoadGlowVertices,
       trafficStreams: roadRender.trafficStreams,
       trafficInstances: roadRender.trafficInstances,
       buildingTiles: buildingStream.active,
       buildingTilesLoaded: buildingStream.loaded,
       buildingTilesPending: buildingStream.pending,
       buildingTilesFailed: buildingStream.failed,
+      buildingTilesExpected: buildingStream.expectedTiles,
+      buildingTilesResolved: buildingStream.resolvedTiles,
+      buildingTilesMissing: buildingStream.missingTiles,
+      buildingTilesNegativeCached: buildingStream.negativeCachedTiles,
+      buildingTargetRadiusMeters: buildingStream.targetRadiusMeters,
+      buildingActualResidentRadiusMeters: buildingStream.actualResidentRadiusMeters,
+      activeBuildingTileUrls: this.buildings.activeTileUrls,
       buildingActivationPending:
         buildingStream.activationPending +
         this.buildingAdmissionQueue.length +
@@ -659,6 +795,10 @@ export class SemanticCivilizationSystem {
       proceduralBuildings: buildingRender.buildings,
       irregularBuildings: buildingRender.irregularBuildings,
       generatedBuildings: buildingRender.generatedBuildings,
+      buildingBlueprints: this.buildings.graph.blueprintCount,
+      buildingMassingInstances: buildingRender.massingInstances,
+      structuralBuildings: buildingRender.structuralBuildings,
+      fullProceduralBuildings: buildingRender.fullBuildings,
       buildingDrawBatches: buildingRender.drawBatches,
       buildingChunksResident: buildingRender.residentChunks,
       buildingChunksPending: buildingRender.pendingChunks,
@@ -708,6 +848,40 @@ export class SemanticCivilizationSystem {
     this.buildingSpatialIndex.clear();
     this.generatedRefreshQueue.length = 0;
     this.attributionElement.remove();
+  }
+
+  private logResolvedResidency(): void {
+    const roadStats = this.roads.stats;
+    const buildingStats = this.buildings.stats;
+    if (roadStats.pending > 0 || buildingStats.pending > 0) return;
+    const signature = [
+      roadStats.expectedTiles,
+      roadStats.resolvedTiles,
+      roadStats.negativeCachedTiles,
+      buildingStats.expectedTiles,
+      buildingStats.resolvedTiles,
+      buildingStats.negativeCachedTiles
+    ].join(":");
+    if (signature === this.lastResidencyLogSignature) return;
+    this.lastResidencyLogSignature = signature;
+    console.info("Semantic world residency", {
+      manifestUrl: this.manifestUrl,
+      targetRadiusMeters: buildingStats.targetRadiusMeters,
+      roads: {
+        expected: roadStats.expectedTiles,
+        resolved: roadStats.resolvedTiles,
+        missing: roadStats.missingTiles,
+        negativeCached: roadStats.negativeCachedTiles,
+        activeTileUrls: this.roads.activeTileUrls
+      },
+      buildings: {
+        expected: buildingStats.expectedTiles,
+        resolved: buildingStats.resolvedTiles,
+        missing: buildingStats.missingTiles,
+        negativeCached: buildingStats.negativeCachedTiles,
+        activeTileUrls: this.buildings.activeTileUrls
+      }
+    });
   }
 
   private scheduleGeneratedRefresh(): void {
@@ -765,8 +939,16 @@ export class SemanticCivilizationSystem {
     bounds: NonNullable<ReturnType<typeof roadTileBounds>>
   ): SemanticBuilding[] {
     const result = new Map<string, SemanticBuilding>();
-    for (let x = Math.floor(bounds.minLongitude * 100) - 1; x <= Math.floor(bounds.maxLongitude * 100) + 1; x += 1) {
-      for (let y = Math.floor(bounds.minLatitude * 100) - 1; y <= Math.floor(bounds.maxLatitude * 100) + 1; y += 1) {
+    for (
+      let x = Math.floor(bounds.minLongitude * 100) - 1;
+      x <= Math.floor(bounds.maxLongitude * 100) + 1;
+      x += 1
+    ) {
+      for (
+        let y = Math.floor(bounds.minLatitude * 100) - 1;
+        y <= Math.floor(bounds.maxLatitude * 100) + 1;
+        y += 1
+      ) {
         for (const building of this.buildingSpatialIndex.get(`${x}:${y}`) ?? []) {
           if (buildingIntersectsBounds(building, bounds)) result.set(building.id, building);
         }

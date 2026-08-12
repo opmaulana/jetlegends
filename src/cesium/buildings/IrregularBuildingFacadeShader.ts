@@ -16,9 +16,11 @@ export function createIrregularBuildingFacadeShader(): CustomShader {
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
       u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
+      u_buildingProxyWeight: { type: UniformType.FLOAT, value: 0 },
       u_buildingAggregateWeight: { type: UniformType.FLOAT, value: 0 },
       u_floorWeight: { type: UniformType.FLOAT, value: 0 },
-      u_windowWeight: { type: UniformType.FLOAT, value: 0 }
+      u_windowWeight: { type: UniformType.FLOAT, value: 0 },
+      u_localLightInteractionWeight: { type: UniformType.FLOAT, value: 0 }
     },
     varyings: {
       v_facadeMeters: VaryingType.VEC2,
@@ -94,11 +96,15 @@ export function createIrregularBuildingFacadeShader(): CustomShader {
         vec3 windows = mix(daylightGlass, nightGlass, u_nightFactor);
         material.diffuse = mix(mix(facade, windows, windowMask), facade * 0.56, roof);
         material.roughness = mix(0.84, 0.28, windowMask);
+        // Same ladder as BuildingFacadeShader; see the commentary there.
+        float proxy = u_buildingProxyWeight * (0.35 + 0.65 * occupancyLevel) * 0.10;
         float aggregate = u_buildingAggregateWeight * occupancyLevel * 0.08 * (1.0 - roof);
         float floors = u_floorWeight * floorState * windowMask * 0.45;
         float windowsDetail = u_windowWeight * paneState * windowMask;
+        float spill = u_localLightInteractionWeight * occupancy
+          * (1.0 - windowMask) * (1.0 - roof) * 0.10;
         material.emissive = vec3(1.0, 0.55, 0.22) * buildingDark
-          * (aggregate + floors + windowsDetail) * u_nightFactor * 0.72;
+          * (proxy + aggregate + floors + windowsDetail + spill) * u_nightFactor * 0.72;
         material.alpha = 1.0;
       }
     `

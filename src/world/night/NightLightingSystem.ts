@@ -1,9 +1,15 @@
 import type { BuildingArchetype, BuildingScale, SemanticBuilding } from "../buildings";
 import { buildingScale, inferBuildingDimensions } from "../buildings";
+import {
+  nightCivilizationLod,
+  perceivedCivilizationEnergy,
+  type NightCivilizationWeights,
+  type NightLodContext
+} from "./NightCivilizationLod";
 
 export type NightLightingQuality = "low" | "medium" | "high" | "ultra";
 
-export interface NightLightingState {
+export interface NightLightingState extends NightCivilizationWeights {
   nightFactor: number;
   twilightFactor: number;
   localTimeHours: number;
@@ -11,13 +17,13 @@ export interface NightLightingState {
   groundMetresPerPixel: number;
   regionalEmission: number;
   atmosphericScatter: number;
-  blackMarbleWeight: number;
-  cityClusterWeight: number;
-  roadAggregateWeight: number;
-  roadDetailWeight: number;
-  buildingAggregateWeight: number;
-  floorWeight: number;
-  windowWeight: number;
+  /**
+   * Total perceived civilization illumination implied by the weights above.
+   *
+   * Carried on the state so telemetry and the descent test read the same number
+   * the renderers are driven by, rather than a recomputation that could drift.
+   */
+  perceivedCivilizationEnergy: number;
   quality: NightLightingQuality;
 }
 
@@ -49,36 +55,18 @@ function smoothstep(value: number, minimum: number, maximum: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * The LOD ladder, by ground resolution.
+ *
+ * Thin alias kept for call sites that want the weights without a whole lighting
+ * state; the ladder itself lives in `NightCivilizationLod` because it is the
+ * part with the invariants.
+ */
 export function civilizationLodWeights(
-  mpp: number
-): Pick<
-  NightLightingState,
-  | "blackMarbleWeight"
-  | "cityClusterWeight"
-  | "roadAggregateWeight"
-  | "roadDetailWeight"
-  | "buildingAggregateWeight"
-  | "floorWeight"
-  | "windowWeight"
-> {
-  const finiteMpp = Number.isFinite(mpp) ? Math.max(0, mpp) : 1_000_000;
-  const cityClusterWeight =
-    smoothstep(finiteMpp, 5, 45) * (1 - smoothstep(finiteMpp, 130, 240));
-  const rawBuildingAggregateWeight =
-    smoothstep(finiteMpp, 1, 8) * (1 - smoothstep(finiteMpp, 70, 140));
-  // Cluster/mass light is the proxy for the same semantic building energy,
-  // not an additive second city. Normalize the handoff so descent cannot make
-  // the city briefly twice as bright while real facade geometry resolves.
-  const buildingEnergy = Math.max(1, cityClusterWeight + rawBuildingAggregateWeight);
-  return {
-    blackMarbleWeight: smoothstep(finiteMpp, 90, 200),
-    cityClusterWeight: cityClusterWeight / buildingEnergy,
-    roadAggregateWeight: smoothstep(finiteMpp, 8, 45) * (1 - smoothstep(finiteMpp, 100, 180)),
-    roadDetailWeight: 1 - smoothstep(finiteMpp, 18, 55),
-    buildingAggregateWeight: rawBuildingAggregateWeight / buildingEnergy,
-    floorWeight: smoothstep(finiteMpp, 3, 20) * (1 - smoothstep(finiteMpp, 38, 75)),
-    windowWeight: 1 - smoothstep(finiteMpp, 5, 28)
-  };
+  mpp: number,
+  context?: NightLodContext
+): NightCivilizationWeights {
+  return nightCivilizationLod(mpp, context);
 }
 
 export function deriveNightLightingState(input: {
@@ -86,11 +74,16 @@ export function deriveNightLightingState(input: {
   nightFactor: number;
   twilightFactor?: number;
   groundMetresPerPixel: number;
+  /** Supporting context only — see `NightLodContext`. */
+  altitudeMeters?: number;
   regionalEmission?: number;
   atmosphericScatter?: number;
   quality?: NightLightingQuality;
 }): NightLightingState {
   const dayFraction = ((input.dayFraction % 1) + 1) % 1;
+  const weights = nightCivilizationLod(input.groundMetresPerPixel, {
+    altitudeMeters: input.altitudeMeters
+  });
   return {
     nightFactor: clamp01(input.nightFactor),
     twilightFactor: clamp01(input.twilightFactor ?? 1 - Math.abs(input.nightFactor - 0.5) * 2),
@@ -99,7 +92,8 @@ export function deriveNightLightingState(input: {
     groundMetresPerPixel: Math.max(0, input.groundMetresPerPixel),
     regionalEmission: clamp01(input.regionalEmission ?? 0),
     atmosphericScatter: clamp01(input.atmosphericScatter ?? 0),
-    ...civilizationLodWeights(input.groundMetresPerPixel),
+    ...weights,
+    perceivedCivilizationEnergy: perceivedCivilizationEnergy(weights),
     quality: input.quality ?? "high"
   };
 }

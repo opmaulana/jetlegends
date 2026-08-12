@@ -1,4 +1,8 @@
-import { generateProceduralBuilding } from "../../world/buildings";
+// Import the worker-safe generator directly. The buildings barrel also exports
+// streamers and main-thread Cesium modules; pulling that whole graph into a
+// module worker made Vite's development bundle reference Node's `global` and
+// prevented every aggregate building chunk from being generated in-browser.
+import { generateProceduralBuilding } from "../../world/buildings/ProceduralBuildingGenerator";
 import type { IrregularBuildingInstance } from "./BuildingTypes";
 
 const GLB_MAGIC = 0x46546c67;

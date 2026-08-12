@@ -362,6 +362,14 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.renderProfile.frameBudget.budget.roadDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.buildingDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.windowDetail.toFixed(2)}`}
                 />
                 <Row
+                  label="building radii mass / structural / full"
+                  value={`${Math.round(telemetry.renderProfile.frameBudget.budget.buildingMassingRadius / 1000)} / ${Math.round(telemetry.renderProfile.frameBudget.budget.buildingStructuralRadius / 1000)} / ${Math.round(telemetry.renderProfile.frameBudget.budget.buildingFullGeometryRadius / 1000)} km`}
+                />
+                <Row
+                  label="building caps mass / structural / full"
+                  value={`${telemetry.renderProfile.frameBudget.budget.maxMassingInstances} / ${telemetry.renderProfile.frameBudget.budget.maxStructuralBuildings} / ${telemetry.renderProfile.frameBudget.budget.maxFullBuildings}`}
+                />
+                <Row
                   label="GPU uploads / frame"
                   value={telemetry.renderProfile.frameBudget.budget.maxGpuUploadsPerFrame.toString()}
                 />
@@ -370,6 +378,7 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.renderProfile.terrainSse.toFixed(1)} / ${telemetry.renderProfile.osmBuildingSse.toFixed(1)}`}
                 />
                 <Row label="semantic world" value={`OVERTURE ${telemetry.civilization.release}`} />
+                <Row label="semantic manifest" value={telemetry.civilization.manifestUrl} />
                 <Row
                   label="semantic stream camera"
                   value={`${telemetry.civilization.streamLatitude.toFixed(5)} ${telemetry.civilization.streamLongitude.toFixed(5)}`}
@@ -387,6 +396,14 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.roadTilesLoaded} / ${telemetry.civilization.roadTilesPending} / ${telemetry.civilization.roadTilesFailed}`}
                 />
                 <Row
+                  label="road expected / resolved / missing / negative"
+                  value={`${telemetry.civilization.roadTilesExpected} / ${telemetry.civilization.roadTilesResolved} / ${telemetry.civilization.roadTilesMissing} / ${telemetry.civilization.roadTilesNegativeCached}`}
+                />
+                <Row
+                  label="road target / resident radius km"
+                  value={`${(telemetry.civilization.roadTargetRadiusMeters / 1000).toFixed(0)} / ${(telemetry.civilization.roadActualResidentRadiusMeters / 1000).toFixed(1)}`}
+                />
+                <Row
                   label="connectors / vertices"
                   value={`${telemetry.civilization.connectors} / ${telemetry.civilization.roadVertices}`}
                 />
@@ -399,6 +416,18 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={telemetry.civilization.roadDrawBatches.toString()}
                 />
                 <Row
+                  label="lit roads / glow generated / visible"
+                  value={`${telemetry.civilization.eligibleLitRoads} / ${telemetry.civilization.roadGlowSegments} / ${telemetry.civilization.visibleRoadGlowSegments}`}
+                />
+                <Row
+                  label="lamps generated / visible"
+                  value={`${telemetry.civilization.generatedLampInstances} / ${telemetry.civilization.visibleLampInstances}`}
+                />
+                <Row
+                  label="metric road vertices / triangles / calls"
+                  value={`${telemetry.civilization.metricRoadVertices} / ${telemetry.civilization.metricRoadTriangles} / ${telemetry.civilization.metricRoadDrawCalls}`}
+                />
+                <Row
                   label="building tiles / features"
                   value={`${telemetry.civilization.buildingTiles} / ${telemetry.civilization.buildings}`}
                 />
@@ -407,8 +436,20 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.buildingTilesLoaded} / ${telemetry.civilization.buildingTilesPending} / ${telemetry.civilization.buildingTilesFailed}`}
                 />
                 <Row
+                  label="building expected / resolved / missing / negative"
+                  value={`${telemetry.civilization.buildingTilesExpected} / ${telemetry.civilization.buildingTilesResolved} / ${telemetry.civilization.buildingTilesMissing} / ${telemetry.civilization.buildingTilesNegativeCached}`}
+                />
+                <Row
+                  label="building target / resident radius km"
+                  value={`${(telemetry.civilization.buildingTargetRadiusMeters / 1000).toFixed(0)} / ${(telemetry.civilization.buildingActualResidentRadiusMeters / 1000).toFixed(1)}`}
+                />
+                <Row
                   label="parts / procedural"
                   value={`${telemetry.civilization.buildingParts} / ${telemetry.civilization.proceduralBuildings}`}
+                />
+                <Row
+                  label="blueprints / massing / structural / full"
+                  value={`${telemetry.civilization.buildingBlueprints} / ${telemetry.civilization.buildingMassingInstances} / ${telemetry.civilization.structuralBuildings} / ${telemetry.civilization.fullProceduralBuildings}`}
                 />
                 <Row
                   label="irregular / premium"
@@ -479,6 +520,22 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.airportLights} / ${telemetry.civilization.obstructionLights}`}
                 />
                 <Row
+                  label="active airport / runway"
+                  value={`${telemetry.civilization.airportLightTelemetry.activeAirport ?? "none"} / ${telemetry.civilization.airportLightTelemetry.activeRunways.join(", ") || "none"}`}
+                />
+                <Row
+                  label="runway lights generated / visible"
+                  value={`${telemetry.civilization.airportLightTelemetry.generatedTotal} / ${telemetry.civilization.airportLightTelemetry.visibleTotal}`}
+                />
+                <Row
+                  label="edge g/v · threshold g/v"
+                  value={`${telemetry.civilization.airportLightTelemetry.generated.edge}/${telemetry.civilization.airportLightTelemetry.visible.edge} · ${telemetry.civilization.airportLightTelemetry.generated.threshold}/${telemetry.civilization.airportLightTelemetry.visible.threshold}`}
+                />
+                <Row
+                  label="end g/v · approach g/v"
+                  value={`${telemetry.civilization.airportLightTelemetry.generated["runway-end"]}/${telemetry.civilization.airportLightTelemetry.visible["runway-end"]} · ${telemetry.civilization.airportLightTelemetry.generated.approach}/${telemetry.civilization.airportLightTelemetry.visible.approach}`}
+                />
+                <Row
                   label="airport surface-light max Δ"
                   value={`${telemetry.civilization.airportSurfaceDeltaMeters.toFixed(3)} m`}
                 />
@@ -495,16 +552,29 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.buildingFetchMaxMs.toFixed(1)} / ${telemetry.civilization.buildingDecodeMaxMs.toFixed(1)} / ${telemetry.civilization.buildingActivationMaxMs.toFixed(1)} ms`}
                 />
                 <Row
-                  label="civilization LOD"
-                  value={`BM ${telemetry.civilization.lod.blackMarbleWeight.toFixed(2)} · C ${telemetry.civilization.lod.cityClusterWeight.toFixed(2)}`}
+                  label="earth-night / cluster"
+                  value={`${telemetry.civilization.lod.earthNightWeight.toFixed(2)} / ${telemetry.civilization.lod.cityClusterWeight.toFixed(2)}`}
                 />
                 <Row
-                  label="road far / detail"
-                  value={`${telemetry.civilization.lod.roadAggregateWeight.toFixed(2)} / ${telemetry.civilization.lod.roadDetailWeight.toFixed(2)}`}
+                  label="road major / local"
+                  value={`${telemetry.civilization.lod.majorRoadGlowWeight.toFixed(2)} / ${telemetry.civilization.lod.localRoadGlowWeight.toFixed(2)}`}
                 />
                 <Row
-                  label="bldg / floor / window"
-                  value={`${telemetry.civilization.lod.buildingAggregateWeight.toFixed(2)} / ${telemetry.civilization.lod.floorWeight.toFixed(2)} / ${telemetry.civilization.lod.windowWeight.toFixed(2)}`}
+                  label="proxy / aggregate"
+                  value={`${telemetry.civilization.lod.buildingProxyWeight.toFixed(2)} / ${telemetry.civilization.lod.buildingAggregateWeight.toFixed(2)}`}
+                />
+                <Row
+                  label="floor / window"
+                  value={`${telemetry.civilization.lod.floorWeight.toFixed(2)} / ${telemetry.civilization.lod.windowWeight.toFixed(2)}`}
+                />
+                <Row
+                  label="lamp / traffic / spill"
+                  value={`${telemetry.civilization.lod.streetLampWeight.toFixed(2)} / ${telemetry.civilization.lod.trafficWeight.toFixed(2)} / ${telemetry.civilization.lod.localLightInteractionWeight.toFixed(2)}`}
+                />
+                {/* The §9 envelope. Must never fall while descending. */}
+                <Row
+                  label="perceived civ energy"
+                  value={telemetry.civilization.lod.perceivedCivilizationEnergy.toFixed(3)}
                 />
                 <Row
                   label="night time / emission"
