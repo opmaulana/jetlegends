@@ -38,6 +38,8 @@
     "roadGraph": true,
     "buildingGraph": true,
     "buildingParts": true,
-    "packedBinary": false
+    "packedBinary": false,
+    "planetaryHydrologySchema": true,
+    "planetaryEnvironmentOptionalEndpoints": true
   }
 }

@@ -1,7 +1,15 @@
 export const SEMANTIC_SCHEMA_VERSION = 1;
 export const TILE_FORMAT_VERSION = 1;
 
-export function createManifest({ release, schemaVersion, generatedAt, levels, format, tileIndex }) {
+export function createManifest({
+  release,
+  schemaVersion,
+  generatedAt,
+  levels,
+  format,
+  tileIndex,
+  optionalEndpoints = {}
+}) {
   if (!release || release === "latest") throw new Error("A concrete OVERTURE_RELEASE is required.");
   const extension = format === "json" ? "json" : "jlst";
   return {
@@ -15,6 +23,7 @@ export function createManifest({ release, schemaVersion, generatedAt, levels, fo
     themes: ["transportation", "buildings"],
     roads: { template: `roads/{z}/{x}/{y}.${extension}`, format },
     buildings: { template: `buildings/{z}/{x}/{y}.${extension}`, format },
+    ...optionalEndpoints,
     tileIndex,
     attribution: ["© Overture Maps Foundation"],
     sourceAttribution: {

@@ -23,6 +23,19 @@ const ROAD_CLASSES = new Set([
   "unknown"
 ]);
 
+const TILE_KIND_CODES = Object.freeze({
+  roads: 1,
+  buildings: 2,
+  water: 3,
+  bathymetry: 4,
+  infrastructure: 5,
+  landUse: 6,
+  landCover: 7,
+  places: 8,
+  hydroRivers: 9,
+  surfaceWater: 10
+});
+
 export function webMercatorTile(latitude, longitude, z) {
   const scale = 2 ** z;
   const lat = Math.max(-85.05112878, Math.min(85.05112878, latitude));
@@ -58,7 +71,9 @@ export function encodeSemanticTile(envelope) {
   const view = new DataView(output.buffer);
   view.setUint16(4, SEMANTIC_SCHEMA_VERSION, true);
   view.setUint16(6, TILE_FORMAT_VERSION, true);
-  view.setUint8(8, envelope.kind === "roads" ? 1 : 2);
+  const kindCode = TILE_KIND_CODES[envelope.kind];
+  if (!kindCode) throw new Error(`Unsupported semantic tile kind ${envelope.kind}.`);
+  view.setUint8(8, kindCode);
   view.setUint32(12, payload.byteLength, true);
   output.set(payload, 16);
   return output;

@@ -17,3 +17,13 @@ tmp/overture-*
 tmp/phase35/
 public/world/
 world/v*/
+
+# Planet-scale scientific source archives are local pipeline inputs only. Tiny
+# deterministic fixtures below scripts/ remain tracked.
+data/hydrorivers/
+data/jrc-gsw/
+data/ghsl/
+data/copernicus-marine/
+data/worldcover/
+public/data/hydrology/hydroRivers/
+public/data/hydrology/surfaceWater/

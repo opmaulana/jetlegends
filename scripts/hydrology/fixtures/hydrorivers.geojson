@@ -1,0 +1,33 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "HYRIV_ID": 101,
+        "NEXT_DOWN": 102,
+        "ORD_STRA": 5,
+        "DIS_AV_CMS": 320.5,
+        "UPLAND_SKM": 8500
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[-0.05, 0.05], [0, 0], [0.05, -0.05]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "HYRIV_ID": 102,
+        "NEXT_DOWN": 0,
+        "ORD_STRA": 5,
+        "DIS_AV_CMS": 405.25,
+        "UPLAND_SKM": 10300
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[0.05, -0.05], [0.08, -0.08], [0.12, -0.12]]
+      }
+    }
+  ]
+}

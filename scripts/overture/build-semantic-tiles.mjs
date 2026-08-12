@@ -143,7 +143,10 @@ const manifest = createManifest({
   tileIndex: {
     roads: tiles.complexity.roads.map((tile) => tile.address),
     buildings: tiles.complexity.buildings.map((tile) => tile.address)
-  }
+  },
+  // External Phase-4 importers can be published beside this pack. Endpoints
+  // are opt-in so the manifest never advertises absent worldwide data.
+  optionalEndpoints: extractionMetadata?.optionalEndpoints ?? {}
 });
 await writeFile(resolve(outputDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 await writeFile(
