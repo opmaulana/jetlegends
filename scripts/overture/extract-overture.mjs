@@ -82,6 +82,31 @@ COPY (
     facade_material := facade_material, facade_color := facade_color, roof_shape := roof_shape, roof_height := roof_height))
   FROM read_parquet('${root}/theme=buildings/type=building_part/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'water', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class))
+  FROM read_parquet('${root}/theme=base/type=water/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'infrastructure', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class))
+  FROM read_parquet('${root}/theme=base/type=infrastructure/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'place', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, categories := categories, name := names.primary))
+  FROM read_parquet('${root}/theme=places/type=place/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'landUse', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class))
+  FROM read_parquet('${root}/theme=base/type=land_use/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'landCover', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class))
+  FROM read_parquet('${root}/theme=base/type=land_cover/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
 ) TO '${output}.ndjson' (FORMAT JSON, ARRAY false);
 `;
 await mkdir(dirname(output), { recursive: true });
@@ -90,7 +115,17 @@ if (result.error?.code === "ENOENT") {
   throw new Error("DuckDB CLI is required. Install DuckDB with the spatial and httpfs extensions.");
 }
 if (result.status !== 0) process.exit(result.status ?? 1);
-const grouped = { roads: [], connectors: [], buildings: [], parts: [] };
+const grouped = {
+  roads: [],
+  connectors: [],
+  buildings: [],
+  parts: [],
+  water: [],
+  infrastructure: [],
+  places: [],
+  landUse: [],
+  landCover: []
+};
 for (const line of (await readFile(`${output}.ndjson`, "utf8")).split("\n")) {
   if (!line.trim()) continue;
   const row = JSON.parse(line);
@@ -105,6 +140,11 @@ for (const line of (await readFile(`${output}.ndjson`, "utf8")).split("\n")) {
   } else if (row.record_group === "road") grouped.roads.push(record);
   else if (row.record_group === "building") grouped.buildings.push(record);
   else if (row.record_group === "part") grouped.parts.push(record);
+  else if (row.record_group === "water") grouped.water.push(record);
+  else if (row.record_group === "infrastructure") grouped.infrastructure.push(record);
+  else if (row.record_group === "place") grouped.places.push(record);
+  else if (row.record_group === "landUse") grouped.landUse.push(record);
+  else if (row.record_group === "landCover") grouped.landCover.push(record);
 }
 await writeFile(output, `${JSON.stringify(grouped)}\n`);
 await writeFile(

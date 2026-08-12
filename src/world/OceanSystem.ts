@@ -7,6 +7,7 @@ import { CachedOceanDataProvider } from "./ocean/CachedOceanDataProvider";
 
 const EARTH_RADIUS_METERS = 6_371_008.8;
 const OUTER_RADIUS_METERS = 92_000;
+const MASK_SIZE = 64;
 
 function clamp255(value: number): number {
   return Math.max(0, Math.min(255, value));
@@ -34,6 +35,18 @@ export class OceanSystem {
   private triangleCount = 0;
   private readonly bathymetryProvider = new CesiumBathymetryProvider();
   private readonly oceanDataProvider = new CachedOceanDataProvider();
+  private readonly oceanMask = getPlanetaryState().oceanMask;
+  private readonly maskData = new Uint8Array(MASK_SIZE * MASK_SIZE * 4);
+  private readonly maskTexture = new THREE.DataTexture(
+    this.maskData,
+    MASK_SIZE,
+    MASK_SIZE,
+    THREE.RGBAFormat
+  );
+  private lastMaskLatitude = Number.NaN;
+  private lastMaskLongitude = Number.NaN;
+  private maskedCoverage = 0;
+  private maskSource = "none";
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
@@ -43,6 +56,13 @@ export class OceanSystem {
     this.state.physics.setSampler(this.oceanDataProvider.physicsSampler);
     this.normalTexture = this.buildNormalTexture();
     this.currentState = this.state.sampleAt(0, 0, Date.now() / 1_000);
+    // Nearest plus conservative multi-sampling below prevents wet texels from
+    // interpolating across a known coastline into a neighbouring land texel.
+    this.maskTexture.minFilter = THREE.NearestFilter;
+    this.maskTexture.magFilter = THREE.NearestFilter;
+    this.maskTexture.wrapS = THREE.ClampToEdgeWrapping;
+    this.maskTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.maskTexture.needsUpdate = true;
     this.material = this.createMaterial();
     this.mesh.name = "planetary-ocean-clipmap";
     this.rebuildRings();
@@ -91,7 +111,8 @@ export class OceanSystem {
         uTurbidity: { value: this.currentState.appearance.turbidity },
         uWaveHeight: { value: this.currentState.physics.significantWaveHeightMeters },
         uWaveDirection: { value: this.currentState.physics.meanDirectionRadians },
-        uNormalMap: { value: this.normalTexture }
+        uNormalMap: { value: this.normalTexture },
+        uOceanMask: { value: this.maskTexture }
       },
       vertexShader: `
         attribute float aRadius;
@@ -101,6 +122,7 @@ export class OceanSystem {
         varying vec3 vWorldPosition;
         varying float vRadius;
         varying float vWave;
+        varying vec2 vOceanUv;
         void main() {
           vec3 transformed = position;
           vec2 direction = vec2(sin(uWaveDirection), cos(uWaveDirection));
@@ -110,6 +132,7 @@ export class OceanSystem {
           float detail = sin((transformed.x + transformed.z) * 0.071 + uTime * 2.6);
           float distanceAttenuation = 1.0 - smoothstep(18000.0, 70000.0, aRadius);
           vWave = (largeWave * 0.58 + crossWave * 0.29 + detail * 0.13);
+          vOceanUv = transformed.xz / ${OUTER_RADIUS_METERS * 2}.0 + 0.5;
           transformed.y += vWave * uWaveHeight * distanceAttenuation;
           vec4 world = modelMatrix * vec4(transformed, 1.0);
           vWorldPosition = world.xyz;
@@ -124,10 +147,14 @@ export class OceanSystem {
         uniform vec3 uSunDirection;
         uniform vec3 uDeepColour;
         uniform sampler2D uNormalMap;
+        uniform sampler2D uOceanMask;
         varying vec3 vWorldPosition;
         varying float vRadius;
         varying float vWave;
+        varying vec2 vOceanUv;
         void main() {
+          float oceanCoverage = texture2D(uOceanMask, vOceanUv).r;
+          if (oceanCoverage < 0.004) discard;
           vec2 uvA = vWorldPosition.xz * 0.0042 + vec2(uTime * 0.018, -uTime * 0.012);
           vec2 uvB = vWorldPosition.zx * 0.0073 + vec2(-uTime * 0.011, uTime * 0.015);
           vec3 normalA = texture2D(uNormalMap, uvA).xyz * 2.0 - 1.0;
@@ -141,7 +168,7 @@ export class OceanSystem {
           vec3 colour = mix(uDeepColour, shallow, 0.20 + vWave * 0.045);
           colour = mix(colour, vec3(0.34, 0.53, 0.67), fresnel * 0.58) + glint;
           float rim = 1.0 - smoothstep(78000.0, 92000.0, vRadius);
-          gl_FragColor = vec4(colour, uAlpha * rim * 0.91);
+          gl_FragColor = vec4(colour, uAlpha * rim * oceanCoverage * 0.91);
         }
       `,
       transparent: true,
@@ -158,6 +185,13 @@ export class OceanSystem {
     this.longitude = longitude;
     this.bathymetryProvider.warm(latitude, longitude);
     this.oceanDataProvider.warm(latitude, longitude);
+    const moved =
+      !Number.isFinite(this.lastMaskLatitude) ||
+      Math.hypot(
+        (latitude - this.lastMaskLatitude) * 111_132,
+        (longitude - this.lastMaskLongitude) * 111_320 * Math.cos((latitude * Math.PI) / 180)
+      ) > 8_000;
+    if (moved) this.rebuildMask(latitude, longitude);
   }
 
   update(elapsed: number, sunDirection?: THREE.Vector3): void {
@@ -171,7 +205,8 @@ export class OceanSystem {
       const colour = this.currentState.appearance.linearRgb;
       (this.material.uniforms.uDeepColour.value as THREE.Color).setRGB(...colour);
       this.material.uniforms.uTurbidity.value = this.currentState.appearance.turbidity;
-      this.material.uniforms.uWaveHeight.value = this.currentState.physics.significantWaveHeightMeters;
+      this.material.uniforms.uWaveHeight.value =
+        this.currentState.physics.significantWaveHeightMeters;
       this.material.uniforms.uWaveDirection.value = this.currentState.physics.meanDirectionRadians;
     }
   }
@@ -179,7 +214,7 @@ export class OceanSystem {
   /** Blend into the global globe representation; no finite sheet is exposed. */
   setViewAltitude(altitudeMSL: number): void {
     const localWater = 1 - THREE.MathUtils.smoothstep(altitudeMSL, 18_000, 65_000);
-    this.mesh.visible = localWater > 0.003;
+    this.mesh.visible = localWater > 0.003 && this.maskedCoverage > 0;
     this.material.uniforms.uAlpha.value = localWater;
   }
 
@@ -205,7 +240,9 @@ export class OceanSystem {
       significantWaveHeightMeters: this.currentState.physics.significantWaveHeightMeters,
       currentEastMetersPerSecond: this.currentState.physics.currentEastMetersPerSecond,
       currentNorthMetersPerSecond: this.currentState.physics.currentNorthMetersPerSecond,
-      bathymetryCachedCells: this.bathymetryProvider.cachedCellCount
+      bathymetryCachedCells: this.bathymetryProvider.cachedCellCount,
+      maskCoverage: this.maskedCoverage,
+      maskSource: this.maskSource
     };
   }
 
@@ -226,8 +263,8 @@ export class OceanSystem {
     ];
     for (let y = 0; y < size; y += 1) {
       for (let x = 0; x < size; x += 1) {
-        const u = x / size * Math.PI * 2;
-        const v = y / size * Math.PI * 2;
+        const u = (x / size) * Math.PI * 2;
+        const v = (y / size) * Math.PI * 2;
         let du = 0;
         let dv = 0;
         for (const octave of octaves) {
@@ -249,11 +286,57 @@ export class OceanSystem {
     return texture;
   }
 
+  private rebuildMask(latitude: number, longitude: number): void {
+    this.lastMaskLatitude = latitude;
+    this.lastMaskLongitude = longitude;
+    const longitudeScale = 111_320 * Math.max(0.05, Math.cos((latitude * Math.PI) / 180));
+    let wet = 0;
+    let strongestSource = "none";
+    for (let y = 0; y < MASK_SIZE; y += 1)
+      for (let x = 0; x < MASK_SIZE; x += 1) {
+        const east = (((x + 0.5) / MASK_SIZE) * 2 - 1) * OUTER_RADIUS_METERS;
+        const north = (((y + 0.5) / MASK_SIZE) * 2 - 1) * OUTER_RADIUS_METERS;
+        const halfCell = OUTER_RADIUS_METERS / MASK_SIZE;
+        const samples = [
+          [0, 0],
+          [-halfCell, -halfCell],
+          [halfCell, -halfCell],
+          [-halfCell, halfCell],
+          [halfCell, halfCell]
+        ].map(([offsetEast, offsetNorth]) =>
+          this.oceanMask.sampleAt(
+            latitude + (north + offsetNorth) / 111_132,
+            longitude + (east + offsetEast) / longitudeScale
+          )
+        );
+        const conservativeCoverage = Math.min(
+          ...samples.map((sample) => sample.coverage * sample.confidence)
+        );
+        const sample = samples.reduce((best, candidate) =>
+          candidate.confidence > best.confidence ? candidate : best
+        );
+        const coverage = Math.round(conservativeCoverage * 255);
+        const offset = (y * MASK_SIZE + x) * 4;
+        this.maskData[offset] = coverage;
+        this.maskData[offset + 1] = coverage;
+        this.maskData[offset + 2] = coverage;
+        this.maskData[offset + 3] = 255;
+        if (coverage > 0) {
+          wet += 1;
+          strongestSource = sample.source;
+        }
+      }
+    this.maskedCoverage = wet / (MASK_SIZE * MASK_SIZE);
+    this.maskSource = strongestSource;
+    this.maskTexture.needsUpdate = true;
+  }
+
   dispose(): void {
     for (const geometry of this.geometries) geometry.dispose();
     this.geometries.length = 0;
     this.material.dispose();
     this.normalTexture.dispose();
+    this.maskTexture.dispose();
     this.mesh.clear();
   }
 }
@@ -272,7 +355,7 @@ export function buildCurvedAnnulus(
     const radius = THREE.MathUtils.lerp(innerRadius, outerRadius, fraction);
     const curvature = -(radius * radius) / (2 * EARTH_RADIUS_METERS);
     for (let angular = 0; angular <= angularSegments; angular += 1) {
-      const angle = angular / angularSegments * Math.PI * 2;
+      const angle = (angular / angularSegments) * Math.PI * 2;
       positions.push(Math.sin(angle) * radius, curvature, Math.cos(angle) * radius);
       radii.push(radius);
     }

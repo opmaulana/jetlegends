@@ -27,6 +27,8 @@ import { RealSurfaceProvider } from "./RealSurfaceProvider";
  */
 export class World {
   readonly group = new THREE.Group();
+  /** Safe geographic overlays remain visible when Cesium owns the land globe. */
+  readonly overlayGroup = new THREE.Group();
 
   /** Airports discovered or placed in the streamed world. */
   airports: AirportInstance[] = [];
@@ -63,12 +65,13 @@ export class World {
       const procedural = new ProceduralEarthProvider(this.seed);
       const tileCache = new TileCache();
       const real = new RealElevationProvider({ fallbackProvider: procedural, tileCache });
-      const surfaceProvider = import.meta.env.VITE_DISABLE_REAL_SURFACE === "true"
-        ? null
-        : new RealSurfaceProvider({
-            tileCache,
-            urlTemplate: import.meta.env.VITE_REAL_SURFACE_URL || undefined
-          });
+      const surfaceProvider =
+        import.meta.env.VITE_DISABLE_REAL_SURFACE === "true"
+          ? null
+          : new RealSurfaceProvider({
+              tileCache,
+              urlTemplate: import.meta.env.VITE_REAL_SURFACE_URL || undefined
+            });
       const provider = new FlattenedElevationProvider(real);
       this.realProvider = real;
       this.earthProvider = provider;
@@ -205,11 +208,13 @@ export class World {
     for (const material of materials) {
       const wasTransparent = material.transparent;
       const wroteDepth = material.depthWrite;
-      const state = material.userData.jlWorldBlendState as {
-        opacity: number;
-        transparent: boolean;
-        depthWrite: boolean;
-      } | undefined;
+      const state = material.userData.jlWorldBlendState as
+        | {
+            opacity: number;
+            transparent: boolean;
+            depthWrite: boolean;
+          }
+        | undefined;
       const original = state ?? {
         opacity: material.opacity,
         transparent: material.transparent,
@@ -253,7 +258,7 @@ export class World {
 
   build(): THREE.Group {
     if (!this.biomeSys) this.setSeed(this.seed);
-    this.group.add(this.ocean.mesh);
+    this.overlayGroup.add(this.ocean.mesh);
 
     if (this.globeQuadtree) {
       this.group.add(this.globeQuadtree.group);
@@ -306,8 +311,6 @@ export class World {
     // CPU on a world that could not contribute a pixel. Height providers and
     // runway collision remain available independently of these visual updates.
     this.ocean.update(elapsed, sunDirection);
-    if (!this.group.visible) return;
-    void dt;
     // Keep the ocean centred under the player so the finite water plane always
     // reaches the horizon in an endless world.
     this.ocean.mesh.position.x = playerPos.x;
@@ -324,8 +327,12 @@ export class World {
         this.scratchSea
       );
       this.ocean.mesh.position.y = sea.y;
+      if (!this.group.visible) return;
       this.hydrology?.update(geo.latitude, geo.longitude, dt * 1000, elapsed);
     }
+
+    if (!this.group.visible) return;
+    void dt;
 
     this.pois?.ensureRegion(playerPos.x, playerPos.z);
 
@@ -343,7 +350,9 @@ export class World {
         observer,
         this.corridorECEF.length > 0 ? this.corridorECEF : observer
       );
-      this.globeQuadtree.setNightFactor(1 - THREE.MathUtils.smoothstep(sunDirection.y, -0.15, 0.22));
+      this.globeQuadtree.setNightFactor(
+        1 - THREE.MathUtils.smoothstep(sunDirection.y, -0.15, 0.22)
+      );
     }
   }
 
@@ -378,6 +387,7 @@ export class World {
 
   dispose(): void {
     this.ocean.dispose();
+    this.overlayGroup.clear();
     this.chunkManager?.dispose();
     this.globeQuadtree?.dispose();
     this.hydrology?.dispose();

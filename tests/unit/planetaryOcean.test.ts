@@ -2,8 +2,20 @@ import { describe, expect, it } from "vitest";
 import { buildCurvedAnnulus } from "../../src/world/OceanSystem";
 import { BathymetryField } from "../../src/world/ocean/BathymetryField";
 import { OceanWaveState } from "../../src/world/ocean/OceanWaveState";
+import { OceanMaskField } from "../../src/world/ocean/OceanMaskField";
 
 describe("planetary ocean", () => {
+  it("fails closed over unknown geography and prefers the most confident real mask", () => {
+    const mask = new OceanMaskField();
+    expect(mask.sampleAt(40.7, -74).coverage).toBe(0);
+    mask.addSampler(() => ({ coverage: 1, confidence: 0.9, source: "overture-water" }));
+    mask.addSampler(() => ({ coverage: 0, confidence: 0.4, source: "land-mask" }));
+    expect(mask.sampleAt(0, -30)).toMatchObject({
+      coverage: 1,
+      confidence: 0.9,
+      source: "overture-water"
+    });
+  });
   it("builds a circular Earth-curved surface instead of a finite square", () => {
     const geometry = buildCurvedAnnulus(1_000, 10_000, 4, 16);
     const positions = geometry.getAttribute("position");
@@ -20,11 +32,18 @@ describe("planetary ocean", () => {
   it("prioritizes semantic bathymetry over cached global bathymetry", () => {
     const field = new BathymetryField();
     field.setSampler("cesium-world-bathymetry", () => ({
-      depthMeters: 3_000, slope: 0.1, shelfFactor: 0, confidence: 0.8,
+      depthMeters: 3_000,
+      slope: 0.1,
+      shelfFactor: 0,
+      confidence: 0.8,
       source: "cesium-world-bathymetry"
     }));
     field.setSampler("semantic", () => ({
-      depthMeters: 42, slope: 0.02, shelfFactor: 0.9, confidence: 0.9, source: "semantic"
+      depthMeters: 42,
+      slope: 0.02,
+      shelfFactor: 0.9,
+      confidence: 0.9,
+      source: "semantic"
     }));
     expect(field.sampleAt(0, 0).depthMeters).toBe(42);
   });

@@ -16,6 +16,11 @@ export interface HydroReach {
   streamOrder?: number;
   dischargeCubicMetersPerSecond?: number;
   upstreamAreaSquareKilometers?: number;
+  catchmentAreaSquareKilometers?: number;
+  basinId?: number;
+  distanceToOutletKilometers?: number;
+  distanceToHeadwaterKilometers?: number;
+  mainRiverId?: string;
   widthMeters?: number;
   sourceRecordId?: string;
 }
@@ -84,7 +89,10 @@ export class HydroGraph {
         const start = coordinates[index - 1];
         const end = coordinates[index];
         const sample = nearestPointOnLocalSegment(latitude, longitude, start, end);
-        if (sample.distanceMeters > radiusMeters || (result && sample.distanceMeters >= result.distanceMeters)) {
+        if (
+          sample.distanceMeters > radiusMeters ||
+          (result && sample.distanceMeters >= result.distanceMeters)
+        ) {
           continue;
         }
         result = { reach, ...sample };

@@ -20,6 +20,7 @@ export type SemanticTileKind =
   | "landCover"
   | "places"
   | "hydroRivers"
+  | "hydroLakes"
   | "surfaceWater";
 
 export interface SourceIdentity {
@@ -61,6 +62,7 @@ export interface SemanticWorldManifest {
   landCover?: SemanticTileEndpoint;
   places?: SemanticTileEndpoint;
   hydroRivers?: SemanticTileEndpoint;
+  hydroLakes?: SemanticTileEndpoint;
   surfaceWater?: SemanticTileEndpoint;
   attribution: readonly string[];
   sourceAttribution?: Readonly<Record<string, readonly string[]>>;
@@ -77,6 +79,7 @@ export const OPTIONAL_SEMANTIC_TILE_KINDS = [
   "landCover",
   "places",
   "hydroRivers",
+  "hydroLakes",
   "surfaceWater"
 ] as const satisfies readonly SemanticTileKind[];
 

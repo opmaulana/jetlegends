@@ -33,7 +33,8 @@ const TILE_KIND_CODES = Object.freeze({
   landCover: 7,
   places: 8,
   hydroRivers: 9,
-  surfaceWater: 10
+  surfaceWater: 10,
+  hydroLakes: 11
 });
 
 export function webMercatorTile(latitude, longitude, z) {
@@ -298,6 +299,116 @@ export function normalizePart(input, report) {
   return { ...normalized, buildingId: String(input.building_id) };
 }
 
+function normalizeLine(geometry) {
+  if (geometry?.type !== "LineString") return undefined;
+  const coordinates = geometry.coordinates
+    .map(([longitude, latitude]) => ({ longitude: Number(longitude), latitude: Number(latitude) }))
+    .filter((point) => Number.isFinite(point.longitude) && Number.isFinite(point.latitude));
+  return coordinates.length >= 2 ? { type: "LineString", coordinates } : undefined;
+}
+
+/** Preserve actual optional-theme semantics without inventing absent fields. */
+export function normalizeSemanticEvidence(input, theme, report) {
+  const geometry =
+    input.geometry?.type === "Point"
+      ? {
+          type: "Point",
+          longitude: Number(input.geometry.coordinates?.[0]),
+          latitude: Number(input.geometry.coordinates?.[1])
+        }
+      : (normalizeFootprint(input.geometry) ?? normalizeLine(input.geometry));
+  const validPoint =
+    geometry?.type !== "Point" ||
+    (Number.isFinite(geometry.longitude) && Number.isFinite(geometry.latitude));
+  if (!geometry || !validPoint || !input.id) {
+    report.skippedEvidence = (report.skippedEvidence ?? 0) + 1;
+    return undefined;
+  }
+  return {
+    id: String(input.id),
+    theme,
+    geometry,
+    sources: (input.sources ?? []).map(normalizeSource),
+    ...(input.subtype ? { subtype: String(input.subtype) } : {}),
+    ...(input.class ? { class: String(input.class) } : {}),
+    ...(input.name ? { name: String(input.name) } : {}),
+    ...(input.categories?.primary ? { primaryCategory: String(input.categories.primary) } : {}),
+    ...(Array.isArray(input.categories?.alternate)
+      ? { alternateCategories: input.categories.alternate.map(String) }
+      : {})
+  };
+}
+
+function evidencePoints(feature) {
+  if (feature.geometry.type === "Point") {
+    return [{ longitude: feature.geometry.longitude, latitude: feature.geometry.latitude }];
+  }
+  return feature.geometry.type === "LineString"
+    ? feature.geometry.coordinates
+    : feature.geometry.polygons.flatMap((polygon) => polygon.outer);
+}
+
+function evidenceAddresses(feature, level) {
+  const points = evidencePoints(feature);
+  const addresses = points.map((point) => webMercatorTile(point.latitude, point.longitude, level));
+  const minimumX = Math.min(...addresses.map((address) => address.x));
+  const maximumX = Math.max(...addresses.map((address) => address.x));
+  const minimumY = Math.min(...addresses.map((address) => address.y));
+  const maximumY = Math.max(...addresses.map((address) => address.y));
+  const result = [];
+  for (let x = minimumX; x <= maximumX; x += 1)
+    for (let y = minimumY; y <= maximumY; y += 1) result.push({ z: level, x, y });
+  return result;
+}
+
+export async function writeEvidenceTiles({
+  evidence,
+  outputDir,
+  release,
+  generatedAt,
+  level,
+  format
+}) {
+  const diagnostics = {};
+  const extension = format === "json" ? "json" : "jlst";
+  for (const [kind, features] of Object.entries(evidence)) {
+    const groups = new Map();
+    for (const feature of features) {
+      for (const address of evidenceAddresses(feature, level)) {
+        const key = `${address.z}/${address.x}/${address.y}`;
+        const tile = groups.get(key) ?? { address, features: [] };
+        tile.features.push(feature);
+        groups.set(key, tile);
+      }
+    }
+    diagnostics[kind] = [];
+    for (const tile of groups.values()) {
+      const envelope = {
+        schemaVersion: SEMANTIC_SCHEMA_VERSION,
+        tileFormatVersion: TILE_FORMAT_VERSION,
+        kind,
+        address: tile.address,
+        overtureRelease: release,
+        generatedAt,
+        features: tile.features
+      };
+      const path = join(
+        outputDir,
+        kind,
+        String(level),
+        String(tile.address.x),
+        `${tile.address.y}.${extension}`
+      );
+      await mkdir(dirname(path), { recursive: true });
+      const encoded =
+        format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope);
+      await writeFile(path, encoded);
+      diagnostics[kind].push({ address: tile.address, features: tile.features.length });
+    }
+  }
+  return diagnostics;
+}
+
 function centroidGeometry(feature, kind) {
   const points =
     kind === "roads"
@@ -339,12 +450,15 @@ export async function writeSemanticTiles({
     const polygons = feature.footprint.polygons;
     const ringVertices = polygons.reduce(
       (sum, polygon) =>
-        sum + polygon.outer.length + polygon.holes.reduce((holeSum, hole) => holeSum + hole.length, 0),
+        sum +
+        polygon.outer.length +
+        polygon.holes.reduce((holeSum, hole) => holeSum + hole.length, 0),
       0
     );
     const holes = polygons.reduce((sum, polygon) => sum + polygon.holes.length, 0);
     // Roof triangulation plus wall quads; conservative enough to catch pathological rings.
-    const buildingTriangles = Math.max(2, ringVertices - 2) + Math.max(0, ringVertices - polygons.length) * 2;
+    const buildingTriangles =
+      Math.max(2, ringVertices - 2) + Math.max(0, ringVertices - polygons.length) * 2;
     return {
       coordinates: ringVertices,
       roadVertices: 0,
@@ -493,13 +607,16 @@ export async function writeSemanticTiles({
         `${tile.address.y}.${extension}`
       );
       await mkdir(dirname(path), { recursive: true });
-      const encoded = format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope);
+      const encoded =
+        format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope);
       await writeFile(path, encoded);
       tileDiagnostics[kind].push({
         address: tile.address,
         features: kind === "roads" ? tile.segments.length : tile.buildings.length,
         bytes:
-          typeof encoded === "string" ? new TextEncoder().encode(encoded).byteLength : encoded.byteLength,
+          typeof encoded === "string"
+            ? new TextEncoder().encode(encoded).byteLength
+            : encoded.byteLength,
         ...tile.complexity
       });
     }

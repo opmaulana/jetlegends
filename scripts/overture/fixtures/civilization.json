@@ -339,5 +339,87 @@
       "facade_material": "glass",
       "sources": [{ "dataset": "Esri Community Maps", "record_id": "esri-part-2" }]
     }
+  ],
+  "water": [
+    {
+      "id": "overture:water:harbour",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.02, 40.7],
+            [-74.0, 40.7],
+            [-74.0, 40.705],
+            [-74.02, 40.705],
+            [-74.02, 40.7]
+          ]
+        ]
+      },
+      "subtype": "ocean",
+      "class": "harbour",
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "water-1" }]
+    }
+  ],
+  "infrastructure": [
+    {
+      "id": "overture:infrastructure:quay",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [-74.015, 40.704],
+          [-74.005, 40.704]
+        ]
+      },
+      "subtype": "quay",
+      "class": "port",
+      "sources": [{ "dataset": "OpenStreetMap", "record_id": "infra-1" }]
+    }
+  ],
+  "places": [
+    {
+      "id": "overture:place:port",
+      "geometry": { "type": "Point", "coordinates": [-74.01, 40.703] },
+      "name": "Fixture Port",
+      "categories": { "primary": "port", "alternate": ["industrial"] },
+      "sources": [{ "dataset": "Overture", "record_id": "place-1" }]
+    }
+  ],
+  "landUse": [
+    {
+      "id": "overture:landuse:industrial",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.02, 40.705],
+            [-74.0, 40.705],
+            [-74.0, 40.72],
+            [-74.02, 40.72],
+            [-74.02, 40.705]
+          ]
+        ]
+      },
+      "class": "industrial",
+      "sources": [{ "dataset": "Overture", "record_id": "landuse-1" }]
+    }
+  ],
+  "landCover": [
+    {
+      "id": "overture:landcover:grass",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-74.03, 40.72],
+            [-74.02, 40.72],
+            [-74.02, 40.73],
+            [-74.03, 40.73],
+            [-74.03, 40.72]
+          ]
+        ]
+      },
+      "class": "grass",
+      "sources": [{ "dataset": "Overture", "record_id": "landcover-1" }]
+    }
   ]
 }

@@ -1,14 +1,14 @@
 import { HydroGraph } from "./HydroGraph";
 
-export type WaterKind =
-  | "ocean"
-  | "river"
-  | "lake"
-  | "reservoir"
-  | "wetland"
-  | "seasonal"
+export type WaterKind = "ocean" | "river" | "lake" | "reservoir" | "wetland" | "seasonal" | "none";
+export type WaterSource =
+  | "semantic"
+  | "hydrolakes"
+  | "hydrorivers"
+  | "jrc-gsw"
+  | "dem"
+  | "cesium-mask"
   | "none";
-export type WaterSource = "semantic" | "jrc-gsw" | "dem" | "cesium-mask" | "none";
 
 export interface WaterStateSample {
   wet: boolean;
@@ -21,12 +21,20 @@ export interface WaterStateSample {
   persistence: number;
   confidence: number;
   source: WaterSource;
+  waterIdentity?: string;
+  riverReachId?: string;
+  riverOrder?: number;
+  dischargeCubicMetersPerSecond?: number;
+  lakeId?: string;
+  saltFreshContext?: "fresh" | "salt" | "unknown";
 }
 
 export type WaterStateSampler = (latitude: number, longitude: number) => WaterStateSample | null;
 
 const SOURCE_PRIORITY: Readonly<Record<WaterSource, number>> = {
-  semantic: 4,
+  semantic: 6,
+  hydrolakes: 5,
+  hydrorivers: 4,
   "jrc-gsw": 3,
   dem: 2,
   "cesium-mask": 1,
@@ -64,14 +72,15 @@ export class WaterStateField {
       }
     }
 
-    const reach = this.hydroGraph.nearest(latitude, longitude, selected?.widthMeters
-      ? Math.max(80, selected.widthMeters * 1.5)
-      : 500);
+    const reach = this.hydroGraph.nearest(
+      latitude,
+      longitude,
+      selected?.widthMeters ? Math.max(80, selected.widthMeters * 1.5) : 500
+    );
     if (reach && (!selected || SOURCE_PRIORITY[selected.source] <= SOURCE_PRIORITY.semantic)) {
-      const width = reach.reach.widthMeters ?? widthFromDischarge(
-        reach.reach.dischargeCubicMetersPerSecond,
-        reach.reach.streamOrder
-      );
+      const width =
+        reach.reach.widthMeters ??
+        widthFromDischarge(reach.reach.dischargeCubicMetersPerSecond, reach.reach.streamOrder);
       const graphSample: WaterStateSample = {
         wet: reach.distanceMeters <= width * 0.75,
         kind: "river",
@@ -85,7 +94,12 @@ export class WaterStateField {
         ),
         persistence: selected?.persistence ?? 0.9,
         confidence: Math.max(selected?.confidence ?? 0, 0.82),
-        source: "semantic"
+        source: "hydrorivers",
+        waterIdentity: reach.reach.id,
+        riverReachId: reach.reach.id,
+        riverOrder: reach.reach.streamOrder,
+        dischargeCubicMetersPerSecond: reach.reach.dischargeCubicMetersPerSecond,
+        saltFreshContext: "fresh"
       };
       if (graphSample.wet || !selected) selected = graphSample;
     }
@@ -110,7 +124,7 @@ export function drySample(): WaterStateSample {
 }
 
 function sanitizeSample(sample: WaterStateSample, source: WaterSource): WaterStateSample {
-  const finite = (value: number, fallback = 0) => Number.isFinite(value) ? value : fallback;
+  const finite = (value: number, fallback = 0) => (Number.isFinite(value) ? value : fallback);
   return {
     ...sample,
     source,

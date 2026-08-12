@@ -22,6 +22,7 @@ import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from ".
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 import { RegionalCharacterField } from "../world/character/RegionalCharacterField";
+import { RegionalEvidenceStreamer } from "../world/character/RegionalEvidenceStreamer";
 import { SemanticHydrologyStreamer } from "../world/hydrology/SemanticHydrologyStreamer";
 import { getPlanetaryState } from "../world/PlanetaryState";
 
@@ -132,6 +133,8 @@ export interface SemanticCivilizationTelemetry {
   characterCells: number;
   hydroRiverTiles: number;
   hydroRiverReaches: number;
+  hydroLakeTiles: number;
+  hydroLakes: number;
   surfaceWaterTiles: number;
 }
 
@@ -289,12 +292,14 @@ export function nextCivilizationDebugMode(mode: CivilizationDebugMode): Civiliza
 /** Complete runtime composition; imagery remains a display-only sibling. */
 export class SemanticCivilizationSystem {
   private readonly planetaryState = getPlanetaryState();
-  private readonly regionalCharacter: RegionalCharacterField = this.planetaryState.regionalCharacter;
+  private readonly regionalCharacter: RegionalCharacterField =
+    this.planetaryState.regionalCharacter;
   readonly manifest: SemanticWorldManifest;
   private readonly attributions = new WorldDataAttributionRegistry();
   private readonly roads: RoadGraphStreamer;
   private readonly buildings: BuildingGraphStreamer;
   private readonly hydrology: SemanticHydrologyStreamer;
+  private readonly regionalEvidence: RegionalEvidenceStreamer;
   private readonly roadRenderer: ProceduralRoadRenderer;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
   private readonly clusters: CesiumCityLightClusterLayer;
@@ -357,6 +362,7 @@ export class SemanticCivilizationSystem {
         landCover: resolveOptionalEndpoint(manifest.landCover, base),
         places: resolveOptionalEndpoint(manifest.places, base),
         hydroRivers: resolveOptionalEndpoint(manifest.hydroRivers, base),
+        hydroLakes: resolveOptionalEndpoint(manifest.hydroLakes, base),
         surfaceWater: resolveOptionalEndpoint(manifest.surfaceWater, base)
       };
       if (import.meta.env.DEV) {
@@ -482,8 +488,11 @@ export class SemanticCivilizationSystem {
     this.hydrology = new SemanticHydrologyStreamer(
       manifest,
       this.planetaryState.water.hydroGraph,
+      this.planetaryState.hydroLakes,
+      this.planetaryState.semanticWater,
       this.planetaryState.surfaceWaterObservations
     );
+    this.regionalEvidence = new RegionalEvidenceStreamer(manifest, this.regionalCharacter);
     if (osmBuildings) this.osmNight = new OsmBuildingsNightShader(osmBuildings);
 
     this.attributionElement = document.createElement("div");
@@ -544,6 +553,7 @@ export class SemanticCivilizationSystem {
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
     this.buildings.update(positions, frame.groundMetresPerPixel, radius);
     this.hydrology.update(positions, frame.groundMetresPerPixel);
+    this.regionalEvidence.update(positions, frame.groundMetresPerPixel);
     if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
     const admission = this.buildingAdmissionQueue.shift();
@@ -862,6 +872,8 @@ export class SemanticCivilizationSystem {
       characterCells: this.regionalCharacter.residentSampleCount,
       hydroRiverTiles: this.hydrology.stats.hydroRivers?.loaded ?? 0,
       hydroRiverReaches: this.planetaryState.water.hydroGraph.reachCount,
+      hydroLakeTiles: this.hydrology.stats.hydroLakes?.loaded ?? 0,
+      hydroLakes: this.planetaryState.hydroLakes.lakeCount,
       surfaceWaterTiles: this.hydrology.stats.surfaceWater?.loaded ?? 0
     };
   }
@@ -872,6 +884,7 @@ export class SemanticCivilizationSystem {
     this.roads.destroy();
     this.buildings.destroy();
     this.hydrology.destroy();
+    this.regionalEvidence.destroy();
     this.roadRenderer.destroy();
     this.buildingRenderer.destroy();
     this.clusters.destroy();

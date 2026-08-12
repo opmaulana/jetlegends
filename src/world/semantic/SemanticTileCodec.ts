@@ -17,7 +17,8 @@ const KIND_CODES: Readonly<Record<SemanticTileKind, number>> = {
   landCover: 7,
   places: 8,
   hydroRivers: 9,
-  surfaceWater: 10
+  surfaceWater: 10,
+  hydroLakes: 11
 };
 const CODE_KINDS = Object.fromEntries(
   Object.entries(KIND_CODES).map(([kind, code]) => [code, kind])

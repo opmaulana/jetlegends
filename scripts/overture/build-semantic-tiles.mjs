@@ -7,6 +7,8 @@ import {
   normalizeBuilding,
   normalizePart,
   normalizeRoad,
+  normalizeSemanticEvidence,
+  writeEvidenceTiles,
   writeSemanticTiles
 } from "./semantic-lib.mjs";
 
@@ -79,7 +81,8 @@ for (const road of input.roads ?? []) {
     derivedConnectors += 1;
   }
 }
-const report = { skippedRoads: 0, skippedBuildings: 0, skippedParts: 0 };
+const report = { skippedRoads: 0, skippedBuildings: 0, skippedParts: 0, skippedEvidence: 0 };
+const optionalKinds = ["water", "infrastructure", "places", "landUse", "landCover"];
 const normalized = {
   roads: (input.roads ?? []).map((record) => normalizeRoad(record, report)).filter(Boolean),
   connectors: completedConnectors
@@ -96,13 +99,21 @@ const normalized = {
     .filter(Boolean),
   parts: (input.parts ?? []).map((record) => normalizePart(record, report)).filter(Boolean)
 };
+const evidence = Object.fromEntries(
+  optionalKinds.map((kind) => [
+    kind,
+    (input[kind] ?? [])
+      .map((record) => normalizeSemanticEvidence(record, kind, report))
+      .filter(Boolean)
+  ])
+);
 const generatedAt = new Date().toISOString();
 await mkdir(outputDir, { recursive: true });
 // A regional rebuild is authoritative. Leaving children from an older split
 // beside a new parent manifest makes the directory lie about its available
 // levels and can render duplicate geometry when operators switch manifests.
 await Promise.all(
-  ["roads", "buildings"].map((kind) =>
+  ["roads", "buildings", ...optionalKinds].map((kind) =>
     rm(resolve(outputDir, kind), { recursive: true, force: true })
   )
 );
@@ -116,6 +127,14 @@ const tiles = await writeSemanticTiles({
   maximumFeaturesPerTile,
   maximumCoordinatesPerTile,
   maximumTrianglesPerTile,
+  format
+});
+const evidenceTiles = await writeEvidenceTiles({
+  evidence,
+  outputDir,
+  release,
+  generatedAt,
+  level,
   format
 });
 async function directoryBytes(path) {
@@ -138,15 +157,31 @@ const manifest = createManifest({
   release,
   schemaVersion,
   generatedAt,
-  levels: tiles.availableLevels,
+  levels: [...new Set([...tiles.availableLevels, level])],
   format,
   tileIndex: {
     roads: tiles.complexity.roads.map((tile) => tile.address),
-    buildings: tiles.complexity.buildings.map((tile) => tile.address)
+    buildings: tiles.complexity.buildings.map((tile) => tile.address),
+    ...Object.fromEntries(
+      Object.entries(evidenceTiles).map(([kind, entries]) => [
+        kind,
+        entries.map((entry) => entry.address)
+      ])
+    )
   },
   // External Phase-4 importers can be published beside this pack. Endpoints
   // are opt-in so the manifest never advertises absent worldwide data.
-  optionalEndpoints: extractionMetadata?.optionalEndpoints ?? {}
+  optionalEndpoints: {
+    ...Object.fromEntries(
+      Object.entries(evidenceTiles)
+        .filter(([, entries]) => entries.length > 0)
+        .map(([kind]) => [
+          kind,
+          { template: `${kind}/{z}/{x}/{y}.${format === "json" ? "json" : "jlst"}`, format }
+        ])
+    ),
+    ...(extractionMetadata?.optionalEndpoints ?? {})
+  }
 });
 await writeFile(resolve(outputDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 await writeFile(
@@ -162,13 +197,21 @@ await writeFile(
         roads: input.roads?.length ?? 0,
         connectors: input.connectors?.length ?? 0,
         buildings: input.buildings?.length ?? 0,
-        parts: input.parts?.length ?? 0
+        parts: input.parts?.length ?? 0,
+        water: input.water?.length ?? 0,
+        infrastructure: input.infrastructure?.length ?? 0,
+        places: input.places?.length ?? 0,
+        landUse: input.landUse?.length ?? 0,
+        landCover: input.landCover?.length ?? 0
       },
       normalized: {
         roads: normalized.roads.length,
         connectors: normalized.connectors.length,
         buildings: normalized.buildings.length,
-        parts: normalized.parts.length
+        parts: normalized.parts.length,
+        ...Object.fromEntries(
+          Object.entries(evidence).map(([kind, records]) => [kind, records.length])
+        )
       },
       semantics: {
         roadsWithWidth: normalized.roads.filter((road) => road.widthRules?.length).length,
@@ -195,10 +238,12 @@ await writeFile(
         ).length
       },
       skipped: report,
-      tiles: { ...tiles, semanticBytes }
+      tiles: { ...tiles, evidence: evidenceTiles, semanticBytes }
     },
     null,
     2
   )}\n`
 );
-globalThis.console.log(JSON.stringify({ outputDir, release, format, ...tiles, ...report }));
+globalThis.console.log(
+  JSON.stringify({ outputDir, release, format, ...tiles, evidenceTiles, ...report })
+);
