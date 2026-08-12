@@ -10,7 +10,7 @@ tiles or asynchronous cache providers.
 | Domain | Runtime field | Authority order | Honest fallback |
 | --- | --- | --- | --- |
 | Inland water | `WaterStateField` | semantic/HydroGraph → JRC GSW → DEM hydrology → Cesium mask | dry/unknown |
-| Bathymetry | `BathymetryField` | semantic → Cesium World Bathymetry 2426648 → GEBCO adapter | 3,800 m estimated abyss |
+| Bathymetry | `BathymetryField` | semantic → Cesium World Bathymetry 2426648 → optional GEBCO sampler contract | 3,800 m estimated abyss |
 | Ocean appearance | `OceanAppearanceField` | configured Copernicus Marine cache → semantic | broad latitude climatology |
 | Waves/currents | `OceanPhysicsField` | configured Copernicus Marine cache → NWP | wind-derived compact spectrum, zero current |
 | Regional style | `RegionalCharacterField` | tiled GHSL/land-use/land-cover/places signals | neutral latitude profile |
@@ -66,9 +66,9 @@ there is no global in-memory river layer.
 
 ## Ocean
 
-The former translated 60 km square plane is gone. The near ocean is four concentric annular clipmap
-rings (up to 92 km) whose vertices follow Earth curvature and whose outer edge fades into Cesium's
-global imagery. The local shader reads the same appearance and macro wave state as `OceanState`.
+The former translated 60 km square plane is gone. The Three-world near ocean is four concentric
+annular clipmap rings (up to 92 km) whose vertices follow Earth curvature and whose outer edge can
+fade into the global globe representation. The local shader reads the same appearance and macro wave state as `OceanState`.
 Depth changes a bounded shoaling term. `OceanWaveState` converts an observed significant height,
 period and direction into five deterministic components.
 
@@ -190,3 +190,12 @@ thermodynamic contrails and wake decay using compact fixtures. No HydroRIVERS/JR
 source archive or reference GLB was attached, so this repository does not claim worldwide imported
 coverage, visual validation of those products, or CFD accuracy. Deploy real packs/proxies through the
 documented inputs and inspect the generated reports before making those claims.
+
+The normal shipping world renderer currently lets Cesium own the visible globe and hides the Three
+terrain tree. The curved local ocean is therefore verified structurally and in tests, but is not yet
+composited over Cesium in the browser. Doing so safely requires a geographic per-fragment ocean mask
+and coastline/depth occlusion; drawing an unmasked 92 km ring would cover nearby land. Likewise, the
+manifest accepts Overture water and regional signal endpoints, but no Overture-water, GHSL, JRC, or
+HydroRIVERS production pack is checked in. The Phase-4 browser run verified the existing NYC semantic
+roads/buildings and flight renderer, not worldwide water, ocean, regional-character, or live-cloud
+coverage.
