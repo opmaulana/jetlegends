@@ -55,6 +55,12 @@ export interface BuildingChunkManagerStats {
   transferredBytes: number;
 }
 
+export interface BuildingChunkQueueDepth {
+  pendingChunks: number;
+  workerQueue: number;
+  gpuUploadQueue: number;
+}
+
 interface UploadWaiter {
   resolve: () => void;
   reject: (error: Error) => void;
@@ -91,6 +97,9 @@ export class BuildingChunkManager {
   private uploadLastMs = 0;
   private uploadMaxMs = 0;
   private transferredBytes = 0;
+  private simpleVisible = true;
+  private irregularVisible = true;
+  private tierVisibility = { massing: true, structural: true, full: true };
 
   constructor(
     private readonly viewer: Viewer,
@@ -243,12 +252,22 @@ export class BuildingChunkManager {
   }
 
   setVisibility(simple: boolean, irregular: boolean): void {
+    if (simple === this.simpleVisible && irregular === this.irregularVisible) return;
+    this.simpleVisible = simple;
+    this.irregularVisible = irregular;
     for (const chunk of this.loaded.values()) {
       chunk.model.show = chunk.descriptor.irregularBuildings?.length ? irregular : simple;
     }
   }
 
   setTierVisibility(input: { massing: boolean; structural: boolean; full: boolean }): void {
+    if (
+      input.massing === this.tierVisibility.massing &&
+      input.structural === this.tierVisibility.structural &&
+      input.full === this.tierVisibility.full
+    )
+      return;
+    this.tierVisibility = { ...input };
     const forced =
       input.massing && !input.structural && !input.full
         ? "massing"
@@ -338,6 +357,15 @@ export class BuildingChunkManager {
       uploadLastMs: this.uploadLastMs,
       uploadMaxMs: this.uploadMaxMs,
       transferredBytes: this.transferredBytes
+    };
+  }
+
+  /** Constant-time queue counters for the per-frame governor and benchmark sampler. */
+  get queueDepth(): BuildingChunkQueueDepth {
+    return {
+      pendingChunks: this.pending.size + this.uploadWaiters.length,
+      workerQueue: this.pending.size,
+      gpuUploadQueue: this.uploadWaiters.length
     };
   }
 

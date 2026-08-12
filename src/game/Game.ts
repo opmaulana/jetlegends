@@ -40,7 +40,10 @@ import { CachedCloudObservationProvider } from "../world/weather/CachedCloudObse
 import { SatelliteProviderRegistry } from "../world/weather/SatelliteProviderRegistry";
 import { PlanetaryDebugController } from "../world/PlanetaryDebug";
 import { nextImageryDebugMode } from "../cesium/PlanetImagery";
-import { nextCivilizationDebugMode } from "../cesium/SemanticCivilizationSystem";
+import {
+  nextCivilizationDebugMode,
+  type SemanticCivilizationTelemetry
+} from "../cesium/SemanticCivilizationSystem";
 import { deriveAtmosphericState, type AtmosphericState } from "../world/weather/AtmosphericState";
 import { WEATHER_PRESETS } from "../world/weather/WeatherDirector";
 import { ContrailSystem } from "../effects/ContrailSystem";
@@ -83,7 +86,8 @@ import { RenderPipeline } from "./RenderPipeline";
 import { WebGlGpuTimer } from "./WebGlGpuTimer";
 import {
   summarizePerformanceBenchmark,
-  type PerformanceBenchmarkFrame
+  type PerformanceBenchmarkFrame,
+  type PerformanceCpuStage
 } from "./PerformanceBenchmark";
 import type { FrameGovernorDebugOverride, FrameRateTarget } from "./AdaptiveQuality";
 import { SceneManager } from "./SceneManager";
@@ -279,6 +283,9 @@ export class Game {
     warmupSecondsRemaining: number;
     sampleSecondsRemaining: number;
     frames: PerformanceBenchmarkFrame[];
+    civilizationSnapshot?: SemanticCivilizationTelemetry;
+    civilizationSnapshotCaptured: boolean;
+    settledQueueSeconds: number;
   };
   private readonly origin = new FloatingOrigin();
   private readonly navSystem = new NavigationSystem();
@@ -1891,7 +1898,9 @@ export class Game {
       target,
       warmupSecondsRemaining: Math.max(0, detail.warmupSeconds ?? 3),
       sampleSecondsRemaining: Math.max(0.25, detail.durationSeconds ?? 10),
-      frames: []
+      frames: [],
+      civilizationSnapshotCaptured: false,
+      settledQueueSeconds: 0
     };
     let status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
     if (!status) {
@@ -1921,7 +1930,12 @@ export class Game {
     }
   }
 
-  private captureBenchmarkFrame(frameMs: number, cpuMs: number): void {
+  private captureBenchmarkFrame(
+    frameMs: number,
+    cpuMs: number,
+    cpuStages?: Partial<Record<PerformanceCpuStage, number>>,
+    heapAtFrameStart: number | null = null
+  ): void {
     const capture = this.benchmarkCapture;
     if (!capture) return;
     // Query options are seconds, not target-frame counts. Using target frames
@@ -1931,6 +1945,32 @@ export class Game {
     const frameSeconds = Math.min(0.25, Math.max(0, frameMs / 1000));
     if (capture.warmupSecondsRemaining > 0) {
       capture.warmupSecondsRemaining = Math.max(0, capture.warmupSecondsRemaining - frameSeconds);
+      const warmupQueue = this.cesium?.performance.civilizationQueueTelemetry;
+      const warmupQueueDepth =
+        (warmupQueue?.roadTilesPending ?? 0) +
+        (warmupQueue?.roadRenderBatchesPending ?? 0) +
+        (warmupQueue?.buildingTilesPending ?? 0) +
+        (warmupQueue?.buildingChunksPending ?? 0);
+      if (capture.warmupSecondsRemaining === 0 && warmupQueueDepth > 0) {
+        // A benchmark labelled "settled" must not sample a half-materialized
+        // world. The requested warm-up is a minimum; bounded queues own the
+        // actual readiness gate.
+        capture.settledQueueSeconds = 0;
+        capture.warmupSecondsRemaining = Math.max(frameSeconds, 0.001);
+      } else if (capture.warmupSecondsRemaining === 0 && capture.settledQueueSeconds < 2) {
+        // Avoid a transient zero between async batches. Require two continuous
+        // seconds with every queue empty before taking the deep snapshot.
+        capture.settledQueueSeconds += frameSeconds;
+        capture.warmupSecondsRemaining = Math.max(frameSeconds, 0.001);
+      }
+      if (capture.warmupSecondsRemaining === 0 && !capture.civilizationSnapshotCaptured) {
+        // Take the expensive deep snapshot outside the measured interval, then
+        // leave a short settling window so its allocation/GC cost cannot leak
+        // into the first captured frame.
+        capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
+        capture.civilizationSnapshotCaptured = true;
+        capture.warmupSecondsRemaining = 0.5;
+      }
       const status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
       if (status) {
         status.textContent = JSON.stringify({
@@ -1943,11 +1983,22 @@ export class Game {
       }
       return;
     }
-    const civilization = this.cesium?.performance.civilizationTelemetry;
+    if (!capture.civilizationSnapshotCaptured) {
+      capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
+      capture.civilizationSnapshotCaptured = true;
+      capture.warmupSecondsRemaining = 0.5;
+      return;
+    }
+    const civilization = capture.civilizationSnapshot;
+    const civilizationQueue = this.cesium?.performance.civilizationQueueTelemetry;
+    const civilizationStages = this.cesium?.performance.civilizationFrameProfile;
     const cesiumBudget = this.cesium?.performance.adaptiveRenderTelemetry;
+    const heapAtFrameEnd = this.currentJsHeapBytes();
     capture.frames.push({
       frameMs,
       cpuMs,
+      ...(cpuStages ? { cpuStages: { ...cpuStages } } : {}),
+      ...(civilizationStages ? { civilizationStages: { ...civilizationStages } } : {}),
       cesiumGpuMs: this.cesiumGpuTimer?.milliseconds ?? null,
       threeGpuMs: this.threeGpuTimer?.milliseconds ?? null,
       gpuMs: concurrentGpuPressureMs(
@@ -1973,15 +2024,15 @@ export class Game {
       buildingUploadMaxMs: civilization?.buildingUploadMaxMs ?? 0,
       buildingVertices: civilization?.buildingVertices ?? 0,
       streamingQueue:
-        (civilization?.roadTilesPending ?? 0) +
-        (civilization?.buildingTilesPending ?? 0) +
-        (civilization?.buildingChunksPending ?? 0),
-      jsHeapBytes:
-        (
-          performance as Performance & {
-            memory?: { usedJSHeapSize?: number };
-          }
-        ).memory?.usedJSHeapSize ?? null,
+        (civilizationQueue?.roadTilesPending ?? 0) +
+        (civilizationQueue?.roadRenderBatchesPending ?? 0) +
+        (civilizationQueue?.buildingTilesPending ?? 0) +
+        (civilizationQueue?.buildingChunksPending ?? 0),
+      jsHeapBytes: heapAtFrameEnd,
+      jsHeapDeltaBytes:
+        heapAtFrameStart != null && heapAtFrameEnd != null
+          ? heapAtFrameEnd - heapAtFrameStart
+          : null,
       terrainSse: cesiumBudget?.terrainSse ?? 0,
       osmBuildingSse: cesiumBudget?.osmBuildingSse ?? 0,
       proceduralBuildings: civilization?.proceduralBuildings ?? 0,
@@ -2035,6 +2086,16 @@ export class Game {
       }
     }
     window.dispatchEvent(new CustomEvent("jla-benchmark-complete", { detail: result }));
+  }
+
+  private currentJsHeapBytes(): number | null {
+    return (
+      (
+        performance as Performance & {
+          memory?: { usedJSHeapSize?: number };
+        }
+      ).memory?.usedJSHeapSize ?? null
+    );
   }
 
   private readonly onExhaustTuning = (event: CustomEvent<Partial<ExhaustTuning>>): void => {
@@ -2323,6 +2384,12 @@ export class Game {
       (window as unknown as Record<string, unknown>).__JL = this;
     }
     const frameStartedAt = performance.now();
+    const cpuStages: Partial<Record<PerformanceCpuStage, number>> | undefined = this
+      .benchmarkCapture
+      ? {}
+      : undefined;
+    const heapAtFrameStart = cpuStages ? this.currentJsHeapBytes() : null;
+    let stageStartedAt = frameStartedAt;
     this.frameGovernor.observeDisplayFrame(rawDt * 1000);
     const store = useGameStore.getState();
     const controls = this.input.sample(dt);
@@ -2336,6 +2403,7 @@ export class Game {
     }
 
     const active = store.phase === "flying" && !store.paused;
+    if (cpuStages) cpuStages.input = performance.now() - stageStartedAt;
 
     if (store.phase === "menu" && !this.launchPreparing) {
       // One deliberate interior shot owns the menu. The globe, weather,
@@ -2348,8 +2416,11 @@ export class Game {
       return;
     }
 
+    stageStartedAt = performance.now();
     this.updateAtmosphere(dt, elapsed);
+    if (cpuStages) cpuStages.atmosphere = performance.now() - stageStartedAt;
 
+    stageStartedAt = performance.now();
     if (active && !this.debugFrozen && !this.airportTransitioning) {
       this.updateFlight(dt, controls, store);
     } else {
@@ -2362,11 +2433,15 @@ export class Game {
       // Idle: drift the camera around the parked aircraft for the menu shot.
       this.cameraController.update(this.player, dt, this.groundElevationBelowAircraft());
     }
+    if (cpuStages) cpuStages.flight = performance.now() - stageStartedAt;
 
+    stageStartedAt = performance.now();
     this.performance.update(dt);
     // The governor controls visual admission only. Fixed-step flight physics
     // remains owned by GameLoop and is intentionally untouched.
-    const civilizationQueue = this.cesium?.performance.civilizationTelemetry;
+    const civilizationQueue = this.cesium?.performance.civilizationQueueTelemetry;
+    if (cpuStages) cpuStages.governorInputs = performance.now() - stageStartedAt;
+    stageStartedAt = performance.now();
     const renderBudget = active
       ? this.frameGovernor.update({
           frameMs: rawDt * 1000,
@@ -2377,6 +2452,7 @@ export class Game {
           ),
           streamingQueue:
             (civilizationQueue?.roadTilesPending ?? 0) +
+            (civilizationQueue?.roadRenderBatchesPending ?? 0) +
             (civilizationQueue?.buildingTilesPending ?? 0) +
             (civilizationQueue?.buildingChunksPending ?? 0),
           memoryPressure: (() => {
@@ -2391,9 +2467,18 @@ export class Game {
           })()
         })
       : this.frameGovernor.state.budget;
+    if (cpuStages) cpuStages.governor = performance.now() - stageStartedAt;
+    stageStartedAt = performance.now();
     if (active && this.renderer.setRenderScale(renderBudget.resolutionScale)) {
-      this.onResize();
+      // The CSS viewport and cameras did not change. Refresh only the
+      // pixel-ratio-dependent post targets; a full resize would also reset the
+      // governor that just requested this scale.
+      const size = new THREE.Vector2();
+      this.renderer.renderer.getSize(size);
+      this.pipeline.resize(size.x, size.y);
     }
+    if (cpuStages) cpuStages.renderScale = performance.now() - stageStartedAt;
+    stageStartedAt = performance.now();
     this.hudTimer += dt;
     if (this.hudTimer >= HUD_UPDATE_INTERVAL) {
       // Pass the real elapsed interval, not the nominal one: the track-rate
@@ -2407,28 +2492,34 @@ export class Game {
     // `HudMarkerChannel` for why the flight path marker is the exception and
     // why the rest of the HUD is emphatically not.
     this.publishFlightPathMarker();
+    if (cpuStages) cpuStages.hud = performance.now() - stageStartedAt;
 
     // Cesium draws first, underneath: it owns the world and the sky. The
     // Three.js pass then composites the aircraft and effects over it.
-    this.renderCesium();
+    this.renderCesium(cpuStages);
     // World diagnostics remain live while visual-QA poses pause flight
     // integration; streaming and rendering are intentionally still running.
     const threeStartedAt = performance.now();
     this.threeGpuTimer?.begin();
     this.pipeline.render(this.sceneManager.scene, this.sceneManager.camera);
     this.threeGpuTimer?.end();
-    this.threeCpuEmaMs = this.ema(this.threeCpuEmaMs, performance.now() - threeStartedAt);
+    const threeCpuMs = performance.now() - threeStartedAt;
+    this.threeCpuEmaMs = this.ema(this.threeCpuEmaMs, threeCpuMs);
+    if (cpuStages) cpuStages.threeRender = threeCpuMs;
+    stageStartedAt = performance.now();
+    if (this.settings.devTelemetry) this.publishTelemetry(controls, store);
+    if (cpuStages) cpuStages.telemetry = performance.now() - stageStartedAt;
     const frameCpuMs = performance.now() - frameStartedAt;
     this.frameCpuEmaMs = this.ema(this.frameCpuEmaMs, frameCpuMs);
-    this.captureBenchmarkFrame(rawDt * 1000, frameCpuMs);
-    if (this.settings.devTelemetry) this.publishTelemetry(controls, store);
+    this.captureBenchmarkFrame(rawDt * 1000, frameCpuMs, cpuStages, heapAtFrameStart);
   };
 
   /** Point the Cesium camera at the Three.js camera's pose, then draw the globe. */
-  private renderCesium(): void {
+  private renderCesium(cpuStages?: Partial<Record<PerformanceCpuStage, number>>): void {
     const cesium = this.cesium;
     const bridge = this.cesiumBridge;
     if (!cesium || !bridge || cesium.viewer.isDestroyed()) return;
+    const prepareStartedAt = performance.now();
 
     const camera = this.sceneManager.camera;
     camera.updateMatrixWorld();
@@ -2517,10 +2608,13 @@ export class Game {
       if (context) this.cesiumGpuTimer = new WebGlGpuTimer(context);
     }
     const cesiumStartedAt = performance.now();
+    if (cpuStages) cpuStages.cesiumPrepare = cesiumStartedAt - prepareStartedAt;
     this.cesiumGpuTimer?.begin();
     cesium.viewer.render();
     this.cesiumGpuTimer?.end();
-    this.cesiumCpuEmaMs = this.ema(this.cesiumCpuEmaMs, performance.now() - cesiumStartedAt);
+    const cesiumCpuMs = performance.now() - cesiumStartedAt;
+    if (cpuStages) cpuStages.cesiumRender = cesiumCpuMs;
+    this.cesiumCpuEmaMs = this.ema(this.cesiumCpuEmaMs, cesiumCpuMs);
   }
 
   private ema(previous: number, sample: number): number {
@@ -3110,6 +3204,7 @@ export class Game {
     // disagree with the game it is meant to be explaining.
     const maneuver = this.maneuverObserver.state;
     const camera = this.maneuverCamera.state;
+    const civilization = this.cesium?.performance.civilizationTelemetry;
     store.setTelemetry({
       raw: controls.raw,
       filtered: controls.filtered,
@@ -3208,9 +3303,9 @@ export class Game {
           imageryLayers: imagery?.layers ?? []
         };
       })(),
-      civilization: this.cesium?.performance.civilizationTelemetry
+      civilization: civilization && this.cesium
         ? {
-            ...this.cesium.performance.civilizationTelemetry,
+            ...civilization,
             airportLights: this.cesium.airports.lightCount,
             airportLightTelemetry: this.cesium.airports.telemetry,
             airportSurfaceDeltaMeters: this.cesium.airports.surfaceFixtureMaxDeltaMeters

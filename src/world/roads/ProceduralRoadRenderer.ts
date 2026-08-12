@@ -157,6 +157,15 @@ export function taillightAlpha(nightFactor: number, trafficWeight: number): numb
   );
 }
 
+/** Coarse pressure bands keep bottleneck-attribution changes shader-only. */
+export function roadMaterializationBand(qualityPressure: number): number {
+  const bounded = Math.min(1, Math.max(0, qualityPressure));
+  if (bounded > 0.8) return 1;
+  if (bounded > 0.5) return 2;
+  if (bounded > 0.2) return 3;
+  return 4;
+}
+
 /** Tile-batched semantic road surfaces, connector patches, bridges and lights. */
 export class ProceduralRoadRenderer {
   private readonly tiles = new Map<string, RenderedRoadTile>();
@@ -185,7 +194,25 @@ export class ProceduralRoadRenderer {
 
   constructor(private readonly viewer: Viewer) {}
 
-  setVisibility(roads: boolean, lights: boolean, glow = lights, traffic = lights): void {
+  get rebuildQueueDepth(): number {
+    return this.rebuildQueue.size;
+  }
+
+  setVisibility(
+    roads: boolean,
+    lights: boolean,
+    glow = lights,
+    traffic = lights,
+    force = false
+  ): void {
+    if (
+      !force &&
+      roads === this.roadsVisible &&
+      lights === this.lightsVisible &&
+      glow === this.glowVisible &&
+      traffic === this.trafficVisible
+    )
+      return;
     this.roadsVisible = roads;
     this.lightsVisible = lights;
     this.glowVisible = glow;
@@ -282,24 +309,15 @@ export class ProceduralRoadRenderer {
       Math.min(1, Math.max(this.settlementIntensity, state.regionalEmission)) * 5
     );
     for (const [key, tile] of this.tiles) {
-      const carriesMajorRoad = tile.data.segments.some(
-        (segment) =>
-          ["motorway", "trunk", "primary"].includes(segment.roadClass) &&
-          !activeRoadFlags(segment).has("tunnel")
-      );
-      const urbanContext = Math.max(this.settlementIntensity, state.regionalEmission) >= 0.18;
       const ratio =
         Math.max(tile.lastMpp, state.groundMetresPerPixel) /
         Math.max(0.1, Math.min(tile.lastMpp, state.groundMetresPerPixel));
-      const budgetBand = Math.round((budget?.roadDetail ?? 1) * 4);
+      const budgetBand = roadMaterializationBand(budget?.qualityPressure ?? 0);
       const urgent =
         ratio > 1.55 ||
         nightBand !== tile.lastNightBand ||
         lampBand !== tile.lastLampBand ||
         emissionBand !== tile.lastEmissionBand ||
-        (nightBand === 1 && carriesMajorRoad && !tile.glow) ||
-        (lampBand > 0 && urbanContext && carriesMajorRoad && !tile.lights) ||
-        (state.trafficWeight > 0.05 && urbanContext && carriesMajorRoad && !tile.traffic) ||
         state.quality !== tile.lastQuality;
       if (urgent || budgetBand !== tile.lastBudgetBand) this.rebuildQueue.add(key);
     }
@@ -888,13 +906,18 @@ export class ProceduralRoadRenderer {
       }
     }
     tile.lastMpp = mpp;
-    tile.lastNightBand = state?.nightFactor && state.nightFactor > 0.2 ? 1 : 0;
+    tile.lastNightBand =
+      this.forceNightVisibility ||
+      ((state?.nightFactor ?? 0) > 0.2 &&
+        (state?.majorRoadGlowWeight ?? 0) + (state?.localRoadGlowWeight ?? 0) > 0.05)
+        ? 1
+        : 0;
     tile.lastLampBand = Math.round(Math.min(1, Math.max(0, state?.streetLampWeight ?? 0)) * 5);
     tile.lastEmissionBand = Math.round(
       Math.min(1, Math.max(this.settlementIntensity, state?.regionalEmission ?? 0)) * 5
     );
     tile.lastQuality = state?.quality ?? "high";
-    tile.lastBudgetBand = Math.round((budget?.roadDetail ?? 1) * 4);
+    tile.lastBudgetBand = roadMaterializationBand(budget?.qualityPressure ?? 0);
     tile.renderedSegments = visible.size;
     tile.renderedVertices = renderedVertices;
     tile.renderedTriangles = renderedTriangles;
@@ -908,7 +931,8 @@ export class ProceduralRoadRenderer {
       this.roadsVisible,
       this.lightsVisible,
       this.glowVisible,
-      this.trafficVisible
+      this.trafficVisible,
+      true
     );
   }
 

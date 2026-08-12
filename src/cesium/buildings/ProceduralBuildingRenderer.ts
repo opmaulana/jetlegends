@@ -140,6 +140,8 @@ export class ProceduralBuildingRenderer {
   private readonly tiles = new Map<string, RenderedBuildingTile>();
   private lastObstructionUpdateMs = 0;
   private obstructionVisible = true;
+  private simpleVisible = true;
+  private irregularVisible = true;
   private obstructionDetailRadius = 70_000;
   private maximumMassingInstances = 40_000;
   private maximumStructuralBuildings = 4_000;
@@ -538,6 +540,14 @@ export class ProceduralBuildingRenderer {
   }
 
   setVisibility(simple: boolean, irregular: boolean, obstruction = simple): void {
+    if (
+      simple === this.simpleVisible &&
+      irregular === this.irregularVisible &&
+      obstruction === this.obstructionVisible
+    )
+      return;
+    this.simpleVisible = simple;
+    this.irregularVisible = irregular;
     this.obstructionVisible = obstruction;
     this.simple.setVisibility(simple, irregular);
     for (const tile of this.tiles.values())
@@ -597,6 +607,10 @@ export class ProceduralBuildingRenderer {
       uploadMaxMs: chunks.uploadMaxMs,
       transferredBytes: chunks.transferredBytes
     };
+  }
+
+  get queueDepth() {
+    return this.simple.queueDepth;
   }
 
   destroy(): void {

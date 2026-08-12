@@ -50,6 +50,9 @@ export class RoadGraphStreamer {
   get stats(): SemanticTileStreamerStats {
     return this.streamer.stats;
   }
+  get queueDepth() {
+    return this.streamer.queueDepth;
+  }
   get activeTileUrls(): readonly string[] {
     return this.streamer.activeTileUrls;
   }

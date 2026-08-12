@@ -718,6 +718,7 @@ export class CesiumFlightPerformanceController {
   private imageryDebugMode: ImageryDebugMode = "composite";
   private previousFrameTimeMs = 0;
   private lastAdjustmentMs = 0;
+  private lastResolutionScaleChangeMs = Number.NEGATIVE_INFINITY;
   private removePostRender?: () => void;
   private proceduralOpacity = 1;
 
@@ -935,6 +936,14 @@ export class CesiumFlightPerformanceController {
     return this.semanticCivilization?.telemetry;
   }
 
+  get civilizationQueueTelemetry() {
+    return this.semanticCivilization?.queueTelemetry;
+  }
+
+  get civilizationFrameProfile() {
+    return this.semanticCivilization?.frameProfile;
+  }
+
   get adaptiveRenderTelemetry(): { terrainSse: number; osmBuildingSse: number } {
     return {
       terrainSse: this.viewer.scene.globe?.maximumScreenSpaceError ?? 0,
@@ -1017,6 +1026,16 @@ export class CesiumFlightPerformanceController {
       this.osmBuildings.maximumScreenSpaceError +=
         (buildingDesiredSse - this.osmBuildings.maximumScreenSpaceError) * 0.35;
     }
-    this.viewer.resolutionScale += (desiredScale - this.viewer.resolutionScale) * 0.35;
+    const quantizedScale = Math.round(desiredScale * 20) / 20;
+    if (
+      Math.abs(quantizedScale - this.viewer.resolutionScale) >= 0.025 &&
+      now - this.lastResolutionScaleChangeMs >= 2_000
+    ) {
+      // Cesium reallocates its drawing buffer when this changes. Converging by
+      // a fractional write every 250 ms turned one quality decision into a
+      // repeating series of 50-100 ms main-thread stalls.
+      this.viewer.resolutionScale = quantizedScale;
+      this.lastResolutionScaleChangeMs = now;
+    }
   }
 }

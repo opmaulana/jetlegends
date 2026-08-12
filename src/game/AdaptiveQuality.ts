@@ -122,7 +122,7 @@ const UNSUSTAINABLE_EVIDENCE_SECONDS = 2;
 const QUALITY_FLOORS: Record<VisualQuality, number> = {
   low: 0.55,
   medium: 0.57,
-  high: 0.58,
+  high: 0.52,
   ultra: 0.6
 };
 
@@ -285,6 +285,9 @@ export class FrameBudgetGovernor {
   private unsustainableEvidence = 0;
   private autoDownshiftEvidence = 0;
   private autoUpshiftEvidence = 0;
+  private budgetBottleneck: FrameBottleneck = "unknown";
+  private budgetBottleneckCandidate: FrameBottleneck = "unknown";
+  private budgetBottleneckEvidence = 0;
   private debugOverride: FrameGovernorDebugOverride = {};
   private stateValue: FrameBudgetState;
 
@@ -365,6 +368,7 @@ export class FrameBudgetGovernor {
       sample.memoryPressure ?? 0,
       targetMs
     );
+    this.updateBudgetBottleneck(bottleneck, dt);
 
     if (this.debugOverride.disabled) this.qualityPressure = 0;
     else if (this.debugOverride.forcePressure != null)
@@ -477,6 +481,33 @@ export class FrameBudgetGovernor {
     return memoryPressure >= 0.88 ? "memory" : "balanced";
   }
 
+  /**
+   * Render budgets drive expensive representation changes, so they must not
+   * flip between CPU and GPU policy on alternating timer samples. Reporting
+   * remains instantaneous; the visual policy changes only after sustained
+   * evidence.
+   */
+  private updateBudgetBottleneck(next: FrameBottleneck, dt: number): void {
+    if (this.budgetBottleneck === "unknown") {
+      this.budgetBottleneck = next;
+      this.budgetBottleneckCandidate = next;
+      return;
+    }
+    if (next === this.budgetBottleneck) {
+      this.budgetBottleneckCandidate = next;
+      this.budgetBottleneckEvidence = 0;
+      return;
+    }
+    if (next !== this.budgetBottleneckCandidate) {
+      this.budgetBottleneckCandidate = next;
+      this.budgetBottleneckEvidence = 0;
+    }
+    this.budgetBottleneckEvidence += dt;
+    if (this.budgetBottleneckEvidence < 0.75) return;
+    this.budgetBottleneck = next;
+    this.budgetBottleneckEvidence = 0;
+  }
+
   private createState(
     frameMs: number,
     cpuMs: number,
@@ -505,7 +536,7 @@ export class FrameBudgetGovernor {
       qualityPressure: this.qualityPressure,
       governorLevel: Math.round(this.qualityPressure * 10),
       unsustainable,
-      budget: budgetFor(this.quality, this.qualityPressure, bottleneck)
+      budget: budgetFor(this.quality, this.qualityPressure, this.budgetBottleneck)
     };
   }
 
@@ -515,5 +546,7 @@ export class FrameBudgetGovernor {
     this.unsustainableEvidence = 0;
     this.autoDownshiftEvidence = 0;
     this.autoUpshiftEvidence = 0;
+    this.budgetBottleneckCandidate = this.budgetBottleneck;
+    this.budgetBottleneckEvidence = 0;
   }
 }

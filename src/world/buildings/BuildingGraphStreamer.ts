@@ -52,6 +52,9 @@ export class BuildingGraphStreamer {
   get stats(): SemanticTileStreamerStats {
     return this.streamer.stats;
   }
+  get queueDepth() {
+    return this.streamer.queueDepth;
+  }
   get activeTiles(): readonly SemanticTileEnvelope<BuildingGraphTile>[] {
     return this.streamer.activeTiles;
   }

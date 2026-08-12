@@ -46,6 +46,11 @@ export interface SemanticTileStreamerStats {
   actualResidentRadiusMeters: number;
 }
 
+export interface SemanticTileQueueDepth {
+  pending: number;
+  activationPending: number;
+}
+
 interface ResidentTile<T> {
   envelope: SemanticTileEnvelope<T>;
   lastTouched: number;
@@ -95,6 +100,14 @@ export class SemanticTileStreamer<T> {
   private lastPrimaryPosition?: SemanticStreamPosition;
 
   constructor(private readonly options: SemanticTileStreamerOptions<T>) {}
+
+  /** Constant-time hot-path counters; unlike `stats`, this does not scan resident features. */
+  get queueDepth(): SemanticTileQueueDepth {
+    return {
+      pending: this.pending.size,
+      activationPending: this.activationQueue.size
+    };
+  }
 
   get stats(): SemanticTileStreamerStats {
     let features = 0;

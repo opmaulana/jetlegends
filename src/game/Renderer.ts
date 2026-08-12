@@ -7,6 +7,7 @@ export class Renderer {
   private pixelRatioCap = 2;
   /** 0.6..1 multiplier the adaptive governor applies on top of the cap. */
   private renderScale = 1;
+  private lastRenderScaleChangeMs = Number.NEGATIVE_INFINITY;
   /** Shadow silhouettes have their own 60 Hz budget at any display refresh. */
   private shadowElapsed = 1;
   private shadowsEnabled = true;
@@ -65,8 +66,12 @@ export class Renderer {
    * the value actually moves.
    */
   setRenderScale(scale: number): boolean {
-    if (Math.abs(scale - this.renderScale) < 1e-4) return false;
-    this.renderScale = scale;
+    const next = Math.round(Math.max(0.5, Math.min(1, scale)) * 20) / 20;
+    if (Math.abs(next - this.renderScale) < 0.025) return false;
+    const now = performance.now();
+    if (now - this.lastRenderScaleChangeMs < 2_000) return false;
+    this.renderScale = next;
+    this.lastRenderScaleChangeMs = now;
     this.applyPixelRatio();
     this.resize();
     return true;

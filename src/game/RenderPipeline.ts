@@ -132,6 +132,7 @@ export class RenderPipeline {
   resize(width: number, height: number): void {
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
+    this.composer?.setPixelRatio(this.pixelRatio());
     this.composer?.setSize(this.width, this.height);
     if (this.smaaPass) {
       // SMAA needs device-pixel dims

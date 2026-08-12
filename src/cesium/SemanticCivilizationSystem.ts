@@ -138,6 +138,29 @@ export interface SemanticCivilizationTelemetry {
   surfaceWaterTiles: number;
 }
 
+export interface CivilizationFrameProfile {
+  total: number;
+  residency: number;
+  admission: number;
+  clusters: number;
+  generated: number;
+  representationScan: number;
+  representationApply: number;
+  roadRenderer: number;
+  buildingBudget: number;
+  buildingNight: number;
+  clustersPremium: number;
+  visibility: number;
+  renderers: number;
+}
+
+export interface SemanticCivilizationQueueTelemetry {
+  roadTilesPending: number;
+  roadRenderBatchesPending: number;
+  buildingTilesPending: number;
+  buildingChunksPending: number;
+}
+
 interface CesiumRenderStatistics {
   selected?: number;
   numberOfCommands?: number;
@@ -155,6 +178,40 @@ function resolveOptionalEndpoint(
 }
 
 const MAX_BUILDINGS_PER_ADMISSION = 1_024;
+const MAX_ROAD_SEGMENTS_PER_RENDER_BATCH = 512;
+const MAX_ROAD_VERTICES_PER_RENDER_BATCH = 4_000;
+
+/** Split only Cesium materialization; the authoritative RoadGraph tile remains whole. */
+export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
+  const batches: RoadGraphTile[] = [];
+  let segments: RoadGraphTile["segments"] = [];
+  let vertices = 0;
+  const flush = () => {
+    if (segments.length === 0) return;
+    const connectorIds = new Set(
+      segments.flatMap((segment) => segment.connectorRefs.map((reference) => reference.connectorId))
+    );
+    batches.push({
+      segments,
+      connectors: tile.connectors.filter((connector) => connectorIds.has(connector.id))
+    });
+    segments = [];
+    vertices = 0;
+  };
+  for (const segment of tile.segments) {
+    const segmentVertices = segment.geometry.length;
+    if (
+      segments.length > 0 &&
+      (segments.length >= MAX_ROAD_SEGMENTS_PER_RENDER_BATCH ||
+        vertices + segmentVertices > MAX_ROAD_VERTICES_PER_RENDER_BATCH)
+    )
+      flush();
+    segments = [...segments, segment];
+    vertices += segmentVertices;
+  }
+  flush();
+  return batches;
+}
 
 function splitBuildingAdmissions(
   baseKey: string,
@@ -323,6 +380,7 @@ export class SemanticCivilizationSystem {
   }> = [];
   private readonly buildingRenderKeys = new Map<string, string[]>();
   private readonly roadRenderKeys = new Map<string, string[]>();
+  private readonly roadFeatureKeys = new Map<string, string[]>();
   private readonly roadFeatures = new Map<string, RoadGraphTile>();
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
   private generatedRefreshQueue: string[] = [];
@@ -335,6 +393,23 @@ export class SemanticCivilizationSystem {
   private streamLatitude = Number.NaN;
   private streamLongitude = Number.NaN;
   private lastResidencyLogSignature = "";
+  private readonly profilingEnabled =
+    import.meta.env.DEV && new URLSearchParams(window.location.search).has("benchmark");
+  private frameProfileValue: CivilizationFrameProfile = {
+    total: 0,
+    residency: 0,
+    admission: 0,
+    clusters: 0,
+    generated: 0,
+    representationScan: 0,
+    representationApply: 0,
+    roadRenderer: 0,
+    buildingBudget: 0,
+    buildingNight: 0,
+    clustersPremium: 0,
+    visibility: 0,
+    renderers: 0
+  };
 
   static async create(input: {
     viewer: Viewer;
@@ -418,24 +493,37 @@ export class SemanticCivilizationSystem {
       manifest,
       (tile) => {
         const baseKey = semanticTileKey(tile.address);
-        const keys = tile.features.map((feature: RoadGraphTile, featureIndex) => {
-          const key = `${baseKey}:${featureIndex}`;
-          this.roadFeatures.set(key, feature);
-          this.roadRenderer.activateTile(key, feature, this.night.state.groundMetresPerPixel);
-          return key;
+        const featureKeys: string[] = [];
+        const keys = tile.features.flatMap((feature: RoadGraphTile, featureIndex) => {
+          const featureKey = `${baseKey}:${featureIndex}`;
+          featureKeys.push(featureKey);
+          this.roadFeatures.set(featureKey, feature);
+          return splitRoadRenderTiles(feature).map((renderTile, batchIndex) => {
+            const renderKey = `${featureKey}:render:${batchIndex}`;
+            this.roadRenderer.activateTile(
+              renderKey,
+              renderTile,
+              this.night.state.groundMetresPerPixel
+            );
+            return renderKey;
+          });
         });
         this.roadRenderKeys.set(baseKey, keys);
+        this.roadFeatureKeys.set(baseKey, featureKeys);
         this.scheduleGeneratedRefresh();
       },
       (tile) => {
         const baseKey = semanticTileKey(tile.address);
         for (const key of this.roadRenderKeys.get(baseKey) ?? []) {
           this.roadRenderer.deactivateTile(key);
+        }
+        for (const key of this.roadFeatureKeys.get(baseKey) ?? []) {
           this.roadFeatures.delete(key);
           this.generatedBuildings.delete(key);
           this.buildingRenderer.deactivateTile(`generated:${key}`);
         }
         this.roadRenderKeys.delete(baseKey);
+        this.roadFeatureKeys.delete(baseKey);
         this.scheduleGeneratedRefresh();
       }
     );
@@ -515,6 +603,9 @@ export class SemanticCivilizationSystem {
 
   update(frame: SemanticCivilizationFrame): void {
     if (this.destroyed) return;
+    const profile = this.frameProfileValue;
+    for (const key of Object.keys(profile) as (keyof CivilizationFrameProfile)[]) profile[key] = 0;
+    const frameStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.streamLatitude = frame.latitude;
     this.streamLongitude = frame.longitude;
     const semanticRadiusMeters = frame.renderBudget?.semanticBuildingHorizon ?? 220_000;
@@ -550,12 +641,15 @@ export class SemanticCivilizationSystem {
     // positions may prioritize refinement, but never define whether the world
     // exists behind or beside the player.
     const radius = semanticBuildingTileRadius();
+    let stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
     this.buildings.update(positions, frame.groundMetresPerPixel, radius);
     this.hydrology.update(positions, frame.groundMetresPerPixel);
     this.regionalEvidence.update(positions, frame.groundMetresPerPixel);
+    if (this.profilingEnabled) profile.residency = performance.now() - stageStartedAt;
     if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     const admission = this.buildingAdmissionQueue.shift();
     if (admission) {
       this.buildingRenderer.activateTile(
@@ -570,9 +664,11 @@ export class SemanticCivilizationSystem {
           ) === "premium"
       );
     }
+    if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
     // Cluster generation is global over the active BuildingGraph. Rebuilding it
     // once for every arriving tile caused repeated remove/add storms during a
     // city teleport. Coalesce the burst after the staged admissions settle.
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (this.clustersDirty && nowMs - this.lastClusterMutationMs >= 250) {
       this.clusters.setBuildings([
         ...this.buildings.graph.values(),
@@ -580,6 +676,8 @@ export class SemanticCivilizationSystem {
       ]);
       this.clustersDirty = false;
     }
+    if (this.profilingEnabled) profile.clusters = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (
       this.generatedRefreshDirty &&
       this.buildingAdmissionQueue.length === 0 &&
@@ -591,11 +689,13 @@ export class SemanticCivilizationSystem {
     }
     const generatedKey = this.generatedRefreshQueue.shift();
     if (generatedKey) this.refreshGeneratedBuildings(generatedKey);
+    if (this.profilingEnabled) profile.generated = performance.now() - stageStartedAt;
     const coverageChanged =
       this.osmCoverage !== undefined && this.osmCoverage.revision !== this.osmCoverageRevision;
     const representationTimerDue =
       this.representationResolver.hasPendingTransitions &&
       nowMs - this.lastRepresentationEvaluationMs >= 125;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (
       this.osmCoverage &&
       (coverageChanged || representationTimerDue) &&
@@ -612,7 +712,9 @@ export class SemanticCivilizationSystem {
         }
       }
     }
+    if (this.profilingEnabled) profile.representationScan = performance.now() - stageStartedAt;
     const representation = admission ? undefined : this.representationQueue.shift();
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (representation) {
       this.buildingRenderer.activateTile(
         representation.key,
@@ -626,6 +728,8 @@ export class SemanticCivilizationSystem {
           ) === "premium"
       );
     }
+    if (this.profilingEnabled) profile.representationApply = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     const isolatedLighting = ISOLATED_LIGHTING_MODES.includes(this.debugMode);
     // One table, one rule: `final` ships the ladder untouched, an isolation
     // mode forces its own representation to full and every other to zero.
@@ -653,6 +757,7 @@ export class SemanticCivilizationSystem {
     };
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
     const budget = frame.renderBudget;
+    const renderersStartedAt = stageStartedAt;
     this.roadRenderer.setRepresentation(
       this.debugMode === "roadgraph"
         ? "semantics"
@@ -661,6 +766,8 @@ export class SemanticCivilizationSystem {
           : "surface"
     );
     this.roadRenderer.update(renderState, renderState.regionalEmission, budget);
+    if (this.profilingEnabled) profile.roadRenderer = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
     this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
     this.buildingRenderer.setRepresentationRadii({
@@ -675,6 +782,8 @@ export class SemanticCivilizationSystem {
       maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
     });
     this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
+    if (this.profilingEnabled) profile.buildingBudget = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.buildingRenderer.updateNight({
       ...renderState,
       // The frame budget may thin *detail*, but it must not be able to darken
@@ -685,11 +794,15 @@ export class SemanticCivilizationSystem {
       floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
       windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
     });
+    if (this.profilingEnabled) profile.buildingNight = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.clusters.update({
       ...renderState,
       cityClusterWeight: renderState.cityClusterWeight * (budget?.cityClusterDensity ?? 1)
     });
     this.osmNight?.update(renderState);
+    if (this.profilingEnabled) profile.clustersPremium = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
 
     const roadsVisible = [
       "final",
@@ -755,6 +868,25 @@ export class SemanticCivilizationSystem {
       ["final", "clusters-only", "settlement-field"].includes(this.debugMode)
     );
     if (this.osmBuildings) this.osmBuildings.show = premiumVisible;
+    if (this.profilingEnabled) {
+      profile.visibility = performance.now() - stageStartedAt;
+      profile.renderers = performance.now() - renderersStartedAt;
+      profile.total = performance.now() - frameStartedAt;
+    }
+  }
+
+  get frameProfile(): Readonly<CivilizationFrameProfile> {
+    return this.frameProfileValue;
+  }
+
+  /** Per-frame queue pressure without the full telemetry snapshot's resident-map scans. */
+  get queueTelemetry(): SemanticCivilizationQueueTelemetry {
+    return {
+      roadTilesPending: this.roads.queueDepth.pending,
+      roadRenderBatchesPending: this.roadRenderer.rebuildQueueDepth,
+      buildingTilesPending: this.buildings.queueDepth.pending,
+      buildingChunksPending: this.buildingRenderer.queueDepth.pendingChunks
+    };
   }
 
   get civilizationDebugMode(): CivilizationDebugMode {
@@ -895,6 +1027,7 @@ export class SemanticCivilizationSystem {
     this.representationQueue.length = 0;
     this.buildingRenderKeys.clear();
     this.roadRenderKeys.clear();
+    this.roadFeatureKeys.clear();
     this.roadFeatures.clear();
     this.generatedBuildings.clear();
     this.buildingSpatialIndex.clear();
