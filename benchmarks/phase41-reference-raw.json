@@ -1,0 +1,94 @@
+{
+  "capturedAt": "2026-08-12",
+  "environment": {
+    "browser": "Codex in-app Chromium",
+    "viewportCss": [1280, 720],
+    "requestedDevicePixelRatio": 2,
+    "hostReference": "Apple M1 Pro / 14-core integrated GPU / 16 GB from the acceptance brief; hardware was not independently queried by the capture harness",
+    "notes": [
+      "Every accepted benchmark URL includes liveQa=1 and qaFreeze=0; frozen QA frames do not advance a valid performance capture.",
+      "GPU pressure is the maximum of separate Cesium and Three WebGL timer queries, not their invalid arithmetic sum.",
+      "Cold fetch, decode, worker and upload maxima are retained as streaming diagnostics but are excluded by warmup from the accepted high-altitude capture."
+    ]
+  },
+  "beforeReference": {
+    "source": "benchmarks/phase4-reference-raw.json settledSnapshot",
+    "kind": "single-frame telemetry, not a percentile benchmark",
+    "visibleFps": 39,
+    "frameCpuMs": 9.9,
+    "cesiumGpuMs": 24.7,
+    "threeGpuMs": 10.9
+  },
+  "captures": [
+    {
+      "name": "PHASE41-POST4-NYC-38K-DAY",
+      "validity": "accepted-settled-zero-queue",
+      "query": "?liveQa=1&qaFreeze=0&teleport=nyc&altitude=11846&time=0.2&semanticManifest=/world/v1/2026-06-17.0/nyc/manifest.json&benchmark=PHASE41-POST4-NYC-38K-DAY&perfTarget=60&perfWarmup=15&perfDuration=10",
+      "sampleFrames": 453,
+      "medianFps": 60.24096385542697,
+      "averageFps": 45.11233269598471,
+      "onePercentLowFps": 16.863406408095678,
+      "pointOnePercentLowFps": 15.174506828529413,
+      "p50FrameMs": 16.599999999998545,
+      "p95FrameMs": 58.299999999995634,
+      "p99FrameMs": 59.299999999995634,
+      "maxFrameMs": 66.70000000000073,
+      "longFrames": 111,
+      "cpuMedianMs": 9.299999999813735,
+      "cpuP95Ms": 54.30000000074506,
+      "gpuMedianMs": 13.453510962655693,
+      "gpuP95Ms": 16.039208139251556,
+      "cesiumGpuMedianMs": 7.71363061989311,
+      "cesiumGpuP95Ms": 9.729560965040372,
+      "threeGpuMedianMs": 13.453510962655693,
+      "threeGpuP95Ms": 16.039208139251556,
+      "gpuTimingModel": "concurrent-context-max",
+      "averageResolutionScale": 0.9323178807947016,
+      "averageGovernorLevel": 9,
+      "drawCalls": 425,
+      "triangles": 228490,
+      "roadVertices": 29269,
+      "roadTriangles": 48762,
+      "buildingVertices": 1106055,
+      "maximumStreamingQueue": 0,
+      "proceduralBuildings": 39619,
+      "premiumMatchedIdentities": 850
+    },
+    {
+      "name": "PHASE41-NYC-10K-NIGHT-HEAVY-CLOUD",
+      "validity": "streaming-contaminated-not-accepted",
+      "reason": "maximumStreamingQueue=7 and premium representations remained pending during the sample",
+      "sampleFrames": 287,
+      "medianFps": 57.80346820808276,
+      "averageFps": 35.83781826355159,
+      "onePercentLowFps": 13.315579227696663,
+      "p50FrameMs": 17.30000000000291,
+      "p95FrameMs": 74.70000000000073,
+      "p99FrameMs": 75.09999999999854,
+      "cpuMedianMs": 10.699999999254942,
+      "gpuMedianMs": 16.96038020728313,
+      "cesiumGpuMedianMs": 8.45427441259551,
+      "threeGpuMedianMs": 16.96038020728313,
+      "averageResolutionScale": 0.9253658536585377,
+      "drawCalls": 451,
+      "triangles": 287475,
+      "maximumStreamingQueue": 7
+    }
+  ],
+  "invalidDiagnosticRuns": [
+    "Early Phase-4.1 captures without qaFreeze=0 mixed benchmark progress with the live-QA freeze/pulse mechanism and are intentionally not retained as acceptance evidence.",
+    "A controller diagnostic briefly held resolution near 0.85-0.90 after the GPU timer accounting correction; that policy regression was fixed before the accepted capture."
+  ],
+  "unmeasuredRequiredContexts": [
+    "NYC settled night",
+    "NYC settled 10k",
+    "NYC settled 2k",
+    "JFK 500 ft night",
+    "open ocean 38k",
+    "open ocean 500 ft",
+    "mountain",
+    "settled heavy volumetric cloud",
+    "wake encounter",
+    "90/120/144/Unlimited target matrix"
+  ]
+}
