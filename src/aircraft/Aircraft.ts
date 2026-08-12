@@ -16,6 +16,7 @@ import {
   type FlightInput,
   type FlightState
 } from "./FlightDynamics";
+import type { AeroEnvironmentSample } from "./AeroEnvironmentSample";
 
 /**
  * A flyable aircraft: its visual, its flight state, and the dynamics that move
@@ -180,9 +181,20 @@ export class Aircraft {
     wind: THREE.Vector3,
     groundHeight: number,
     dt: number,
-    geodeticAltitudeMSL?: number
+    geodeticAltitudeMSL?: number,
+    environment?: AeroEnvironmentSample
   ): void {
-    this.dynamics.update(this.state, this.spec, input, config, wind, groundHeight, dt, geodeticAltitudeMSL);
+    this.dynamics.update(
+      this.state,
+      this.spec,
+      input,
+      config,
+      wind,
+      groundHeight,
+      dt,
+      geodeticAltitudeMSL,
+      environment
+    );
     this.updateAxes();
     this.syncVisual(dt, input);
   }

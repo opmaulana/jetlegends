@@ -2,6 +2,7 @@ import * as THREE from "three";
 import type { Aircraft } from "../aircraft/Aircraft";
 import { rebaseRenderPosition } from "../game/FloatingOrigin";
 import type { ECEFCoord } from "../world/GeoCoordinates";
+import type { AeroEnvironmentSample } from "../aircraft/AeroEnvironmentSample";
 
 /**
  * Continuous atmospheric trails: engine contrails, wingtip vortices and
@@ -97,6 +98,12 @@ export function trailWidthAtAge(age: number, lifetime: number, profile: TrailPro
  */
 export function contrailAirFactor(altitudeAGL: number): number {
   return THREE.MathUtils.smoothstep(altitudeAGL, 6_500, 9_000);
+}
+
+export function contrailThermodynamicFactor(environment: AeroEnvironmentSample): number {
+  const cold = 1 - THREE.MathUtils.smoothstep(environment.temperatureKelvin, 215, 235);
+  const iceHumidity = THREE.MathUtils.smoothstep(environment.relativeHumidity, 0.42, 0.88);
+  return THREE.MathUtils.clamp(cold * iceHumidity, 0, 1);
 }
 
 interface TrailNode {
@@ -508,7 +515,8 @@ export class ContrailSystem {
     dt: number,
     aircraft: Aircraft,
     altitudeAGL: number,
-    wind = new THREE.Vector3()
+    wind = new THREE.Vector3(),
+    environment?: AeroEnvironmentSample
   ): void {
     const state = aircraft.state;
     const span = aircraft.visualSpan;
@@ -525,10 +533,13 @@ export class ContrailSystem {
           THREE.MathUtils.clamp((alphaDeg - 9) / 9, 0, 1) * 0.85
         );
     // Engine contrails: throttle up, and air cold enough to freeze exhaust.
+    const formation = environment
+      ? contrailThermodynamicFactor(environment)
+      : contrailAirFactor(altitudeAGL);
     const contrailStrength = state.landed
       ? 0
       : THREE.MathUtils.clamp((state.throttle - 0.18) / 0.82, 0, 1)
-        * contrailAirFactor(altitudeAGL);
+        * formation;
     // Wing-root vapor: heavy load or deep alpha, and it needs airflow to form.
     const vaporStrength = state.landed
       ? 0

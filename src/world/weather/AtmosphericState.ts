@@ -4,6 +4,7 @@ import {
   humidityAtAltitude,
   type WeatherSample
 } from "./WeatherTypes";
+import type { AtmosphericFlowSample } from "./AtmosphericFlowField";
 
 /**
  * One canonical description of the atmosphere the aircraft is currently in.
@@ -53,6 +54,8 @@ export interface AtmosphericInputs {
   altitudeMSL: number;
   /** Local terrain elevation, metres MSL. */
   terrainElevationMSL: number;
+  /** Optional assimilated 3D flow; standard weather remains the fallback. */
+  flow?: AtmosphericFlowSample;
 }
 
 export interface AtmosphericState {
@@ -130,6 +133,11 @@ export interface AtmosphericState {
   wind: THREE.Vector3;
   turbulence: number;
   precipitation: number;
+  temperatureKelvin: number;
+  pressurePascals: number;
+  densityKilogramsPerCubicMeter: number;
+  icingRisk: number;
+  flowSource: AtmosphericFlowSample["source"] | "weather-surface";
 }
 
 /** Height above the cloud base at which a deck is considered fully overcast. */
@@ -225,10 +233,30 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
   const visibilityMeters =
     CLEAR_AIR_VISIBILITY * Math.pow(MINIMUM_VISIBILITY / CLEAR_AIR_VISIBILITY, obscuration);
 
-  const wind = new THREE.Vector3(
-    Math.sin(weather.windDirection) * weather.windSpeed,
+  const flow = inputs.flow;
+  const wind = flow
+    ? new THREE.Vector3(
+        -flow.windEastMetersPerSecond,
+        flow.windUpMetersPerSecond,
+        flow.windNorthMetersPerSecond
+      )
+    : new THREE.Vector3(
+        Math.sin(weather.windDirection) * weather.windSpeed,
+        0,
+        Math.cos(weather.windDirection) * weather.windSpeed
+      );
+  const standardTemperature = Math.max(216.65, 288.15 - Math.max(0, altitudeMSL) * 0.0065);
+  const standardPressure = 101_325 * Math.pow(Math.max(0.01, standardTemperature / 288.15), 5.25588);
+  const temperatureKelvin = flow?.temperatureKelvin ?? standardTemperature;
+  const pressurePascals = flow?.pressurePascals ?? standardPressure;
+  const densityKilogramsPerCubicMeter = flow?.densityKilogramsPerCubicMeter
+    ?? pressurePascals / (287.05 * temperatureKelvin);
+  const icingTemperature = (1 - smoothstep(temperatureKelvin, 268.15, 273.15))
+    * smoothstep(temperatureKelvin, 248.15, 253.15);
+  const icingRisk = clamp(
+    icingTemperature * smoothstep(humidity, 0.72, 0.98) * (0.35 + weather.rainIntensity * 0.65),
     0,
-    Math.cos(weather.windDirection) * weather.windSpeed
+    1
   );
 
   return {
@@ -252,7 +280,12 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
     visibilityMeters,
     atmosphericDensity,
     wind,
-    turbulence: weather.turbulence,
-    precipitation: clamp(weather.rainIntensity, 0, 1)
+    turbulence: flow?.turbulence ?? weather.turbulence,
+    precipitation: clamp(weather.rainIntensity, 0, 1),
+    temperatureKelvin,
+    pressurePascals,
+    densityKilogramsPerCubicMeter,
+    icingRisk,
+    flowSource: flow?.source ?? "weather-surface"
   };
 }

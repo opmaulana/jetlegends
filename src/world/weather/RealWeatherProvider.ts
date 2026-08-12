@@ -11,6 +11,10 @@ export interface RealWeatherObservation extends WeatherSample {
   observedAt: string;
   latitude: number;
   longitude: number;
+  receivedAt: string;
+  source: "open-meteo";
+  horizontalResolutionMeters: number;
+  confidence: number;
 }
 
 interface OpenMeteoResponse {
@@ -89,6 +93,10 @@ export function weatherObservationFromOpenMeteo(
     observedAt: String(current.time ?? new Date().toISOString()),
     latitude: response.latitude,
     longitude: response.longitude,
+    receivedAt: new Date().toISOString(),
+    source: "open-meteo",
+    horizontalResolutionMeters: 11_000,
+    confidence: 0.78,
     cloudiness,
     lowCloudiness: fraction(current.cloud_cover_low, cloudiness * 100),
     midCloudiness: fraction(current.cloud_cover_mid, cloudiness * 45),

@@ -22,6 +22,17 @@ import { CloudLayer } from "../world/weather/CloudLayer";
 import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
 import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
+import { WeatherObservationField } from "../world/weather/WeatherObservationField";
+import { AtmosphericFlowField } from "../world/weather/AtmosphericFlowField";
+import { configuredNwpProvider } from "../world/weather/NwpProvider";
+import { CloudObservationField } from "../world/weather/CloudObservationField";
+import { CloudStateField, type CloudStateSample } from "../world/weather/CloudStateField";
+import { deriveIcingEnvironment, type IcingEnvironmentState } from "../world/weather/IcingEnvironmentState";
+import { WakeVortexField } from "../aircraft/WakeVortexField";
+import { getPlanetaryState } from "../world/PlanetaryState";
+import { CachedCloudObservationProvider } from "../world/weather/CachedCloudObservationProvider";
+import { SatelliteProviderRegistry } from "../world/weather/SatelliteProviderRegistry";
+import { PlanetaryDebugController } from "../world/PlanetaryDebug";
 import { nextImageryDebugMode } from "../cesium/PlanetImagery";
 import { nextCivilizationDebugMode } from "../cesium/SemanticCivilizationSystem";
 import { deriveAtmosphericState, type AtmosphericState } from "../world/weather/AtmosphericState";
@@ -272,9 +283,26 @@ export class Game {
   private readonly world: World;
   private readonly weather = new WeatherDirector("fair");
   private readonly realWeather = new RealWeatherProvider();
+  private readonly planetaryState = getPlanetaryState();
+  private readonly weatherObservations: WeatherObservationField;
+  private readonly atmosphericFlow: AtmosphericFlowField;
+  private readonly nwpProvider = configuredNwpProvider();
+  private readonly cloudObservations: CloudObservationField;
+  private readonly cloudObservationProvider = new CachedCloudObservationProvider();
+  private readonly satelliteProviders = SatelliteProviderRegistry.defaults();
+  private readonly planetaryDebug = new PlanetaryDebugController();
+  private readonly cloudStateField: CloudStateField;
+  private cloudState: CloudStateSample;
   private readonly clouds: CloudLayer;
   private readonly rain = new RainSystem();
   private readonly contrails = new ContrailSystem();
+  private readonly wakeVortices = new WakeVortexField();
+  private icingEnvironment: IcingEnvironmentState = deriveIcingEnvironment({
+    temperatureKelvin: 288.15,
+    relativeHumidity: 0.5,
+    precipitation: 0,
+    insideCloud: false
+  });
   /** Live real-world air traffic: provider-fed entities and their fleet mesh. */
   private readonly traffic = new TrafficSystem(new OpenSkyTrafficProvider(), {
     // Real fields, so phase classification reasons about actual proximity
@@ -498,6 +526,11 @@ export class Game {
   constructor(canvas: HTMLCanvasElement, cesiumHost?: HTMLElement) {
     const state = useGameStore.getState();
     this.settings = state.settings;
+    this.weatherObservations = this.planetaryState.weatherObservations;
+    this.atmosphericFlow = this.planetaryState.atmosphericFlow;
+    this.cloudObservations = this.planetaryState.cloudObservations;
+    this.cloudStateField = this.planetaryState.cloudState;
+    this.cloudState = this.cloudStateField.sample(WEATHER_PRESETS[0], null);
     this.frameGovernor = new FrameBudgetGovernor({
       quality: this.settings.quality,
       target: this.settings.frameRateTarget ?? "auto"
@@ -517,6 +550,26 @@ export class Game {
     this.cameraController = new CameraController(this.sceneManager.camera);
     this.audio = new AudioManager(this.settings);
     this.world = new World(this.sceneManager.scene, this.settings.quality, this.origin);
+    if (import.meta.env.DEV) {
+      (window as unknown as Record<string, unknown>).__JL_PLANETARY__ = {
+        state: this.planetaryState,
+        debug: this.planetaryDebug,
+        telemetry: () => ({
+          world: this.world.planetaryTelemetry,
+          weatherObservations: this.weatherObservations.count,
+          cloudObservations: this.cloudObservations.count,
+          cloudState: this.cloudState,
+          flow: this.atmosphericState.flowSource,
+          icing: this.icingEnvironment,
+          wakeVortices: this.wakeVortices.activeCount,
+          satelliteProvider: this.satelliteProviders.select(
+            this.origin.currentObserverGeodetic.latitude,
+            this.origin.currentObserverGeodetic.longitude
+          )?.id ?? "none",
+          debugMode: this.planetaryDebug.mode
+        })
+      };
+    }
     this.weather.onLightning = (power) => this.atmosphere.strikeLightning(power);
 
     // A rebase moves the render origin. Every render-local entity must shift
@@ -983,8 +1036,27 @@ export class Game {
     this.weatherRefreshTimer = 5 * 60;
     void this.realWeather.load(geo.latitude, geo.longitude).then((observation) => {
       if (!observation || this.disposed || this.debugWeatherLocked) return;
+      this.weatherObservations.install(
+        `open-meteo:${observation.latitude.toFixed(2)}:${observation.longitude.toFixed(2)}`,
+        observation
+      );
       this.weather.setObservation(observation);
     });
+    void this.cloudObservationProvider.load(geo.latitude, geo.longitude).then((observation) => {
+      if (!observation || this.disposed) return;
+      this.cloudObservations.install(
+        `${observation.source}:${observation.latitude.toFixed(2)}:${observation.longitude.toFixed(2)}`,
+        observation
+      );
+    });
+    const nwpRequest = this.nwpProvider?.loadColumn(geo.latitude, geo.longitude);
+    if (nwpRequest) {
+      void nwpRequest
+        .then((column) => {
+          if (!this.disposed && column) this.atmosphericFlow.installColumn(column);
+        })
+        .catch((error) => console.warn("NWP column unavailable; using surface weather flow.", error));
+    }
   }
 
   /**
@@ -2565,21 +2637,38 @@ export class Game {
     const weather = this.weather.current;
     // Zen is a presentation-quality ride. Real weather remains visible, but
     // gusts do not force the autopilot into continuous corrective oscillation.
-    const flightWindSpeed = zenActive ? 0 : weather.windSpeed;
-    // A meteorological direction is geographic, so its east component lands on
-    // −X in the render frame. See `enuToRenderLocal`.
-    this.wind.set(
-      -Math.cos(weather.windDirection) * flightWindSpeed,
-      0,
-      Math.sin(weather.windDirection) * flightWindSpeed
-    );
+    const flightWindScale = zenActive ? 0 : 1;
+    // One sampled 3D flow for physics and effects. The flight model subtracts
+    // this vector exactly once to obtain air-relative velocity.
+    this.wind.copy(this.atmosphericState.wind).multiplyScalar(flightWindScale);
 
     // Ground height is a *planetary* query now: render-local → geodetic →
     // provider elevation → back to render-local Y. The old flat getTerrainHeight
     // took raw XZ, which only had meaning in the abandoned flat world.
     let ground = this.groundElevationBelowAircraft();
     const playerGeoBefore = this.origin.renderLocalToGeodetic(this.player.position);
-    this.player.update(input, config, this.wind, ground, dt, playerGeoBefore.altitude);
+    this.player.update(
+      input,
+      config,
+      this.wind,
+      ground,
+      dt,
+      playerGeoBefore.altitude,
+      {
+        windWorld: this.wind,
+        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+        pressurePascals: this.atmosphericState.pressurePascals,
+        temperatureKelvin: this.atmosphericState.temperatureKelvin,
+        speedOfSoundMetersPerSecond: Math.sqrt(
+          1.4 * 287.05 * this.atmosphericState.temperatureKelvin
+        ),
+        relativeHumidity: this.atmosphericState.humidity,
+        turbulence: this.atmosphericState.turbulence,
+        precipitation: this.atmosphericState.precipitation,
+        icingRisk: this.atmosphericState.icingRisk,
+        source: "atmospheric-flow"
+      }
+    );
     if (this.origin.setObserverRenderLocal(this.player.position)) {
       // The old value was a Y coordinate in the previous tangent frame. Using
       // it after a rebase corrupts AGL and camera clearance for one frame,
@@ -2720,7 +2809,41 @@ export class Game {
 
     this.updateCrash(dt);
     this.fire.update(dt);
-    this.contrails.update(dt, this.player, this.altitudeState.altitudeAGL, this.wind);
+    const airframe = airframeFor(this.player.spec);
+    this.wakeVortices.emit(
+      {
+        id: "player",
+        position: this.player.position,
+        spanMeters: airframe.span,
+        massKilograms: airframe.mass,
+        airspeedMetersPerSecond: this.player.state.airspeed,
+        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+        loadFactor: this.player.state.gForce,
+        wind: this.wind,
+        turbulence: this.atmosphericState.turbulence
+      },
+      this.player.orientation,
+      dt
+    );
+    this.wakeVortices.update(dt, this.wind, this.atmosphericState.turbulence);
+    this.contrails.update(
+      dt,
+      this.player,
+      this.altitudeState.altitudeAGL,
+      this.wind,
+      {
+        windWorld: this.wind,
+        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+        pressurePascals: this.atmosphericState.pressurePascals,
+        temperatureKelvin: this.atmosphericState.temperatureKelvin,
+        speedOfSoundMetersPerSecond: Math.sqrt(1.4 * 287.05 * this.atmosphericState.temperatureKelvin),
+        relativeHumidity: this.atmosphericState.humidity,
+        turbulence: this.atmosphericState.turbulence,
+        precipitation: this.atmosphericState.precipitation,
+        icingRisk: this.atmosphericState.icingRisk,
+        source: "atmospheric-flow"
+      }
+    );
     this.updateTraffic(dt);
     this.updateExhaust(dt);
     this.updateSonicBoom(dt, controls.shockwaveTrigger && !zenActive, zenActive);
@@ -3186,6 +3309,16 @@ export class Game {
     // how much direct sun survives the deck, how much medium there is to
     // scatter in — reads it from here rather than recomputing its own. See
     // `AtmosphericState`.
+    const flow = this.atmosphericFlow.sampleAt(
+      this.altitudeState.altitudeMSL,
+      this.weather.current,
+      {
+        terrainElevationMeters: this.altitudeState.terrainElevationMSL,
+        slopeEast: 0,
+        slopeNorth: 0,
+        roughness: 0.18
+      }
+    );
     this.atmosphericState = deriveAtmosphericState({
       weather: this.weather.current,
       sunDirection: this.sunDirection,
@@ -3193,7 +3326,18 @@ export class Game {
       dayFactor: this.atmosphere.dayFactor,
       altitudeAGL: this.altitudeState.altitudeAGL,
       altitudeMSL: this.altitudeState.altitudeMSL,
-      terrainElevationMSL: this.altitudeState.terrainElevationMSL
+      terrainElevationMSL: this.altitudeState.terrainElevationMSL,
+      flow
+    });
+    this.cloudState = this.cloudStateField.sample(
+      this.weather.current,
+      this.cloudObservations.nearest(observer.latitude, observer.longitude)
+    );
+    this.icingEnvironment = deriveIcingEnvironment({
+      temperatureKelvin: this.atmosphericState.temperatureKelvin,
+      relativeHumidity: this.atmosphericState.humidity,
+      precipitation: this.atmosphericState.precipitation,
+      insideCloud: this.atmosphericState.insideCloud
     });
     const shadowActive = this.groundShadow.update(
       this.player.position,
@@ -3223,7 +3367,8 @@ export class Game {
       this.altitudeState.altitudeMSL,
       this.atmosphere.getFogBandTopMSL(),
       observer.latitude,
-      observer.longitude
+      observer.longitude,
+      this.cloudState
     );
     this.rain.update(dt, this.weather.current, cameraPosition, this.altitudeState.altitudeAGL);
     this.fire.setWind(this.wind);

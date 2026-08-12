@@ -19,6 +19,8 @@ import {
   solveSuspension
 } from "./GearSuspension";
 import { headingToRenderYaw, WGS84_A } from "../world/GeoCoordinates";
+import { standardAeroEnvironment, type AeroEnvironmentSample } from "./AeroEnvironmentSample";
+import type { AerodynamicSurrogate } from "./AerodynamicSurrogate";
 
 /**
  * Body axes used throughout this model.
@@ -333,6 +335,7 @@ export class FlightDynamics {
   private readonly fbw = new FlyByWire();
   private readonly wheels = createWheelStates();
   private readonly suspension = createSuspensionResult();
+  private aerodynamicSurrogate: AerodynamicSurrogate | null = null;
   private readonly stepForces: StepForces = {
     force: new THREE.Vector3(),
     torque: new THREE.Vector3()
@@ -368,6 +371,10 @@ export class FlightDynamics {
     this.suspension.impactSpeed = 0;
   }
 
+  setAerodynamicSurrogate(surrogate: AerodynamicSurrogate | null): void {
+    this.aerodynamicSurrogate = surrogate;
+  }
+
   /**
    * Advance the aircraft.
    *
@@ -387,7 +394,8 @@ export class FlightDynamics {
     wind: THREE.Vector3,
     groundHeight: number,
     dt: number,
-    geodeticAltitudeMSL?: number
+    geodeticAltitudeMSL?: number,
+    environment?: AeroEnvironmentSample
   ): void {
     // Sanitise before anything can reach the integrator. One non-finite value
     // propagates irreversibly: infinite wind gives NaN alpha, NaN forces and
@@ -492,7 +500,18 @@ export class FlightDynamics {
     const steps = this.clock.consume(dt);
     const h = this.clock.step;
     for (let step = 0; step < steps; step += 1) {
-      this.substep(state, spec, airframe, input, config, wind, groundHeight, h, geodeticAltitudeMSL);
+      this.substep(
+        state,
+        spec,
+        airframe,
+        input,
+        config,
+        wind,
+        groundHeight,
+        h,
+        geodeticAltitudeMSL,
+        environment
+      );
     }
 
     if (this.groundTrackLocked && state.landed) {
@@ -594,10 +613,12 @@ export class FlightDynamics {
     wind: THREE.Vector3,
     groundHeight: number,
     h: number,
-    geodeticAltitudeMSL?: number
+    geodeticAltitudeMSL?: number,
+    environment?: AeroEnvironmentSample
   ): void {
     const altitudeMSL = geodeticAltitudeMSL ?? state.position.y;
     const atmos = getAtmosphericState(altitudeMSL);
+    const aeroEnvironment = environment ?? standardAeroEnvironment(atmos, wind);
 
     this.forward.copy(BODY_FORWARD).applyQuaternion(state.orientation);
     this.up.copy(BODY_UP).applyQuaternion(state.orientation);
@@ -606,7 +627,7 @@ export class FlightDynamics {
     this.airVelocity.copy(state.velocity).sub(wind);
     const airspeed = this.airVelocity.length();
     state.airspeed = airspeed;
-    state.mach = airspeed / Math.max(1, atmos.speedOfSound);
+    state.mach = airspeed / Math.max(1, aeroEnvironment.speedOfSoundMetersPerSecond);
     state.atmosphericRegime = atmos.regime;
 
     this.inverseOrientation.copy(state.orientation).invert();
@@ -686,7 +707,7 @@ export class FlightDynamics {
       state.orientation,
       state.angularVelocity,
       airspeed,
-      atmos.density,
+      aeroEnvironment.densityKilogramsPerCubicMeter,
       state.mach,
       airframe,
       this.controls,
@@ -721,7 +742,7 @@ export class FlightDynamics {
       airframe,
       state.throttle,
       state.afterburnerLevel,
-      atmos.density / 1.225,
+      aeroEnvironment.densityKilogramsPerCubicMeter / 1.225,
       state.mach
     );
     this.stepForces.force.addScaledVector(this.forward, thrust);
@@ -853,7 +874,7 @@ export class FlightDynamics {
     // the transonic drag curve corrected the airframe reaches its own
     // equilibrium below this at every altitude, so the limiter should sit
     // above the real aircraft's number rather than quietly becoming it.
-    const f22Limit = atmos.speedOfSound * THREE.MathUtils.lerp(
+    const f22Limit = aeroEnvironment.speedOfSoundMetersPerSecond * THREE.MathUtils.lerp(
       1.6,
       2.25,
       state.afterburnerLevel

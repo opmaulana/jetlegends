@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { ImprovedNoise } from "three/examples/jsm/math/ImprovedNoise.js";
 import type { QualityPreset } from "../../game/store";
 import type { WeatherSample } from "./WeatherTypes";
+import type { CloudStateSample } from "./CloudStateField";
 
 const CLOUD_COUNT = 28;
 const NEAR_FIELD_RADIUS = 16_000;
@@ -634,8 +635,31 @@ export class CloudLayer {
     cameraAltitudeMSL = originAltitudeMSL + cameraPosition.y,
     fogTopMSL = terrainElevationMSL + 500,
     latitude = 0,
-    longitude = 0
+    longitude = 0,
+    cloudState?: CloudStateSample
   ): void {
+    if (cloudState) {
+      weather = {
+        ...weather,
+        cloudiness: Math.max(
+          cloudState.lowCoverage,
+          cloudState.midCoverage,
+          cloudState.highCoverage
+        ),
+        lowCloudiness: cloudState.lowCoverage,
+        midCloudiness: cloudState.midCoverage,
+        highCloudiness: cloudState.highCoverage,
+        cloudBaseAGL: cloudState.cloudBaseAGL,
+        windSpeed: Math.hypot(
+          cloudState.motionEastMetersPerSecond,
+          cloudState.motionNorthMetersPerSecond
+        ),
+        windDirection: Math.atan2(
+          cloudState.motionNorthMetersPerSecond,
+          cloudState.motionEastMetersPerSecond
+        )
+      };
+    }
     this.elapsed += dt;
     this.frame = (this.frame + 1) % 4_096;
     this.drift.x += Math.cos(weather.windDirection) * weather.windSpeed * dt;
@@ -738,6 +762,16 @@ export class CloudLayer {
       (uniforms.uAmbientColor.value as THREE.Color).copy(horizonColor);
       uniforms.uThreshold.value = THREE.MathUtils.lerp(0.275, 0.2, storminess);
       uniforms.uExtinction.value = THREE.MathUtils.lerp(6.6, 9.2, storminess);
+      if (cloudState) {
+        const optical = THREE.MathUtils.clamp(cloudState.opticalThickness / 30, 0, 1);
+        uniforms.uThreshold.value -= optical * 0.035;
+        uniforms.uExtinction.value *= THREE.MathUtils.lerp(0.85, 1.35, optical);
+        uniforms.uErosion.value = cloudState.phase === "ice"
+          ? 0.32
+          : cloudState.phase === "liquid"
+            ? 0.12
+            : 0.21;
+      }
       // Convective air contorts the shape more, and each cloud in the field
       // gets its own warp so a scattered sky is not one form repeated. The
       // golden-ratio step keeps neighbouring instances visibly different
