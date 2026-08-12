@@ -23,7 +23,10 @@ import { RainSystem } from "../world/weather/RainSystem";
 import { WeatherDirector } from "../world/weather/WeatherDirector";
 import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
 import { WeatherObservationField } from "../world/weather/WeatherObservationField";
-import { AtmosphericFlowField } from "../world/weather/AtmosphericFlowField";
+import {
+  AtmosphericFlowField,
+  type TerrainFlowContext
+} from "../world/weather/AtmosphericFlowField";
 import { configuredNwpProvider } from "../world/weather/NwpProvider";
 import { CloudObservationField } from "../world/weather/CloudObservationField";
 import { CloudStateField, type CloudStateSample } from "../world/weather/CloudStateField";
@@ -424,6 +427,15 @@ export class Game {
   private locationAnchor = { latitude: Number.NaN, longitude: Number.NaN };
   private weatherAnchor = { latitude: Number.NaN, longitude: Number.NaN };
   private weatherRefreshTimer = 0;
+  private terrainFlowRefreshTimer = 0;
+  private terrainFlowContext: TerrainFlowContext = {
+    terrainElevationMeters: 0,
+    slopeEast: 0,
+    slopeNorth: 0,
+    roughness: 0.18,
+    distanceToCoastMeters: 100_000,
+    urbanFraction: 0
+  };
   /** Deterministic visual-capture weather; never enabled by production UI. */
   private debugWeatherLocked = false;
   private regionalMapTimer = 0;
@@ -3304,6 +3316,35 @@ export class Game {
     this.atmosphere.getSunDirection(this.sunDirection);
     this.atmosphere.getHorizonColor(this.horizonColor);
 
+    // DEM gradients and regional morphology change much more slowly than the
+    // render frame. Refresh them at 1 Hz so terrain flow follows the actual
+    // planetary fields without turning four height queries into frame work.
+    this.terrainFlowRefreshTimer -= dt;
+    if (this.terrainFlowRefreshTimer <= 0) {
+      this.terrainFlowRefreshTimer = 1;
+      const latitudeStep = 250 / 111_132;
+      const longitudeStep = 250 /
+        (111_320 * Math.max(0.05, Math.cos(observer.latitude * Math.PI / 180)));
+      const west = this.world.rawGroundElevationAt(observer.latitude, observer.longitude - longitudeStep);
+      const east = this.world.rawGroundElevationAt(observer.latitude, observer.longitude + longitudeStep);
+      const south = this.world.rawGroundElevationAt(observer.latitude - latitudeStep, observer.longitude);
+      const north = this.world.rawGroundElevationAt(observer.latitude + latitudeStep, observer.longitude);
+      const character = this.planetaryState.regionalCharacter.sampleAt(
+        observer.latitude,
+        observer.longitude
+      );
+      this.terrainFlowContext = {
+        terrainElevationMeters: this.altitudeState.terrainElevationMSL,
+        slopeEast: (east - west) / 500,
+        slopeNorth: (north - south) / 500,
+        roughness: THREE.MathUtils.clamp(0.12 + character.density * 0.7, 0.08, 0.9),
+        distanceToCoastMeters: 100_000,
+        urbanFraction: character.density
+      };
+    } else {
+      this.terrainFlowContext.terrainElevationMeters = this.altitudeState.terrainElevationMSL;
+    }
+
     // The one atmosphere, derived once per frame. Everything that needs a
     // derived quantity — moisture available to condense, cloud base and top,
     // how much direct sun survives the deck, how much medium there is to
@@ -3312,12 +3353,7 @@ export class Game {
     const flow = this.atmosphericFlow.sampleAt(
       this.altitudeState.altitudeMSL,
       this.weather.current,
-      {
-        terrainElevationMeters: this.altitudeState.terrainElevationMSL,
-        slopeEast: 0,
-        slopeNorth: 0,
-        roughness: 0.18
-      }
+      this.terrainFlowContext
     );
     this.atmosphericState = deriveAtmosphericState({
       weather: this.weather.current,
