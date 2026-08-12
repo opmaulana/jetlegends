@@ -34,7 +34,6 @@ describe("living night civilization", () => {
   it("matches the NYC cruise handoff without Earth-at-Night magnification", () => {
     const lod = civilizationLodWeights(12.4, { altitudeMeters: 38_000 * 0.3048 });
     expect(lod.earthNightWeight).toBe(0);
-    expect(lod.cityClusterWeight).toBeGreaterThan(0.15);
     expect(lod.buildingProxyWeight).toBeGreaterThan(0.1);
     expect(lod.buildingAggregateWeight).toBeGreaterThan(0.6);
     expect(lod.floorWeight).toBeGreaterThan(0.1);
@@ -50,11 +49,10 @@ describe("living night civilization", () => {
         expect(weight).toBeLessThanOrEqual(1);
       }
       const lod = civilizationLodWeights(mpp);
-      // The mass family renders one city at four scales. Their total is what
+      // The mass family renders one city at three scales. Their total is what
       // must stay bounded; individually they are free to overlap.
       expect(
         lod.earthNightWeight +
-          lod.cityClusterWeight +
           lod.buildingProxyWeight +
           lod.buildingAggregateWeight
       ).toBeLessThanOrEqual(1.000001);

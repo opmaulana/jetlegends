@@ -102,7 +102,6 @@ describe("descending into NYC at night", () => {
       mpp: Number(sample.metresPerPixel.toFixed(3)),
       earthNightAlpha: Number(sample.earthAtNightImageryAlpha.toFixed(3)),
       earthNight: Number(sample.weights.earthNightWeight.toFixed(3)),
-      cluster: Number(sample.weights.cityClusterWeight.toFixed(3)),
       majorRoad: Number(sample.weights.majorRoadGlowWeight.toFixed(3)),
       localRoad: Number(sample.weights.localRoadGlowWeight.toFixed(3)),
       proxy: Number(sample.weights.buildingProxyWeight.toFixed(3)),
@@ -189,7 +188,6 @@ describe("descending into NYC at night", () => {
     // representation fades, its successor must already be rising".
     const LADDER: (keyof NightCivilizationWeights)[] = [
       "earthNightWeight",
-      "cityClusterWeight",
       "buildingProxyWeight",
       "buildingAggregateWeight"
     ];
@@ -236,7 +234,7 @@ describe("descending into NYC at night", () => {
     expect(descent.at(-1)!.energy).toBeGreaterThan(descent[first].energy);
   });
 
-  it("resolves the ladder in order: clusters, roads, mass, floors, windows, streets", () => {
+  it("resolves the ladder in order: roads, mass, floors, windows, streets", () => {
     const at = (altitudeFeet: number) =>
       nightCivilizationLod(mppAt(altitudeFeet * FEET), { altitudeMeters: altitudeFeet * FEET });
 
@@ -253,7 +251,6 @@ describe("descending into NYC at night", () => {
     // FL380 / ~12 m/px is already a living city, not the endpoint after the
     // interesting handoffs have already happened.
     expect(high.earthNightWeight).toBe(0);
-    expect(high.cityClusterWeight).toBeGreaterThan(0.15);
     expect(high.majorRoadGlowWeight).toBeGreaterThan(0.6);
     expect(high.localRoadGlowWeight).toBeGreaterThan(0.25);
     expect(high.buildingProxyWeight).toBeGreaterThan(0.1);

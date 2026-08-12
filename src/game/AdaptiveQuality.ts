@@ -41,7 +41,6 @@ export interface CivilizationRenderBudget {
   artificialLightFieldQuality: number;
   buildingDetail: number;
   windowDetail: number;
-  cityClusterDensity: number;
   maxGpuUploadsPerFrame: number;
   hydrologyDetail: number;
   riverGeometryRadius: number;
@@ -236,7 +235,6 @@ function budgetFor(
     artificialLightFieldQuality: 0.62 + detail * 0.38,
     buildingDetail: 0.48 + detail * 0.52,
     windowDetail: (quality === "ultra" ? 0.22 : quality === "high" ? 0.12 : 0.04) + detail * 0.78,
-    cityClusterDensity: 0.5 + detail * 0.5,
     maxGpuUploadsPerFrame:
       bottleneck === "streaming" ? 0 : pressure < 0.15 ? 3 : pressure < 0.62 ? 1 : 0,
     // Planetary environment budgets affect representation fidelity only.

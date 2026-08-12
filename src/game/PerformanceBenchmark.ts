@@ -126,7 +126,6 @@ export interface PerformanceBenchmarkResult {
   averageRoadLightDensity: number;
   averageBuildingDetail: number;
   averageWindowDetail: number;
-  averageCityClusterDensity: number;
   averageTerrainSse: number;
   averageOsmBuildingSse: number;
   proceduralBuildings: number;
@@ -278,7 +277,6 @@ export function summarizePerformanceBenchmark(
     averageRoadLightDensity: average(budgets.map((budget) => budget.roadLightDensity)),
     averageBuildingDetail: average(budgets.map((budget) => budget.buildingDetail)),
     averageWindowDetail: average(budgets.map((budget) => budget.windowDetail)),
-    averageCityClusterDensity: average(budgets.map((budget) => budget.cityClusterDensity)),
     averageTerrainSse: average(frames.map((frame) => frame.terrainSse)),
     averageOsmBuildingSse: average(frames.map((frame) => frame.osmBuildingSse)),
     proceduralBuildings: Math.round(average(frames.map((frame) => frame.proceduralBuildings))),

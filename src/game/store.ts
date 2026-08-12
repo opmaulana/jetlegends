@@ -579,13 +579,11 @@ export interface DevTelemetry {
     cesiumTilesReady: number;
     cesiumTriangles: number;
     debugMode: string;
-    cityClusters: number;
     lod: {
       localTimeHours: number;
       nightFactor: number;
       regionalEmission: number;
       earthNightWeight: number;
-      cityClusterWeight: number;
       majorRoadGlowWeight: number;
       localRoadGlowWeight: number;
       buildingProxyWeight: number;

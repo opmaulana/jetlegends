@@ -512,8 +512,8 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={telemetry.renderProfile.threeDrawCalls.toString()}
                 />
                 <Row
-                  label="clusters / road lights"
-                  value={`${telemetry.civilization.cityClusters} / ${telemetry.civilization.roadLightInstances}`}
+                  label="road lights"
+                  value={telemetry.civilization.roadLightInstances.toString()}
                 />
                 <Row
                   label="road glow vertices"
@@ -564,8 +564,8 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.buildingFetchMaxMs.toFixed(1)} / ${telemetry.civilization.buildingDecodeMaxMs.toFixed(1)} / ${telemetry.civilization.buildingActivationMaxMs.toFixed(1)} ms`}
                 />
                 <Row
-                  label="earth-night / cluster"
-                  value={`${telemetry.civilization.lod.earthNightWeight.toFixed(2)} / ${telemetry.civilization.lod.cityClusterWeight.toFixed(2)}`}
+                  label="earth-night"
+                  value={telemetry.civilization.lod.earthNightWeight.toFixed(2)}
                 />
                 <Row
                   label="road major / local"

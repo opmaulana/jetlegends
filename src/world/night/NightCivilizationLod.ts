@@ -10,8 +10,6 @@
  * ```
  *   EARTH AT NIGHT      global emission, ~500 m/px, no structure at all
  *          ↓
- *   CITY / DISTRICT     clusters of emission, still no geometry
- *          ↓
  *   ROAD NETWORK        major corridors, then the local street grid
  *          ↓
  *   BUILDING MASS       generated/semantic proxies, then real aggregate
@@ -40,7 +38,7 @@
  *
  * ## Two normalized families, and everything else is additive
  *
- * `earthNight`, `cityCluster`, `buildingProxy` and `buildingAggregate` are four
+ * `earthNight`, `buildingProxy` and `buildingAggregate` are three
  * renderings of *one* quantity: the aggregate light of built mass. Summing them
  * at full strength would paint the same city four times — §11's overexposed
  * city. They are therefore normalized so their total never exceeds one, which
@@ -65,8 +63,6 @@
 export interface NightCivilizationWeights {
   /** NASA Black Marble / Earth at Night imagery. Global tier only. */
   earthNightWeight: number;
-  /** Sprite clusters standing in for districts that have no resolvable geometry. */
-  cityClusterWeight: number;
   /** Motorway/trunk/primary corridor glow — the first structure to appear. */
   majorRoadGlowWeight: number;
   /** The local street grid, once individual carriageways resolve. */
@@ -201,22 +197,19 @@ export function nightCivilizationLod(
   const earthNightWeight = Math.pow(smoothstep(mpp, 50, 250), 0.6);
   const localMassShare = 1 - earthNightWeight;
 
-  // Keep all three semantic mass representations materially present through
-  // the 20→8 m/px cruise band. These factors shape their shares; the
+  // Keep both semantic mass representations materially present through the
+  // 20→8 m/px cruise band. These factors shape their shares; the
   // normalized family still represents one city only.
-  const cityClusterRaw = band(mpp, 400, 120, 20, 3) * 0.8;
-  const buildingProxyRaw = band(mpp, 200, 70, 25, 2) * 0.9;
+  const buildingProxyRaw = band(mpp, 400, 90, 25, 2) * 0.9;
   // No low-end fade. Aggregate emission is what a building *is* at night;
   // floors and windows are structure drawn inside it, not a replacement for
   // it. Fading it out beneath ~8 m/px is what used to make the city dim
   // between "too close for massing" and "close enough for panes".
   const buildingAggregateRaw = band(mpp, 120, 30, 0, 0) * 1.8;
-  const localMassRaw = [cityClusterRaw, buildingProxyRaw, buildingAggregateRaw] as const;
-  const localMassTotal = localMassRaw.reduce((sum, value) => sum + value, 0);
-  const [cityClusterWeight, buildingProxyWeight, buildingAggregateWeight] =
-    localMassTotal > 0
-      ? localMassRaw.map((value) => (value / localMassTotal) * localMassShare)
-      : [0, 0, 0];
+  const localMassRaw = [buildingProxyRaw, buildingAggregateRaw] as const;
+  const [buildingProxyWeight, buildingAggregateWeight] = shareFamily(localMassRaw).map(
+    (value) => value * localMassShare
+  );
 
   // ── Road family ───────────────────────────────────────────────────────────
   // Major corridors begin as a hint from world scale — the interstate spine is
@@ -235,7 +228,6 @@ export function nightCivilizationLod(
   const streetLampRaw = logRamp(mpp, 1.5, 35);
   return {
     earthNightWeight,
-    cityClusterWeight,
     majorRoadGlowWeight,
     localRoadGlowWeight,
     buildingProxyWeight,
@@ -256,7 +248,7 @@ export function nightCivilizationLod(
  *
  * Deliberately *not* equal. A representation's coefficient rises as it gets
  * more local, because that is the physical claim being made: a resolved lit
- * facade genuinely puts more light on the screen than the cluster sprite that
+ * facade genuinely puts more light on the screen than the proxy that
  * approximated it, and §10 says that increase is wanted. What is forbidden is
  * the reverse — a handoff that costs the player light.
  *
@@ -268,7 +260,6 @@ export const NIGHT_CIVILIZATION_ENERGY_COEFFICIENTS: Readonly<
   Record<keyof NightCivilizationWeights, number>
 > = {
   earthNightWeight: 0.55,
-  cityClusterWeight: 0.7,
   majorRoadGlowWeight: 0.55,
   localRoadGlowWeight: 0.65,
   buildingProxyWeight: 0.75,

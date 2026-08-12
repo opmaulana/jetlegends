@@ -2,7 +2,6 @@ import type { Cesium3DTileset, Viewer } from "cesium";
 import { ProceduralBuildingRenderer } from "./buildings/ProceduralBuildingRenderer";
 import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
 import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
-import { CesiumCityLightClusterLayer } from "./CesiumCityLightClusterLayer";
 import {
   assertCompatibleManifest,
   semanticTileKey,
@@ -128,7 +127,6 @@ export interface SemanticCivilizationTelemetry {
   cesiumTilesReady: number;
   cesiumTriangles: number;
   debugMode: CivilizationDebugMode;
-  cityClusters: number;
   lod: ReturnType<NightLightingSystem["update"]>;
   characterCells: number;
   hydroRiverTiles: number;
@@ -142,14 +140,12 @@ export interface CivilizationFrameProfile {
   total: number;
   residency: number;
   admission: number;
-  clusters: number;
   generated: number;
   representationScan: number;
   representationApply: number;
   roadRenderer: number;
   buildingBudget: number;
   buildingNight: number;
-  clustersPremium: number;
   visibility: number;
   renderers: number;
 }
@@ -298,14 +294,12 @@ export const CIVILIZATION_DEBUG_MODES = [
   "metric-roads",
   "procedural-roads",
   "building-footprints",
-  "settlement-field",
   "building-massing",
   "building-structural",
   "building-full",
   "premium-only",
   "procedural-only",
   "fallback-only",
-  "clusters-only",
   "building-proxy-only",
   "aggregate-only",
   "floors-only",
@@ -326,8 +320,6 @@ export type CivilizationDebugMode = (typeof CIVILIZATION_DEBUG_MODES)[number];
  * inspected at any hour without flying to the terminator.
  */
 const ISOLATED_LIGHTING_MODES: readonly CivilizationDebugMode[] = [
-  "settlement-field",
-  "clusters-only",
   "building-proxy-only",
   "aggregate-only",
   "floors-only",
@@ -359,7 +351,6 @@ export class SemanticCivilizationSystem {
   private readonly regionalEvidence: RegionalEvidenceStreamer;
   private readonly roadRenderer: ProceduralRoadRenderer;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
-  private readonly clusters: CesiumCityLightClusterLayer;
   private readonly night = new NightLightingSystem();
   private readonly osmNight?: OsmBuildingsNightShader;
   private readonly osmCoverage?: OsmBuildingCoverageIndex;
@@ -387,8 +378,7 @@ export class SemanticCivilizationSystem {
   private generatedRefreshDirty = false;
   private readonly buildingSpatialIndex = new Map<string, SemanticBuilding[]>();
   private buildingSpatialIndexDirty = true;
-  private clustersDirty = false;
-  private lastClusterMutationMs = 0;
+  private lastBuildingMutationMs = 0;
   private debugMode: CivilizationDebugMode = "final";
   private streamLatitude = Number.NaN;
   private streamLongitude = Number.NaN;
@@ -399,14 +389,12 @@ export class SemanticCivilizationSystem {
     total: 0,
     residency: 0,
     admission: 0,
-    clusters: 0,
     generated: 0,
     representationScan: 0,
     representationApply: 0,
     roadRenderer: 0,
     buildingBudget: 0,
     buildingNight: 0,
-    clustersPremium: 0,
     visibility: 0,
     renderers: 0
   };
@@ -487,7 +475,6 @@ export class SemanticCivilizationSystem {
     this.attributions.addManifest(manifest);
     this.roadRenderer = new ProceduralRoadRenderer(viewer);
     this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
-    this.clusters = new CesiumCityLightClusterLayer(viewer);
     if (osmBuildings) this.osmCoverage = new OsmBuildingCoverageIndex(osmBuildings);
     this.roads = new RoadGraphStreamer(
       manifest,
@@ -539,8 +526,7 @@ export class SemanticCivilizationSystem {
           jobs.map((job) => job.key)
         );
         this.buildingAdmissionQueue.push(...jobs);
-        this.clustersDirty = true;
-        this.lastClusterMutationMs = performance.now();
+        this.lastBuildingMutationMs = performance.now();
         this.buildingSpatialIndexDirty = true;
         this.scheduleGeneratedRefresh();
       },
@@ -566,8 +552,7 @@ export class SemanticCivilizationSystem {
           }
           for (const part of feature.parts) this.representationResolver.forget(part.id);
         }
-        this.clustersDirty = true;
-        this.lastClusterMutationMs = performance.now();
+        this.lastBuildingMutationMs = performance.now();
         this.buildingSpatialIndexDirty = true;
         this.scheduleGeneratedRefresh();
       },
@@ -665,23 +650,11 @@ export class SemanticCivilizationSystem {
       );
     }
     if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
-    // Cluster generation is global over the active BuildingGraph. Rebuilding it
-    // once for every arriving tile caused repeated remove/add storms during a
-    // city teleport. Coalesce the burst after the staged admissions settle.
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    if (this.clustersDirty && nowMs - this.lastClusterMutationMs >= 250) {
-      this.clusters.setBuildings([
-        ...this.buildings.graph.values(),
-        ...[...this.generatedBuildings.values()].flat()
-      ]);
-      this.clustersDirty = false;
-    }
-    if (this.profilingEnabled) profile.clusters = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (
       this.generatedRefreshDirty &&
       this.buildingAdmissionQueue.length === 0 &&
-      nowMs - this.lastClusterMutationMs >= 300
+      nowMs - this.lastBuildingMutationMs >= 300
     ) {
       if (this.buildingSpatialIndexDirty) this.rebuildBuildingSpatialIndex();
       this.generatedRefreshQueue = [...this.roadFeatures.keys()];
@@ -744,7 +717,6 @@ export class SemanticCivilizationSystem {
     const renderState: typeof state = {
       ...state,
       nightFactor: isolatedLighting ? 1 : state.nightFactor,
-      cityClusterWeight: isolate("cityClusterWeight", "clusters-only", "settlement-field"),
       majorRoadGlowWeight: isolate("majorRoadGlowWeight", "road-lights-only", "road-glow-only"),
       localRoadGlowWeight: isolate("localRoadGlowWeight", "road-lights-only", "road-glow-only"),
       buildingProxyWeight: isolate("buildingProxyWeight", "building-proxy-only"),
@@ -795,13 +767,7 @@ export class SemanticCivilizationSystem {
       windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
     });
     if (this.profilingEnabled) profile.buildingNight = performance.now() - stageStartedAt;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    this.clusters.update({
-      ...renderState,
-      cityClusterWeight: renderState.cityClusterWeight * (budget?.cityClusterDensity ?? 1)
-    });
     this.osmNight?.update(renderState);
-    if (this.profilingEnabled) profile.clustersPremium = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
 
     const roadsVisible = [
@@ -864,9 +830,6 @@ export class SemanticCivilizationSystem {
       full:
         proceduralVisible && !["building-massing", "building-structural"].includes(this.debugMode)
     });
-    this.clusters.setVisible(
-      ["final", "clusters-only", "settlement-field"].includes(this.debugMode)
-    );
     if (this.osmBuildings) this.osmBuildings.show = premiumVisible;
     if (this.profilingEnabled) {
       profile.visibility = performance.now() - stageStartedAt;
@@ -999,7 +962,6 @@ export class SemanticCivilizationSystem {
       cesiumTilesReady: premium.numberOfTilesWithContentReady ?? 0,
       cesiumTriangles: premium.numberOfTrianglesSelected ?? 0,
       debugMode: this.debugMode,
-      cityClusters: this.clusters.clusterCount,
       lod: this.night.state,
       characterCells: this.regionalCharacter.residentSampleCount,
       hydroRiverTiles: this.hydrology.stats.hydroRivers?.loaded ?? 0,
@@ -1019,7 +981,6 @@ export class SemanticCivilizationSystem {
     this.regionalEvidence.destroy();
     this.roadRenderer.destroy();
     this.buildingRenderer.destroy();
-    this.clusters.destroy();
     this.osmNight?.destroy();
     this.osmCoverage?.destroy();
     this.representationResolver.clear();
@@ -1101,10 +1062,7 @@ export class SemanticCivilizationSystem {
       { buildings: generated, parts: [] },
       false
     );
-    if (this.generatedRefreshQueue.length === 0) {
-      this.clustersDirty = true;
-      this.lastClusterMutationMs = performance.now();
-    }
+    if (this.generatedRefreshQueue.length === 0) this.lastBuildingMutationMs = performance.now();
   }
 
   private rebuildBuildingSpatialIndex(): void {
