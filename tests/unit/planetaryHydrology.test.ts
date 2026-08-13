@@ -18,7 +18,7 @@ function sample(source: WaterStateSample["source"], wet: boolean): WaterStateSam
 }
 
 describe("planetary water authority", () => {
-  it("applies semantic > JRC > DEM > Cesium-mask precedence", () => {
+  it("keeps JRC optional below semantic and above fallback terrain", () => {
     const field = new WaterStateField();
     field.setSampler("cesium-mask", () => sample("cesium-mask", true));
     field.setSampler("dem", () => sample("dem", false));
@@ -72,9 +72,49 @@ describe("planetary water authority", () => {
       }]
     });
     expect(graph.reachCount).toBe(2);
+    expect(graph.downstreamOf("reach-a")?.id).toBe("reach-b");
+    expect(graph.upstreamOf("reach-b").map((reach) => reach.id)).toEqual(["reach-a"]);
     expect(graph.nearest(-0.004, 0.004, 100)?.reach.id).toBe("reach-b");
     graph.remove({ z: 8, x: 127, y: 127 });
     expect(graph.reachCount).toBe(1);
     expect(graph.nearest(-0.004, 0.004, 100)?.reach.fromNodeId).toBe("boundary");
+  });
+
+  it("preserves semantic river geometry while enriching it with HydroRIVERS flow", () => {
+    const graph = new HydroGraph();
+    graph.install({
+      address: { z: 8, x: 75, y: 96 },
+      source: "HydroRIVERS",
+      generatedAt: "2026-08-13T00:00:00Z",
+      nodes: [
+        { id: "up", latitude: 40.71, longitude: -74.01 },
+        { id: "down", latitude: 40.7, longitude: -74 }
+      ],
+      reaches: [{
+        id: "hydrorivers:9",
+        fromNodeId: "up",
+        toNodeId: "down",
+        streamOrder: 7,
+        dischargeCubicMetersPerSecond: 900,
+        coordinates: [
+          { latitude: 40.71, longitude: -74.01 },
+          { latitude: 40.7, longitude: -74 }
+        ]
+      }]
+    });
+    const field = new WaterStateField(graph);
+    field.setSampler("semantic", () => ({
+      ...sample("semantic", true),
+      kind: "river",
+      widthMeters: 0,
+      waterIdentity: "overture:water:river-9"
+    }));
+    expect(field.sampleAt(40.705, -74.005)).toMatchObject({
+      source: "semantic",
+      waterIdentity: "overture:water:river-9",
+      riverReachId: "hydrorivers:9",
+      riverOrder: 7,
+      dischargeCubicMetersPerSecond: 900
+    });
   });
 });

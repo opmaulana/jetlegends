@@ -2,7 +2,7 @@
 /* eslint-env node */
 /* global console, process */
 import { execFile } from "node:child_process";
-import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,9 @@ const outputRoot = resolve(
   process.env.HYDRO_OUTPUT_ROOT ?? process.argv[3] ?? "public/data/hydrology"
 );
 const zoom = Number(process.env.HYDRO_TILE_ZOOM ?? 8);
+const release = process.env.HYDRO_RELEASE ?? "external-hydro-v1";
+const importStartedAt = Date.now();
+const bounds = parseBounds(process.env.HYDRO_BOUNDS);
 if (!process.env.HYDRORIVERS_SOURCE && !process.argv[2]) {
   throw new Error("Set HYDRORIVERS_SOURCE or pass a source file/directory.");
 }
@@ -34,8 +37,34 @@ async function filesBelow(path) {
 async function expandedSource(path) {
   if (extname(path).toLowerCase() !== ".zip") return path;
   const temporary = await mkdtemp(join(tmpdir(), "jl-hydrorivers-archive-"));
-  await execFileAsync("unzip", ["-q", path, "-d", temporary]);
+  await execFileAsync("unzip", ["-q", path, "*.shp", "*.dbf", "-d", temporary]);
   return temporary;
+}
+
+function parseBounds(raw) {
+  if (!raw) return undefined;
+  const values = raw.split(",").map(Number);
+  if (values.length !== 4 || !values.every(Number.isFinite)) {
+    throw new Error("HYDRO_BOUNDS must be west,south,east,north.");
+  }
+  const [west, south, east, north] = values;
+  if (west >= east || south >= north) throw new Error("HYDRO_BOUNDS is not ordered.");
+  return { west, south, east, north };
+}
+
+function lineIntersectsBounds(line) {
+  if (!bounds) return true;
+  let west = Infinity;
+  let east = -Infinity;
+  let south = Infinity;
+  let north = -Infinity;
+  for (const [longitude, latitude] of line) {
+    west = Math.min(west, longitude);
+    east = Math.max(east, longitude);
+    south = Math.min(south, latitude);
+    north = Math.max(north, latitude);
+  }
+  return west <= bounds.east && east >= bounds.west && south <= bounds.north && north >= bounds.south;
 }
 
 function featureArray(value) {
@@ -94,6 +123,10 @@ const fields = {
   distanceToOutlet: pickField(["DIST_DN_KM", "dist_dn_km"]),
   distanceToHeadwater: pickField(["DIST_UP_KM", "dist_up_km"]),
   mainRiver: pickField(["MAIN_RIV", "main_riv"]),
+  length: pickField(["LENGTH_KM", "length_km"]),
+  endorheic: pickField(["ENDORHEIC", "endorheic"]),
+  flowOrder: pickField(["ORD_FLOW", "ord_flow"]),
+  classOrder: pickField(["ORD_CLAS", "ord_clas"]),
   width: pickField(["WIDTH_M", "width_m"])
 };
 if (!fields.id) {
@@ -161,6 +194,8 @@ function spool(key, record) {
 }
 let reachCount = 0;
 let featureCount = 0;
+let selectedFeatureCount = 0;
+let peakRssBytes = process.memoryUsage().rss;
 for (const candidate of candidates)
   for await (const feature of readFeatures(candidate)) {
     if (feature?.geometry?.type !== "LineString" && feature?.geometry?.type !== "MultiLineString")
@@ -170,11 +205,14 @@ for (const candidate of candidates)
       feature.geometry.type === "LineString"
         ? [feature.geometry.coordinates]
         : feature.geometry.coordinates;
+    let selected = false;
     for (let part = 0; part < lines.length; part += 1) {
       const line = lines[part].filter(
         (point) => Number.isFinite(point?.[0]) && Number.isFinite(point?.[1])
       );
       if (line.length < 2) continue;
+      if (!lineIntersectsBounds(line)) continue;
+      selected = true;
       const rawId = String(feature.properties[fields.id]);
       const rawDownstreamId =
         fields.downstream && feature.properties[fields.downstream] != null
@@ -224,10 +262,23 @@ for (const candidate of candidates)
         ...(feature.properties[fields.mainRiver] != null
           ? { mainRiverId: String(feature.properties[fields.mainRiver]) }
           : {}),
+        ...(finite(feature.properties[fields.length]) != null
+          ? { lengthKilometers: finite(feature.properties[fields.length]) }
+          : {}),
+        ...(finite(feature.properties[fields.endorheic]) != null
+          ? { endorheic: finite(feature.properties[fields.endorheic]) === 1 }
+          : {}),
+        ...(finite(feature.properties[fields.flowOrder]) != null
+          ? { flowOrder: finite(feature.properties[fields.flowOrder]) }
+          : {}),
+        ...(finite(feature.properties[fields.classOrder]) != null
+          ? { classOrder: finite(feature.properties[fields.classOrder]) }
+          : {}),
         ...(finite(feature.properties[fields.width]) != null
           ? { widthMeters: finite(feature.properties[fields.width]) }
           : {}),
-        sourceRecordId: rawId
+        sourceRecordId: rawId,
+        sourceConfidence: 1
       };
       const keys = tileKeysForLine(line);
       for (const key of keys)
@@ -240,6 +291,11 @@ for (const candidate of candidates)
         });
       reachCount += 1;
       if (bufferedRecords >= 20_000) await flushBuffers();
+    }
+    if (selected) selectedFeatureCount += 1;
+    if (featureCount % 100_000 === 0) {
+      peakRssBytes = Math.max(peakRssBytes, process.memoryUsage().rss);
+      console.error(`HydroRIVERS streamed ${featureCount.toLocaleString()} records; selected ${selectedFeatureCount.toLocaleString()}.`);
     }
   }
 await flushBuffers();
@@ -263,7 +319,7 @@ for (const key of tileKeys) {
       tileFormatVersion: 1,
       kind: "hydroRivers",
       address,
-      overtureRelease: "external-hydrorivers",
+      overtureRelease: release,
       generatedAt,
       features: [
         {
@@ -283,14 +339,20 @@ await writeFile(
   `${JSON.stringify(
     {
       sourceRoot,
+      sourceBytes: (await stat(sourceRoot)).size,
       sourceFiles: candidates,
       generatedAt,
       observedFields,
       resolvedFields: fields,
       featureCount,
+      selectedFeatureCount,
       reachCount,
       tileCount: tileKeys.size,
       tileZoom: zoom,
+      release,
+      bounds: bounds ? [bounds.west, bounds.south, bounds.east, bounds.north] : null,
+      importSeconds: (Date.now() - importStartedAt) / 1_000,
+      peakRssBytes,
       attribution: "HydroRIVERS / HydroSHEDS"
     },
     null,
@@ -301,7 +363,11 @@ console.log(
   JSON.stringify({
     outputRoot,
     reachCount,
+    featureCount,
+    selectedFeatureCount,
     tileCount: tileKeys.size,
+    importSeconds: (Date.now() - importStartedAt) / 1_000,
+    peakRssBytes,
     observedFields,
     resolvedFields: fields
   })

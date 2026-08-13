@@ -59,6 +59,12 @@ export const TELEPORT_PRESETS: TeleportPreset[] = [
     coord: { latitude: -3.1, longitude: -60.0, altitude: 1500 }
   },
   {
+    id: "mississippi",
+    name: "Lower Mississippi River (Louisiana)",
+    description: "Production HydroRIVERS and HydroLAKES acceptance corridor",
+    coord: { latitude: 30.45, longitude: -91.19, altitude: 1_500 }
+  },
+  {
     id: "tokyo",
     name: "Central Tokyo (Japan)",
     description: "Dense low/mid-rise semantic stress region",

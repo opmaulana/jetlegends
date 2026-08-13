@@ -77,7 +77,7 @@ export class WaterStateField {
       longitude,
       selected?.widthMeters ? Math.max(80, selected.widthMeters * 1.5) : 500
     );
-    if (reach && (!selected || SOURCE_PRIORITY[selected.source] <= SOURCE_PRIORITY.semantic)) {
+    if (reach) {
       const width =
         reach.reach.widthMeters ??
         widthFromDischarge(reach.reach.dischargeCubicMetersPerSecond, reach.reach.streamOrder);
@@ -101,7 +101,25 @@ export class WaterStateField {
         dischargeCubicMetersPerSecond: reach.reach.dischargeCubicMetersPerSecond,
         saltFreshContext: "fresh"
       };
-      if (graphSample.wet || !selected) selected = graphSample;
+      // Overture owns precise local extent. When it describes the same river,
+      // enrich that geometry with HydroRIVERS topology/flow without replacing
+      // its identity or provenance. HydroLAKES likewise remains authoritative.
+      if (selected?.source === "semantic" && selected.kind === "river") {
+        selected = {
+          ...selected,
+          widthMeters: selected.widthMeters || width,
+          flowDirectionRadians: reach.flowDirectionRadians,
+          flowSpeedMetersPerSecond: graphSample.flowSpeedMetersPerSecond,
+          riverReachId: reach.reach.id,
+          riverOrder: reach.reach.streamOrder,
+          dischargeCubicMetersPerSecond: reach.reach.dischargeCubicMetersPerSecond
+        };
+      } else if (
+        (!selected || SOURCE_PRIORITY[selected.source] < SOURCE_PRIORITY.hydrorivers) &&
+        (graphSample.wet || !selected)
+      ) {
+        selected = graphSample;
+      }
     }
 
     return selected ?? drySample();

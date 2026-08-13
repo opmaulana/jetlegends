@@ -392,6 +392,10 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.hydroRiverTiles} tiles · ${telemetry.civilization.hydroRiverReaches} reaches / ${telemetry.civilization.hydroLakeTiles} tiles · ${telemetry.civilization.hydroLakes} lakes`}
                 />
                 <Row
+                  label="hydro visible / batches"
+                  value={`${telemetry.civilization.hydroRenderedReaches} reaches / ${telemetry.civilization.hydroRenderedLakePolygons} lake polys · ${telemetry.civilization.hydroRiverBatches + telemetry.civilization.hydroLakeBatches} batches`}
+                />
+                <Row
                   label="semantic stream camera"
                   value={`${telemetry.civilization.streamLatitude.toFixed(5)} ${telemetry.civilization.streamLongitude.toFixed(5)}`}
                 />

@@ -92,6 +92,25 @@ describe("semantic world contract", () => {
     streamer.destroy();
   });
 
+  it("treats a present empty index as authoritative instead of probing missing layers", () => {
+    let requests = 0;
+    const streamer = new SemanticTileStreamer<{ id: string }>({
+      kind: "roads",
+      endpoint: { template: "/roads/{z}/{x}/{y}.json", format: "json" },
+      overtureRelease: "external-hydrology-v1",
+      availableLevels: [8],
+      indexedAddresses: [],
+      fetchImpl: async () => {
+        requests += 1;
+        return new Response(null, { status: 404 });
+      }
+    });
+    streamer.update([{ latitude: 35, longitude: -90, radiusMeters: 220_000 }], 20);
+    expect(requests).toBe(0);
+    expect(streamer.stats.expectedTiles).toBe(0);
+    streamer.destroy();
+  });
+
   it("substitutes URL-encoded manifest template tokens", () => {
     expect(
       semanticTileUrl(

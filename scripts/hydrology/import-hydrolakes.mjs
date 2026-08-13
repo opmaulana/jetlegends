@@ -2,7 +2,7 @@
 /* eslint-env node */
 /* global console, process */
 import { execFile } from "node:child_process";
-import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,9 @@ const outputRoot = resolve(
   process.env.HYDRO_OUTPUT_ROOT ?? process.argv[3] ?? "public/data/hydrology"
 );
 const zoom = Number(process.env.HYDRO_TILE_ZOOM ?? 8);
+const release = process.env.HYDRO_RELEASE ?? "external-hydro-v1";
+const importStartedAt = Date.now();
+const bounds = parseBounds(process.env.HYDRO_BOUNDS);
 if (!process.env.HYDROLAKES_SOURCE && !process.argv[2]) {
   throw new Error("Set HYDROLAKES_SOURCE or pass a source ZIP/file/directory.");
 }
@@ -34,8 +37,19 @@ async function filesBelow(path) {
 async function expandedSource(path) {
   if (extname(path).toLowerCase() !== ".zip") return path;
   const temporary = await mkdtemp(join(tmpdir(), "jl-hydrolakes-archive-"));
-  await execFileAsync("unzip", ["-q", path, "-d", temporary]);
+  await execFileAsync("unzip", ["-q", path, "*.shp", "*.dbf", "-d", temporary]);
   return temporary;
+}
+
+function parseBounds(raw) {
+  if (!raw) return undefined;
+  const values = raw.split(",").map(Number);
+  if (values.length !== 4 || !values.every(Number.isFinite)) {
+    throw new Error("HYDRO_BOUNDS must be west,south,east,north.");
+  }
+  const [west, south, east, north] = values;
+  if (west >= east || south >= north) throw new Error("HYDRO_BOUNDS is not ordered.");
+  return { west, south, east, north };
 }
 
 function featureArray(value) {
@@ -91,8 +105,15 @@ const fields = {
   volume: pickField(["Vol_total", "VOL_TOTAL", "vol_total"]),
   shoreline: pickField(["Shore_len", "SHORE_LEN", "shore_len"]),
   lakeType: pickField(["Lake_type", "LAKE_TYPE", "lake_type"]),
-  basin: pickField(["Grand_id", "GRAND_ID", "grand_id", "BASIN_ID", "basin_id"]),
-  discharge: pickField(["Dis_avg", "DIS_AVG", "dis_avg"])
+  grandDatabaseId: pickField(["Grand_id", "GRAND_ID", "grand_id"]),
+  discharge: pickField(["Dis_avg", "DIS_AVG", "dis_avg"]),
+  residenceTime: pickField(["Res_time", "RES_TIME", "res_time"]),
+  watershedArea: pickField(["Wshd_area", "WSHD_AREA", "wshd_area"]),
+  pourLongitude: pickField(["Pour_long", "POUR_LONG", "pour_long"]),
+  pourLatitude: pickField(["Pour_lat", "POUR_LAT", "pour_lat"]),
+  country: pickField(["Country", "COUNTRY", "country"]),
+  continent: pickField(["Continent", "CONTINENT", "continent"]),
+  polygonSource: pickField(["Poly_src", "POLY_SRC", "poly_src"])
 };
 if (!fields.id)
   throw new Error(`Could not identify HydroLAKES id. Observed: ${observedFields.join(", ")}`);
@@ -160,11 +181,26 @@ function spool(key, lake) {
 
 let featureCount = 0;
 let lakeCount = 0;
+let selectedFeatureCount = 0;
+let peakRssBytes = process.memoryUsage().rss;
 for (const candidate of candidates)
   for await (const feature of readFeatures(candidate)) {
     featureCount += 1;
     const polygons = polygonsOf(feature.geometry);
     if (!polygons.length) continue;
+    const points = polygons.flatMap((polygon) => polygon.outer);
+    const west = Math.min(...points.map((point) => point.longitude));
+    const east = Math.max(...points.map((point) => point.longitude));
+    const south = Math.min(...points.map((point) => point.latitude));
+    const north = Math.max(...points.map((point) => point.latitude));
+    if (bounds && (west > bounds.east || east < bounds.west || south > bounds.north || north < bounds.south)) {
+      if (featureCount % 100_000 === 0) {
+        peakRssBytes = Math.max(peakRssBytes, process.memoryUsage().rss);
+        console.error(`HydroLAKES streamed ${featureCount.toLocaleString()} records; selected ${selectedFeatureCount.toLocaleString()}.`);
+      }
+      continue;
+    }
+    selectedFeatureCount += 1;
     const properties = feature.properties ?? {};
     const rawId = String(properties[fields.id]);
     const typeCode = finite(properties[fields.lakeType]);
@@ -190,19 +226,26 @@ for (const candidate of candidates)
       ...(typeCode != null
         ? { lakeTypeCode: typeCode, ...(typeCode === 2 ? { reservoir: true } : {}) }
         : {}),
-      ...(finite(properties[fields.basin]) != null
-        ? { basinId: finite(properties[fields.basin]) }
+      ...(finite(properties[fields.grandDatabaseId]) != null
+        ? { grandDatabaseId: finite(properties[fields.grandDatabaseId]) }
         : {}),
       ...(finite(properties[fields.discharge]) != null
         ? { averageDischargeCubicMetersPerSecond: finite(properties[fields.discharge]) }
         : {}),
+      ...(finite(properties[fields.residenceTime]) != null
+        ? { residenceTimeDays: finite(properties[fields.residenceTime]) }
+        : {}),
+      ...(finite(properties[fields.watershedArea]) != null
+        ? { watershedAreaSquareKilometers: finite(properties[fields.watershedArea]) }
+        : {}),
+      ...(finite(properties[fields.pourLongitude]) != null && finite(properties[fields.pourLatitude]) != null
+        ? { pourPoint: { longitude: finite(properties[fields.pourLongitude]), latitude: finite(properties[fields.pourLatitude]) } }
+        : {}),
+      ...(properties[fields.country] ? { country: String(properties[fields.country]).trim() } : {}),
+      ...(properties[fields.continent] ? { continent: String(properties[fields.continent]).trim() } : {}),
+      ...(properties[fields.polygonSource] ? { polygonSource: String(properties[fields.polygonSource]).trim() } : {}),
       sourceRecordId: rawId
     };
-    const points = polygons.flatMap((polygon) => polygon.outer);
-    const west = Math.min(...points.map((point) => point.longitude));
-    const east = Math.max(...points.map((point) => point.longitude));
-    const south = Math.min(...points.map((point) => point.latitude));
-    const north = Math.max(...points.map((point) => point.latitude));
     const nw = tileAt(north, west);
     const se = tileAt(south, east);
     for (let x = nw.x; x <= se.x; x += 1)
@@ -211,6 +254,10 @@ for (const candidate of candidates)
       }
     lakeCount += 1;
     if (bufferedRecords >= 5_000) await flushBuffers();
+    if (featureCount % 100_000 === 0) {
+      peakRssBytes = Math.max(peakRssBytes, process.memoryUsage().rss);
+      console.error(`HydroLAKES streamed ${featureCount.toLocaleString()} records; selected ${selectedFeatureCount.toLocaleString()}.`);
+    }
   }
 await flushBuffers();
 if (!lakeCount) throw new Error("The discovered source contains no polygon lakes.");
@@ -232,7 +279,7 @@ for (const key of tileKeys) {
       tileFormatVersion: 1,
       kind: "hydroLakes",
       address,
-      overtureRelease: "external-hydrolakes",
+      overtureRelease: release,
       generatedAt,
       features: [{ address, lakes, source: "HydroLAKES", generatedAt }]
     })}\n`
@@ -245,14 +292,20 @@ await writeFile(
   `${JSON.stringify(
     {
       sourceRoot,
+      sourceBytes: (await stat(sourceRoot)).size,
       sourceFiles: candidates,
       generatedAt,
       observedFields,
       resolvedFields: fields,
       featureCount,
+      selectedFeatureCount,
       lakeCount,
       tileCount: tileKeys.size,
       tileZoom: zoom,
+      release,
+      bounds: bounds ? [bounds.west, bounds.south, bounds.east, bounds.north] : null,
+      importSeconds: (Date.now() - importStartedAt) / 1_000,
+      peakRssBytes,
       attribution: "HydroLAKES / HydroSHEDS"
     },
     null,
@@ -263,7 +316,11 @@ console.log(
   JSON.stringify({
     outputRoot,
     lakeCount,
+    featureCount,
+    selectedFeatureCount,
     tileCount: tileKeys.size,
+    importSeconds: (Date.now() - importStartedAt) / 1_000,
+    peakRssBytes,
     observedFields,
     resolvedFields: fields
   })

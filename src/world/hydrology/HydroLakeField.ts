@@ -21,7 +21,14 @@ export interface HydroLake {
   lakeTypeCode?: number;
   averageDischargeCubicMetersPerSecond?: number;
   reservoir?: boolean;
-  basinId?: number;
+  /** Identifier in the independent Global Reservoir and Dam (GRanD) database. */
+  grandDatabaseId?: number;
+  residenceTimeDays?: number;
+  watershedAreaSquareKilometers?: number;
+  pourPoint?: { latitude: number; longitude: number };
+  country?: string;
+  continent?: string;
+  polygonSource?: string;
   sourceRecordId: string;
 }
 

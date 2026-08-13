@@ -1,0 +1,56 @@
+{
+  "capturedAt": "2026-08-13T12:15:00.000Z",
+  "scene": {
+    "name": "Lower Mississippi production hydro",
+    "latitude": 30.45,
+    "longitude": -91.19,
+    "altitudeMeters": 1500,
+    "quality": "ultra",
+    "targetFps": 60,
+    "forcedGovernorPressure": 1
+  },
+  "productionData": {
+    "hydroRivers": {
+      "archiveRecordsStreamed": 8477883,
+      "regionalReaches": 35185,
+      "tiles": 43,
+      "importSeconds": 152.066,
+      "peakRssBytes": 193232896
+    },
+    "hydroLakes": {
+      "archiveRecordsStreamed": 1427688,
+      "regionalLakes": 4912,
+      "tiles": 44,
+      "importSeconds": 84.49,
+      "peakRssBytes": 229785600
+    },
+    "browserResident": {
+      "riverTiles": 10,
+      "riverReaches": 910,
+      "lakeTiles": 10,
+      "lakes": 48,
+      "riverBatches": 3,
+      "lakeBatches": 3
+    }
+  },
+  "performance": {
+    "sampleFrames": 630,
+    "medianFps": 65.7894736842,
+    "averageFps": 78.6703462744,
+    "onePercentLowFps": 56.1797752809,
+    "pointOnePercentLowFps": 40.3225806452,
+    "p50FrameMs": 15.2,
+    "p95FrameMs": 17.4,
+    "p99FrameMs": 17.8,
+    "maxFrameMs": 25,
+    "longFrames": 0,
+    "cpuP95Ms": 5.6,
+    "cesiumGpuP95Ms": 10.9957033643,
+    "threeGpuP95Ms": 9.7621984114,
+    "drawCalls": 449,
+    "triangles": 274193,
+    "maximumStreamingQueue": 0,
+    "averageResolutionScale": 0.6,
+    "unsustainable": false
+  }
+}

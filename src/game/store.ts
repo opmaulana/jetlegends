@@ -600,6 +600,10 @@ export interface DevTelemetry {
     hydroRiverReaches: number;
     hydroLakeTiles: number;
     hydroLakes: number;
+    hydroRiverBatches: number;
+    hydroRenderedReaches: number;
+    hydroLakeBatches: number;
+    hydroRenderedLakePolygons: number;
     surfaceWaterTiles: number;
   } | null;
 

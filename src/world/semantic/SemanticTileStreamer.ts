@@ -162,7 +162,10 @@ export class SemanticTileStreamer<T> {
     this.lastPrimaryPosition = positions[0];
     this.targetRadiusMeters = Math.max(0, positions[0]?.radiusMeters ?? 0);
     const indexed = this.options.indexedAddresses;
-    if (indexed?.length) {
+    // Presence means the manifest is authoritative even when the exact set is
+    // empty (for example a hydro-only regional pack with no road layer). Only
+    // old manifests that omit the index entirely use legacy address probing.
+    if (indexed) {
       positions.forEach((position, index) => {
         const radiusMeters = Math.max(0, position.radiusMeters ?? 0);
         for (const address of indexed) {
