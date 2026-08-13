@@ -13,7 +13,18 @@ type EvidenceKind = "infrastructure" | "places" | "landUse" | "landCover";
 type EvidenceFeature = SemanticWaterFeature & {
   primaryCategory?: string;
   alternateCategories?: readonly string[];
+  taxonomyCategory?: string;
+  taxonomyHierarchy?: readonly string[];
+  aggregate?: {
+    sourceFeatureCount: number;
+    categoryCounts: Readonly<Record<string, number>>;
+  };
 };
+
+interface WeightedToken {
+  value: string;
+  count: number;
+}
 
 /** Turns streamed Overture evidence into continuous, city-name-free character cells. */
 export class RegionalEvidenceStreamer {
@@ -77,24 +88,42 @@ export class RegionalEvidenceStreamer {
     const landCover = cell.landCover ?? [];
     const places = cell.places ?? [];
     const infrastructure = cell.infrastructure ?? [];
-    const tokens = (features: readonly EvidenceFeature[]) =>
-      features.map((feature) =>
-        [
-          feature.class,
-          feature.subtype,
-          feature.primaryCategory,
-          ...(feature.alternateCategories ?? [])
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase()
-      );
+    const tokens = (features: readonly EvidenceFeature[]): WeightedToken[] =>
+      features.flatMap((feature) => {
+        if (feature.aggregate) {
+          return Object.entries(feature.aggregate.categoryCounts).map(([value, count]) => ({
+            value,
+            count
+          }));
+        }
+        return [
+          {
+            value: [
+              feature.class,
+              feature.subtype,
+              feature.primaryCategory,
+              ...(feature.alternateCategories ?? []),
+              feature.taxonomyCategory,
+              ...(feature.taxonomyHierarchy ?? [])
+            ]
+              .filter(Boolean)
+              .join(" ")
+              .toLowerCase(),
+            count: 1
+          }
+        ];
+      });
     const landUseTokens = tokens(landUse);
     const coverTokens = tokens(landCover);
     const placeTokens = tokens(places);
     const infrastructureTokens = tokens(infrastructure);
-    const fraction = (values: readonly string[], pattern: RegExp) =>
-      values.length ? values.filter((value) => pattern.test(value)).length / values.length : 0;
+    const fraction = (values: readonly WeightedToken[], pattern: RegExp) => {
+      const total = values.reduce((sum, token) => sum + token.count, 0);
+      return total
+        ? values.reduce((sum, token) => sum + (pattern.test(token.value) ? token.count : 0), 0) /
+            total
+        : 0;
+    };
     const industrial = fraction(
       [...landUseTokens, ...infrastructureTokens],
       /industrial|manufactur|warehouse|storage|tank|oil|port|quay/
@@ -103,10 +132,29 @@ export class RegionalEvidenceStreamer {
     const tree = fraction(coverTokens, /tree|forest|wood/);
     const arid = fraction(coverTokens, /desert|barren|sand|rock/);
     const settlement = fraction(placeTokens, /settlement|city|town|village|commercial|port/);
+    const allBuiltTokens = [...landUseTokens, ...placeTokens, ...infrastructureTokens];
+    const score = (pattern: RegExp) => fraction(allBuiltTokens, pattern);
+    const portEvidence = score(/\bport\b|harbou?r|quay|pier|dock|marine terminal|shipyard/);
+    const tankStorageEvidence = score(
+      /tank farm|oil terminal|petroleum storage|storage tank|fuel depot/
+    );
+    const manufacturingEvidence = score(/manufactur|factory|industrial|warehouse|works|plant/);
+    const villageEvidence = fraction(placeTokens, /\bvillage\b|hamlet|rural settlement/);
+    const resortEvidence = score(/resort|ski|aerialway|tourism|hotel|recreation/);
+    const civicEvidence = score(/civic|government|courthouse|town hall|public administration/);
+    const commercialEvidence = score(/commercial|shopping|retail|mall|business/);
+    const airportEvidence = score(/airport|aerodrome|airfield|aviation|terminal/);
+    const parkEvidence = score(/\bpark\b|protected area|recreation ground|garden/);
     const bounds = semanticTileBounds(address);
     const latitude = (bounds.north + bounds.south) * 0.5;
     const longitude = (bounds.east + bounds.west) * 0.5;
-    const evidenceCount = landUse.length + landCover.length + places.length + infrastructure.length;
+    const sourceCount = (features: readonly EvidenceFeature[]) =>
+      features.reduce((sum, feature) => sum + (feature.aggregate?.sourceFeatureCount ?? 1), 0);
+    const evidenceCount =
+      sourceCount(landUse) +
+      sourceCount(landCover) +
+      sourceCount(places) +
+      sourceCount(infrastructure);
     const signals: RegionalCharacterSignals = {
       meanAnnualTemperatureCelsius: 25 - Math.min(1, Math.abs(latitude) / 70) * 25,
       annualPrecipitationMillimeters: 850,
@@ -121,7 +169,16 @@ export class RegionalEvidenceStreamer {
       roadIntersectionDensity: 0,
       distanceToCoastMeters: 100_000,
       distanceToRiverMeters: 25_000,
-      sourceConfidence: Math.min(0.92, evidenceCount / 20)
+      sourceConfidence: Math.min(0.92, evidenceCount / 20),
+      portEvidence,
+      tankStorageEvidence,
+      manufacturingEvidence,
+      villageEvidence,
+      resortEvidence,
+      civicEvidence,
+      commercialEvidence,
+      airportEvidence,
+      parkEvidence
     };
     this.field.install(`overture:${key}`, {
       latitude,

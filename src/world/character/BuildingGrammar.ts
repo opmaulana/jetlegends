@@ -11,6 +11,12 @@ export interface BuildingGrammarSample {
   floodAdaptation: number;
   regionalProfileId: string;
   confidence: number;
+  districtType: RegionalCharacterProfile["primaryDistrict"];
+  industrialModuleProbability: number;
+  tankGroupProbability: number;
+  hangarProbability: number;
+  civicSymmetry: number;
+  resortBalconyProbability: number;
 }
 
 /** Stable semantic-first selection; the profile only fills missing attributes. */
@@ -23,8 +29,8 @@ export function buildingGrammar(
   const material = isRegionalMaterial(building.facadeMaterial)
     ? building.facadeMaterial
     : weightedChoice(profile.materialWeights, unit);
-  const roofShape = building.roof?.shape
-    ?? weightedChoice(profile.roofWeights, fract(unit * 7.137 + 0.23));
+  const roofShape =
+    building.roof?.shape ?? weightedChoice(profile.roofWeights, fract(unit * 7.137 + 0.23));
   return {
     material,
     roofShape,
@@ -34,7 +40,13 @@ export function buildingGrammar(
     signageIntensity: profile.signageIntensity,
     floodAdaptation: profile.floodAdaptation,
     regionalProfileId: profile.id,
-    confidence: Math.max(building.semanticConfidence, profile.confidence * 0.8)
+    confidence: Math.max(building.semanticConfidence, profile.confidence * 0.8),
+    districtType: profile.primaryDistrict,
+    industrialModuleProbability: profile.districtScores.manufacturing,
+    tankGroupProbability: profile.districtScores["tank-storage"],
+    hangarProbability: profile.districtScores.airport,
+    civicSymmetry: profile.districtScores.civic,
+    resortBalconyProbability: profile.districtScores.resort
   };
 }
 
