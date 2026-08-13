@@ -13,10 +13,10 @@ tiles or asynchronous cache providers.
 | Bathymetry       | `BathymetryField`                           | semantic → Cesium World Bathymetry 2426648 → optional GEBCO sampler contract      | 3,800 m estimated abyss                     |
 | Ocean appearance | `OceanAppearanceField`                      | configured Copernicus Marine cache → semantic                                     | broad latitude climatology                  |
 | Waves/currents   | `OceanPhysicsField`                         | configured Copernicus Marine cache → NWP                                          | wind-derived compact spectrum, zero current |
-| Regional style   | `RegionalCharacterField`                    | tiled GHSL/land-use/land-cover/places signals                                     | neutral latitude profile                    |
+| Regional style   | `RegionalCharacterField`                    | Overture infrastructure/places/land-use/land-cover evidence                       | neutral latitude profile                    |
 | Weather          | `WeatherObservationField`                   | surface/Open-Meteo plus configured NWP cache                                      | manual preset                               |
 | Clouds           | `CloudObservationField` + `CloudStateField` | configured satellite analysis cache + weather/NWP                                 | existing weather-driven volume field        |
-| Atmosphere       | `AtmosphericFlowField`                      | configured GFS/ECMWF column cache                                                 | altitude-adjusted surface weather           |
+| Atmosphere       | `AtmosphericFlowField`                      | configured cache → keyless Open-Meteo GFS pressure columns                        | altitude-adjusted surface weather           |
 
 An unavailable source produces no authoritative tile or observation. A fallback always reports its
 own provenance; it is never relabelled as the missing real product.
@@ -80,14 +80,15 @@ Depth changes a bounded shoaling term. `OceanWaveState` converts an observed sig
 period and direction into five deterministic components.
 
 The ring is composited in a dedicated overlay group above Cesium and samples a bounded 64×64
-geographic mask texture. Overture water or an authoritative Cesium ocean sample may mark ocean;
+geographic mask texture. Overture water or an authoritative Cesium terrain water mask may mark ocean;
 unknown samples fail closed. The fragment shader discards land/unknown cells, so the local curved
 surface never uses an unmasked annulus to cover terrain. Mask updates occur only after meaningful
-movement, not per frame.
+movement or a source revision, not per frame.
 
-Cesium World Bathymetry asset `2426648` is sampled asynchronously into a maximum 512-cell cache when
-the ion account can access it. The render/physics field remains synchronous. No claim is made that the
-asset was available during automated unit tests.
+Cesium World Bathymetry asset `2426648` is sampled asynchronously into a maximum 512-cell depth cache
+when the ion account can access it. The same terrain provider warms a bounded 36-tile water-mask cache.
+Both paths deduplicate in-flight requests and invalidate the settled ocean mask only when new evidence
+arrives; render and physics sampling remain synchronous.
 
 Copernicus Marine ocean colour, wave and current data use `VITE_OCEAN_STATE_CACHE_URL`, a
 deployment-owned spatial subset endpoint. Provider credentials and NetCDF decoding stay on the
@@ -103,28 +104,32 @@ density, industrial fraction and distance to rivers/coast. It produces probabili
 roofs, density, glazing, greenery, setbacks, signage and flood adaptation. It contains no city or
 country names.
 
-The Overture extractor and semantic builder now retain bounded `water`, `infrastructure`, `places`,
-`landUse`, and `landCover` themes. `RegionalEvidenceStreamer` converts their categories and geometry
-into city-name-free regional signals. Overture evidence improves the field when present; absent GHSL
-or WorldCover values retain their neutral/fallback provenance.
+The production Overture extractor and semantic builder retain bounded `water`, `infrastructure`,
+`places`, `landUse`, and `landCover` themes from pinned releases. Large character themes are reduced
+offline to per-leaf category histograms; precise water geometry remains intact. Regional extraction
+bounds clamp ownership for large intersecting polygons, preventing irrelevant regional tile fan-out.
+`RegionalEvidenceStreamer` converts the evidence into city-name-free port, tank-storage,
+manufacturing, village, resort, civic, commercial, airport and park signals.
 
 `BuildingGrammar` preserves source facade/roof values and deterministically fills only missing
 attributes. The grammar is part of the stable `BuildingBlueprint`, so identity and personality persist
 through settlement, cluster, massing, structural, full and facade LODs. Actual GHSL/WorldCover/Base/
-Places tiles were not supplied for this workspace; their signal field and manifest contracts are
-implemented, while current checked-in fixtures exercise neutral/explicit sample profiles.
+Real NYC and Rotterdam Overture packs were materialized from release `2026-06-17.0`; the large packs
+remain ignored raw/generated data while compact acceptance evidence is checked in.
 
 ## Weather and clouds
 
-Open-Meteo remains the keyless current-weather fallback with a 15-minute browser cache and a five-
-minute/25 km refresh rule. Optional scientific providers use bounded deployment endpoints:
+Open-Meteo current weather remains keyless with a 15-minute browser cache and a five-minute/25 km
+refresh rule. The atmosphere can also request seven real GFS pressure levels from Open-Meteo's GFS
+endpoint. Both use bounded coordinate-cell caches and in-flight request deduplication. Configured
+deployment caches retain priority:
 
-| Variable                 | Environment setting                | Browser cadence                           |
-| ------------------------ | ---------------------------------- | ----------------------------------------- |
-| GFS column               | `VITE_GFS_NWP_CACHE_URL`           | movement/weather refresh, never per frame |
-| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`         | preferred when configured                 |
-| satellite cloud analysis | `VITE_CLOUD_OBSERVATION_CACHE_URL` | movement/weather refresh                  |
-| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`      | provider product cadence                  |
+| Variable                 | Environment setting                | Browser cadence                      |
+| ------------------------ | ---------------------------------- | ------------------------------------ |
+| GFS column               | `VITE_GFS_NWP_CACHE_URL`           | preferred cache, then Open-Meteo GFS |
+| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`         | preferred when configured            |
+| satellite cloud analysis | `VITE_CLOUD_OBSERVATION_CACHE_URL` | movement/weather refresh             |
+| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`      | provider product cadence             |
 
 `SatelliteProviderRegistry` also declares NASA GIBS GOES-East, GOES-West, Himawari and global VIIRS
 adapters and selects the lowest-latency enabled footprint. The imagery registry does not infer physical
@@ -211,18 +216,16 @@ civilization telemetry adds character cells, river reaches and JRC/river tile co
 
 ## Verified limits of this repository state
 
-The checked-in tests validate contracts, ZIP/fixture tiling, authority precedence, graph seams,
-masked curved ocean, wave determinism, character determinism, observation aging, cloud assimilation,
-terrain flow, thermodynamic contrails, traffic wake injection and encounter decay. The downloaded
-HydroRIVERS and HydroLAKES archives were inspected and their real schemas drive the importers, but a
-multi-gigabyte worldwide generated tile pack is deliberately not committed and was not fully imported
-during this pass. Fixture production runs prove both streaming pipelines; they do not prove global
-visual coverage or a global tile count.
+The checked-in tests validate contracts, full-archive importer behavior, authority precedence, graph
+seams, masked curved ocean, terrain-water-mask sampling, wave determinism, character determinism,
+observation aging, cloud assimilation, terrain flow, thermodynamic contrails, traffic wake injection
+and encounter decay. The full HydroRIVERS and HydroLAKES archives were streamed and a Lower
+Mississippi pack was materialized and runtime-validated. This proves bounded full-archive import plus
+one regional runtime, not worldwide runtime coverage. Real NYC and Rotterdam Overture extractions were
+also materialized.
 
-No live Overture S3 extraction, GHSL/WorldCover pack, Copernicus Marine cache, GFS cache or satellite
-analysis endpoint was configured for this workspace. The runtime contracts and fail-closed fallbacks
-are implemented, but this state does not claim live provider validation, real worldwide regional
-character, real ocean colour/current/waves, or CFD accuracy. The masked local ocean is now composited
-over Cesium, but it remains invisible where neither semantic water nor the Cesium mask supplies
-authoritative ocean evidence. See `docs/PLANETARY_WORLD_PHASE_4_1_RESULTS.md` for measured performance
-and the remaining acceptance gaps.
+Cesium bathymetry and Open-Meteo GFS were live-validated in the NYC browser run. No Copernicus Marine
+credentials/cache or physical GOES analysis endpoint was configured. NASA GIBS selection is imagery
+availability, not cloud assimilation. JRC GSW is deferred and not required. No live Copernicus,
+GOES-assimilation, worldwide coverage, or CFD claim is made. See
+`docs/PLANETARY_WORLD_PHASE_4_2_RESULTS.md` for exact evidence and remaining gaps.
