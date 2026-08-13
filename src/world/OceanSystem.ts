@@ -36,6 +36,7 @@ export class OceanSystem {
   private readonly bathymetryProvider = new CesiumBathymetryProvider();
   private readonly oceanDataProvider = new CachedOceanDataProvider();
   private readonly oceanMask = getPlanetaryState().oceanMask;
+  private readonly semanticWater = getPlanetaryState().semanticWater;
   private readonly maskData = new Uint8Array(MASK_SIZE * MASK_SIZE * 4);
   private readonly maskTexture = new THREE.DataTexture(
     this.maskData,
@@ -47,11 +48,16 @@ export class OceanSystem {
   private lastMaskLongitude = Number.NaN;
   private maskedCoverage = 0;
   private maskSource = "none";
+  private semanticWaterRevision = -1;
+  private observedSemanticWaterRevision = -1;
+  private oceanMaskRevision = -1;
+  private observedOceanMaskRevision = -1;
+  private semanticWaterChangedElapsed = -Infinity;
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
     this.state = getPlanetaryState().ocean;
-    this.bathymetryProvider.attach(this.state.bathymetry);
+    this.bathymetryProvider.attach(this.state.bathymetry, this.oceanMask);
     this.state.appearance.setSampler(this.oceanDataProvider.appearanceSampler);
     this.state.physics.setSampler(this.oceanDataProvider.physicsSampler);
     this.normalTexture = this.buildNormalTexture();
@@ -199,6 +205,23 @@ export class OceanSystem {
     if (sunDirection) {
       (this.material.uniforms.uSunDirection.value as THREE.Vector3).copy(sunDirection);
     }
+    if (
+      this.semanticWater.revision !== this.observedSemanticWaterRevision ||
+      this.oceanMask.revision !== this.observedOceanMaskRevision
+    ) {
+      this.observedSemanticWaterRevision = this.semanticWater.revision;
+      this.observedOceanMaskRevision = this.oceanMask.revision;
+      this.semanticWaterChangedElapsed = elapsed;
+    }
+    if (
+      (this.observedSemanticWaterRevision !== this.semanticWaterRevision ||
+        this.observedOceanMaskRevision !== this.oceanMaskRevision) &&
+      elapsed - this.semanticWaterChangedElapsed >= 1
+    ) {
+      this.semanticWaterRevision = this.observedSemanticWaterRevision;
+      this.oceanMaskRevision = this.observedOceanMaskRevision;
+      this.rebuildMask(this.latitude, this.longitude);
+    }
     if (elapsed - this.lastStateUpdate > 2) {
       this.lastStateUpdate = elapsed;
       this.currentState = this.state.sampleAt(this.latitude, this.longitude, Date.now() / 1_000);
@@ -241,8 +264,10 @@ export class OceanSystem {
       currentEastMetersPerSecond: this.currentState.physics.currentEastMetersPerSecond,
       currentNorthMetersPerSecond: this.currentState.physics.currentNorthMetersPerSecond,
       bathymetryCachedCells: this.bathymetryProvider.cachedCellCount,
+      bathymetryProvider: this.bathymetryProvider.telemetry,
       maskCoverage: this.maskedCoverage,
-      maskSource: this.maskSource
+      maskSource: this.maskSource,
+      oceanDataProvider: this.oceanDataProvider.telemetry
     };
   }
 

@@ -3,6 +3,10 @@ import { buildCurvedAnnulus } from "../../src/world/OceanSystem";
 import { BathymetryField } from "../../src/world/ocean/BathymetryField";
 import { OceanWaveState } from "../../src/world/ocean/OceanWaveState";
 import { OceanMaskField } from "../../src/world/ocean/OceanMaskField";
+import {
+  cesiumWaterMaskKey,
+  sampleCesiumWaterMask
+} from "../../src/world/ocean/CesiumBathymetryProvider";
 
 describe("planetary ocean", () => {
   it("fails closed over unknown geography and prefers the most confident real mask", () => {
@@ -15,6 +19,30 @@ describe("planetary ocean", () => {
       confidence: 0.9,
       source: "overture-water"
     });
+  });
+
+  it("invalidates a settled mask when asynchronous terrain evidence arrives", () => {
+    const mask = new OceanMaskField();
+    const revision = mask.revision;
+    mask.invalidate();
+    expect(mask.revision).toBe(revision + 1);
+  });
+
+  it("addresses and samples Cesium geographic water masks deterministically", () => {
+    expect(cesiumWaterMaskKey(0, 0)).toBe("8/256/128");
+    expect(
+      sampleCesiumWaterMask(
+        {
+          west: 0,
+          south: 0,
+          east: Math.PI / 2,
+          north: Math.PI / 2,
+          pixels: new Uint8Array([0, 64, 128, 255])
+        },
+        67.5,
+        67.5
+      )
+    ).toBe(1);
   });
   it("builds a circular Earth-curved surface instead of a finite square", () => {
     const geometry = buildCurvedAnnulus(1_000, 10_000, 4, 16);
