@@ -12,6 +12,7 @@ export interface AtmosphericFlowSample {
   turbulence: number;
   source: "nwp" | "weather-fallback";
   validAt?: string;
+  modelRunAt?: string;
 }
 
 export interface TerrainFlowContext {
@@ -50,25 +51,36 @@ export function applyTerrainFlowModifier(
   const altitudeAGL = Math.max(0, altitudeMSL - terrain.terrainElevationMeters);
   const boundaryWeight = Math.exp(-altitudeAGL / 1_500);
   const speed = Math.hypot(flow.windEastMetersPerSecond, flow.windNorthMetersPerSecond);
-  const terrainLift = Math.max(-12, Math.min(12,
-    (flow.windEastMetersPerSecond * terrain.slopeEast + flow.windNorthMetersPerSecond * terrain.slopeNorth)
-      * boundaryWeight
-  ));
+  const terrainLift = Math.max(
+    -12,
+    Math.min(
+      12,
+      (flow.windEastMetersPerSecond * terrain.slopeEast +
+        flow.windNorthMetersPerSecond * terrain.slopeNorth) *
+        boundaryWeight
+    )
+  );
   const friction = 1 - Math.max(0, Math.min(0.7, terrain.roughness * boundaryWeight * 0.5));
   const urban = Math.max(0, Math.min(1, terrain.urbanFraction ?? 0));
-  const coastal = terrain.distanceToCoastMeters === undefined
-    ? 0
-    : Math.exp(-Math.max(0, terrain.distanceToCoastMeters) / 15_000) * boundaryWeight;
+  const coastal =
+    terrain.distanceToCoastMeters === undefined
+      ? 0
+      : Math.exp(-Math.max(0, terrain.distanceToCoastMeters) / 15_000) * boundaryWeight;
   return {
     ...flow,
     windEastMetersPerSecond: flow.windEastMetersPerSecond * friction,
     windNorthMetersPerSecond: flow.windNorthMetersPerSecond * friction,
     windUpMetersPerSecond: flow.windUpMetersPerSecond + terrainLift,
-    turbulence: Math.max(0, Math.min(1,
-      flow.turbulence + terrain.roughness * boundaryWeight * Math.min(1, speed / 20) * 0.35
-        + urban * boundaryWeight * 0.18
-        + coastal * 0.08
-    ))
+    turbulence: Math.max(
+      0,
+      Math.min(
+        1,
+        flow.turbulence +
+          terrain.roughness * boundaryWeight * Math.min(1, speed / 20) * 0.35 +
+          urban * boundaryWeight * 0.18 +
+          coastal * 0.08
+      )
+    )
   };
 }
 
@@ -77,10 +89,18 @@ function interpolateColumn(column: NwpColumn, altitude: number): AtmosphericFlow
   const upperIndex = levels.findIndex((level) => level.altitudeMeters >= altitude);
   const upper = upperIndex < 0 ? levels.at(-1)! : levels[upperIndex];
   const lower = upperIndex <= 0 ? levels[0] : levels[upperIndex - 1];
-  const t = upper.altitudeMeters === lower.altitudeMeters
-    ? 0
-    : Math.max(0, Math.min(1, (altitude - lower.altitudeMeters) / (upper.altitudeMeters - lower.altitudeMeters)));
-  const value = (key: keyof NwpLevelSample) => Number(lower[key]) + (Number(upper[key]) - Number(lower[key])) * t;
+  const t =
+    upper.altitudeMeters === lower.altitudeMeters
+      ? 0
+      : Math.max(
+          0,
+          Math.min(
+            1,
+            (altitude - lower.altitudeMeters) / (upper.altitudeMeters - lower.altitudeMeters)
+          )
+        );
+  const value = (key: keyof NwpLevelSample) =>
+    Number(lower[key]) + (Number(upper[key]) - Number(lower[key])) * t;
   const temperatureKelvin = value("temperatureKelvin");
   const pressurePascals = value("pressurePascals");
   const windEast = value("windEastMetersPerSecond");
@@ -95,7 +115,8 @@ function interpolateColumn(column: NwpColumn, altitude: number): AtmosphericFlow
     relativeHumidity: Math.max(0, Math.min(1, value("relativeHumidity"))),
     turbulence: Math.max(0, Math.min(1, Math.hypot(windEast, windNorth) / 80)),
     source: "nwp",
-    validAt: column.validAt
+    validAt: column.validAt,
+    ...(column.modelRunAt ? { modelRunAt: column.modelRunAt } : {})
   };
 }
 

@@ -323,6 +323,38 @@ export function DevTelemetryPanel(): JSX.Element | null {
                 ))}
               </>
             ) : null}
+            <Row
+              label="atmospheric flow / valid"
+              value={`${telemetry.environment.flowSource.toUpperCase()} / ${telemetry.environment.flowValidAt ?? "fallback"}`}
+            />
+            <Row
+              label="NWP model run"
+              value={telemetry.environment.flowModelRunAt ?? "not exposed by provider"}
+            />
+            <Row
+              label="satellite / observation"
+              value={`${telemetry.environment.satelliteProvider} / ${telemetry.environment.cloudObservationTimestamp ?? "no assimilated observation"}`}
+            />
+            <Row
+              label="cloud observation cells"
+              value={telemetry.environment.cloudObservationCount.toString()}
+            />
+            <Row
+              label="bathymetry source / depth"
+              value={`${telemetry.environment.bathymetrySource} / ${telemetry.environment.bathymetryDepthMeters.toFixed(1)} m`}
+            />
+            <Row
+              label="bathymetry req / hit / pending / failed"
+              value={`${telemetry.environment.bathymetryRequests} / ${telemetry.environment.bathymetryCacheHits} / ${telemetry.environment.bathymetryPending} / ${telemetry.environment.bathymetryFailed}`}
+            />
+            <Row
+              label="ocean mask / coverage"
+              value={`${telemetry.environment.oceanMaskSource} / ${(telemetry.environment.oceanMaskCoverage * 100).toFixed(1)}%`}
+            />
+            <Row
+              label="ocean data / waves"
+              value={`${telemetry.environment.oceanDataSource}${telemetry.environment.oceanDataConfigured ? "" : " · fallback"} / ${telemetry.environment.waveSource}`}
+            />
             {telemetry.civilization ? (
               <>
                 <Row

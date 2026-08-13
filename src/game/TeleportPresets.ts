@@ -113,6 +113,18 @@ export const TELEPORT_PRESETS: TeleportPreset[] = [
     coord: { latitude: 51.91, longitude: 4.39, altitude: 400 }
   },
   {
+    id: "atlantic_shelf",
+    name: "North Atlantic Continental Shelf",
+    description: "Bathymetry shelf and open-water performance acceptance",
+    coord: { latitude: 40.0, longitude: -70.0, altitude: 500 }
+  },
+  {
+    id: "atlantic_deep",
+    name: "North Atlantic Abyssal Plain",
+    description: "Deep-ocean bathymetry and local wave acceptance",
+    coord: { latitude: 35.0, longitude: -45.0, altitude: 500 }
+  },
+  {
     id: "greenland",
     name: "Greenland Ice Sheet",
     description: "Polar ice cap and high-latitude tundra",

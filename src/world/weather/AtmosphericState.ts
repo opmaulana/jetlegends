@@ -1,9 +1,5 @@
 import * as THREE from "three";
-import {
-  DEFAULT_HUMIDITY,
-  humidityAtAltitude,
-  type WeatherSample
-} from "./WeatherTypes";
+import { DEFAULT_HUMIDITY, humidityAtAltitude, type WeatherSample } from "./WeatherTypes";
 import type { AtmosphericFlowSample } from "./AtmosphericFlowField";
 
 /**
@@ -138,6 +134,8 @@ export interface AtmosphericState {
   densityKilogramsPerCubicMeter: number;
   icingRisk: number;
   flowSource: AtmosphericFlowSample["source"] | "weather-surface";
+  flowValidAt?: string;
+  flowModelRunAt?: string;
 }
 
 /** Height above the cloud base at which a deck is considered fully overcast. */
@@ -246,13 +244,15 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
         Math.cos(weather.windDirection) * weather.windSpeed
       );
   const standardTemperature = Math.max(216.65, 288.15 - Math.max(0, altitudeMSL) * 0.0065);
-  const standardPressure = 101_325 * Math.pow(Math.max(0.01, standardTemperature / 288.15), 5.25588);
+  const standardPressure =
+    101_325 * Math.pow(Math.max(0.01, standardTemperature / 288.15), 5.25588);
   const temperatureKelvin = flow?.temperatureKelvin ?? standardTemperature;
   const pressurePascals = flow?.pressurePascals ?? standardPressure;
-  const densityKilogramsPerCubicMeter = flow?.densityKilogramsPerCubicMeter
-    ?? pressurePascals / (287.05 * temperatureKelvin);
-  const icingTemperature = (1 - smoothstep(temperatureKelvin, 268.15, 273.15))
-    * smoothstep(temperatureKelvin, 248.15, 253.15);
+  const densityKilogramsPerCubicMeter =
+    flow?.densityKilogramsPerCubicMeter ?? pressurePascals / (287.05 * temperatureKelvin);
+  const icingTemperature =
+    (1 - smoothstep(temperatureKelvin, 268.15, 273.15)) *
+    smoothstep(temperatureKelvin, 248.15, 253.15);
   const icingRisk = clamp(
     icingTemperature * smoothstep(humidity, 0.72, 0.98) * (0.35 + weather.rainIntensity * 0.65),
     0,
@@ -286,6 +286,8 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
     pressurePascals,
     densityKilogramsPerCubicMeter,
     icingRisk,
-    flowSource: flow?.source ?? "weather-surface"
+    flowSource: flow?.source ?? "weather-surface",
+    ...(flow?.validAt ? { flowValidAt: flow.validAt } : {}),
+    ...(flow?.modelRunAt ? { flowModelRunAt: flow.modelRunAt } : {})
   };
 }

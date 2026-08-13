@@ -488,6 +488,27 @@ export interface DevTelemetry {
     frameBudget: import("./AdaptiveQuality").FrameBudgetState;
   };
 
+  environment: {
+    flowSource: string;
+    flowValidAt?: string;
+    flowModelRunAt?: string;
+    satelliteProvider: string;
+    cloudObservationCount: number;
+    cloudObservationTimestamp?: string;
+    bathymetrySource: string;
+    bathymetryDepthMeters: number;
+    bathymetryRequests: number;
+    bathymetryCacheHits: number;
+    bathymetryPending: number;
+    bathymetryFailed: number;
+    oceanMaskSource: string;
+    oceanMaskCoverage: number;
+    oceanDataSource: string;
+    oceanDataConfigured: boolean;
+    waveSource: string;
+    waveValidTime?: string;
+  };
+
   // ── Semantic civilization ────────────────────────────────────────────────
   civilization: {
     release: string;

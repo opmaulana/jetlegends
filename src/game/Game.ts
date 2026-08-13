@@ -3205,6 +3205,10 @@ export class Game {
     const maneuver = this.maneuverObserver.state;
     const camera = this.maneuverCamera.state;
     const civilization = this.cesium?.performance.civilizationTelemetry;
+    const worldTelemetry = this.world.planetaryTelemetry;
+    const observer = this.origin.currentObserverGeodetic;
+    const cloudObservation = this.cloudObservations.nearest(observer.latitude, observer.longitude);
+    const satelliteProvider = this.satelliteProviders.select(observer.latitude, observer.longitude);
     store.setTelemetry({
       raw: controls.raw,
       filtered: controls.filtered,
@@ -3303,14 +3307,43 @@ export class Game {
           imageryLayers: imagery?.layers ?? []
         };
       })(),
-      civilization: civilization && this.cesium
-        ? {
-            ...civilization,
-            airportLights: this.cesium.airports.lightCount,
-            airportLightTelemetry: this.cesium.airports.telemetry,
-            airportSurfaceDeltaMeters: this.cesium.airports.surfaceFixtureMaxDeltaMeters
-          }
-        : null,
+      civilization:
+        civilization && this.cesium
+          ? {
+              ...civilization,
+              airportLights: this.cesium.airports.lightCount,
+              airportLightTelemetry: this.cesium.airports.telemetry,
+              airportSurfaceDeltaMeters: this.cesium.airports.surfaceFixtureMaxDeltaMeters
+            }
+          : null,
+      environment: {
+        flowSource: this.atmosphericState.flowSource,
+        ...(this.atmosphericState.flowValidAt
+          ? { flowValidAt: this.atmosphericState.flowValidAt }
+          : {}),
+        ...(this.atmosphericState.flowModelRunAt
+          ? { flowModelRunAt: this.atmosphericState.flowModelRunAt }
+          : {}),
+        satelliteProvider: satelliteProvider?.id ?? "none",
+        cloudObservationCount: this.cloudObservations.count,
+        ...(cloudObservation?.observedAt
+          ? { cloudObservationTimestamp: cloudObservation.observedAt }
+          : {}),
+        bathymetrySource: worldTelemetry.ocean.bathymetrySource,
+        bathymetryDepthMeters: worldTelemetry.ocean.bathymetryDepthMeters,
+        bathymetryRequests: worldTelemetry.ocean.bathymetryProvider.requests,
+        bathymetryCacheHits: worldTelemetry.ocean.bathymetryProvider.cacheHits,
+        bathymetryPending: worldTelemetry.ocean.bathymetryProvider.pending,
+        bathymetryFailed: worldTelemetry.ocean.bathymetryProvider.failed,
+        oceanMaskSource: worldTelemetry.ocean.maskSource,
+        oceanMaskCoverage: worldTelemetry.ocean.maskCoverage,
+        oceanDataSource: worldTelemetry.ocean.oceanDataProvider.source,
+        oceanDataConfigured: worldTelemetry.ocean.oceanDataProvider.configured,
+        waveSource: worldTelemetry.ocean.waveSource,
+        ...(worldTelemetry.ocean.waveValidTime
+          ? { waveValidTime: worldTelemetry.ocean.waveValidTime }
+          : {})
+      },
       renderProfile: {
         frameCpuMs: this.frameCpuEmaMs,
         cesiumCpuMs: this.cesiumCpuEmaMs,
