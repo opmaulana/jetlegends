@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import process from "node:process";
+import { createInterface } from "node:readline";
 
 function option(name, fallback) {
   const index = process.argv.indexOf(`--${name}`);
@@ -16,6 +18,8 @@ function option(name, fallback) {
 const release = option("release", process.env.OVERTURE_RELEASE);
 const bbox = option("bbox");
 const output = resolve(option("output", "tmp/overture-extract.json"));
+const reuseNdjson = process.argv.includes("--reuse-ndjson");
+const evidenceOnly = process.argv.includes("--evidence-only");
 if (!release || release === "latest")
   throw new Error("A concrete --release or OVERTURE_RELEASE is required.");
 if (!bbox || bbox.split(",").length !== 4)
@@ -84,37 +88,87 @@ COPY (
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
   SELECT 'water', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
-    sources := sources, subtype := subtype, class := class))
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    is_salt := is_salt, is_intermittent := is_intermittent, level := level))
   FROM read_parquet('${root}/theme=base/type=water/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
   SELECT 'infrastructure', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
-    sources := sources, subtype := subtype, class := class))
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    level := level, height := height, surface := surface))
   FROM read_parquet('${root}/theme=base/type=infrastructure/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
   SELECT 'place', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
-    sources := sources, categories := categories, name := names.primary))
+    sources := sources, categories := categories, basic_category := basic_category,
+    taxonomy := taxonomy, name := names.primary, confidence := confidence))
   FROM read_parquet('${root}/theme=places/type=place/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
   SELECT 'landUse', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
-    sources := sources, subtype := subtype, class := class))
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    level := level, elevation := elevation, surface := surface))
   FROM read_parquet('${root}/theme=base/type=land_use/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
   UNION ALL
   SELECT 'landCover', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
-    sources := sources, subtype := subtype, class := class))
+    sources := sources, subtype := subtype))
+  FROM read_parquet('${root}/theme=base/type=land_cover/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+) TO '${output}.ndjson' (FORMAT JSON, ARRAY false);
+`;
+const evidenceSql = `
+INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
+SET s3_region='us-west-2';
+COPY (
+  SELECT 'water' AS record_group, to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    is_salt := is_salt, is_intermittent := is_intermittent, level := level)) AS record
+  FROM read_parquet('${root}/theme=base/type=water/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'infrastructure', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    level := level, height := height, surface := surface))
+  FROM read_parquet('${root}/theme=base/type=infrastructure/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'place', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, categories := categories, basic_category := basic_category,
+    taxonomy := taxonomy, name := names.primary, confidence := confidence))
+  FROM read_parquet('${root}/theme=places/type=place/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'landUse', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype, class := class, name := names.primary,
+    level := level, elevation := elevation, surface := surface))
+  FROM read_parquet('${root}/theme=base/type=land_use/*', filename=true, hive_partitioning=1)
+  WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
+  UNION ALL
+  SELECT 'landCover', to_json(struct_pack(id := id, geometry := ST_AsGeoJSON(geometry)::JSON,
+    sources := sources, subtype := subtype))
   FROM read_parquet('${root}/theme=base/type=land_cover/*', filename=true, hive_partitioning=1)
   WHERE bbox.xmin <= ${maxLon} AND bbox.xmax >= ${minLon} AND bbox.ymin <= ${maxLat} AND bbox.ymax >= ${minLat}
 ) TO '${output}.ndjson' (FORMAT JSON, ARRAY false);
 `;
 await mkdir(dirname(output), { recursive: true });
-const result = spawnSync("duckdb", ["-c", sql], { stdio: "inherit" });
-if (result.error?.code === "ENOENT") {
-  throw new Error("DuckDB CLI is required. Install DuckDB with the spatial and httpfs extensions.");
+const ndjsonPath = `${output}.ndjson`;
+const stagedBytes = await stat(ndjsonPath)
+  .then((entry) => entry.size)
+  .catch(() => 0);
+if (!reuseNdjson || stagedBytes === 0) {
+  const result = spawnSync("duckdb", ["-c", evidenceOnly ? evidenceSql : sql], {
+    stdio: "inherit"
+  });
+  if (result.error?.code === "ENOENT") {
+    throw new Error(
+      "DuckDB CLI is required. Install DuckDB with the spatial and httpfs extensions."
+    );
+  }
+  if (result.status !== 0) process.exit(result.status ?? 1);
+} else {
+  globalThis.console.log(`Reusing ${stagedBytes} staged NDJSON bytes from ${ndjsonPath}`);
 }
-if (result.status !== 0) process.exit(result.status ?? 1);
 const grouped = {
   roads: [],
   connectors: [],
@@ -126,7 +180,8 @@ const grouped = {
   landUse: [],
   landCover: []
 };
-for (const line of (await readFile(`${output}.ndjson`, "utf8")).split("\n")) {
+const lines = createInterface({ input: createReadStream(ndjsonPath), crlfDelay: Infinity });
+for await (const line of lines) {
   if (!line.trim()) continue;
   const row = JSON.parse(line);
   const record = typeof row.record === "string" ? JSON.parse(row.record) : row.record;
@@ -156,6 +211,9 @@ await writeFile(
       bbox: [minLon, minLat, maxLon, maxLat],
       generatedAt: new Date().toISOString(),
       extractionSeconds: (Date.now() - extractionStartedAt) / 1000,
+      mode: evidenceOnly ? "evidence-only" : "complete",
+      reusedNdjson: reuseNdjson,
+      stagedBytes: (await stat(ndjsonPath)).size,
       records: Object.fromEntries(
         Object.entries(grouped).map(([kind, records]) => [kind, records.length])
       )

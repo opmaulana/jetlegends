@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "region": "Rotterdam production extraction",
+  "bbox": [4.35, 51.88, 4.43, 51.94],
+  "overtureRelease": "2026-06-17.0",
+  "overtureSchemaVersion": "v1.17.0",
+  "extractionSeconds": 1374.576,
+  "packBytes": 40742912,
+  "sourceFeatures": {
+    "roads": 10204,
+    "connectors": 15098,
+    "buildings": 40451,
+    "parts": 380,
+    "water": 591,
+    "infrastructure": 12765,
+    "places": 3831,
+    "landUse": 3074,
+    "landCover": 142
+  },
+  "normalizedFeatures": {
+    "roads": 10204,
+    "connectors": 15098,
+    "buildings": 40451,
+    "parts": 380,
+    "water": 444,
+    "infrastructure": 11282,
+    "places": 3831,
+    "landUse": 3074,
+    "landCover": 142
+  },
+  "tileCounts": {
+    "roads": 1,
+    "buildings": 14,
+    "water": 1,
+    "infrastructure": 1,
+    "places": 1,
+    "landUse": 1,
+    "landCover": 1
+  },
+  "availableLevels": [10, 12, 13, 14],
+  "validation": {
+    "missingConnectorRefs": 0,
+    "skippedRoads": 0,
+    "skippedBuildings": 0,
+    "skippedParts": 0,
+    "regionalOwnershipClamped": true,
+    "runtimePerformanceCaptured": false
+  }
+}

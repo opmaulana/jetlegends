@@ -42,10 +42,42 @@ if (!Number.isInteger(maximumFeaturesPerTile) || maximumFeaturesPerTile < 1)
   throw new Error("--maximum-features must be a positive integer.");
 if (format !== "json" && format !== "jlst") throw new Error("--format must be json or jlst.");
 
-const input = JSON.parse(await readFile(resolve(inputPath), "utf8"));
-const extractionMetadata = await readFile(`${resolve(inputPath)}.metadata.json`, "utf8")
-  .then(JSON.parse)
-  .catch(() => undefined);
+const inputPaths = inputPath.split(",").map((path) => resolve(path));
+const inputDocuments = await Promise.all(
+  inputPaths.map(async (path) => JSON.parse(await readFile(path, "utf8")))
+);
+const input = Object.fromEntries(
+  [
+    "roads",
+    "connectors",
+    "buildings",
+    "parts",
+    "water",
+    "infrastructure",
+    "places",
+    "landUse",
+    "landCover"
+  ].map((kind) => [kind, inputDocuments.flatMap((document) => document[kind] ?? [])])
+);
+const extractionMetadataDocuments = (
+  await Promise.all(
+    inputPaths.map((path) =>
+      readFile(`${path}.metadata.json`, "utf8")
+        .then(JSON.parse)
+        .catch(() => undefined)
+    )
+  )
+).filter(Boolean);
+const extractionMetadata = extractionMetadataDocuments.length
+  ? {
+      ...extractionMetadataDocuments[0],
+      extractionSeconds: extractionMetadataDocuments.reduce(
+        (seconds, metadata) => seconds + (metadata.extractionSeconds ?? 0),
+        0
+      ),
+      sources: extractionMetadataDocuments
+    }
+  : undefined;
 function pointAlongLine(coordinates, fraction) {
   if (!Array.isArray(coordinates) || coordinates.length < 2 || !Number.isFinite(fraction)) return;
   if (fraction <= 0) return coordinates[0];
@@ -135,7 +167,10 @@ const evidenceTiles = await writeEvidenceTiles({
   release,
   generatedAt,
   level,
-  format
+  maximumLevel,
+  maximumFeaturesPerTile,
+  format,
+  coverageBbox: extractionMetadata?.bbox
 });
 async function directoryBytes(path) {
   let bytes = 0;
@@ -157,7 +192,12 @@ const manifest = createManifest({
   release,
   schemaVersion,
   generatedAt,
-  levels: [...new Set([...tiles.availableLevels, level])],
+  levels: [
+    ...new Set([
+      ...tiles.availableLevels,
+      ...Object.values(evidenceTiles).flatMap((entries) => entries.map((entry) => entry.address.z))
+    ])
+  ].sort((left, right) => left - right),
   format,
   tileIndex: {
     roads: tiles.complexity.roads.map((tile) => tile.address),

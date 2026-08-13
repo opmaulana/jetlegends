@@ -1,0 +1,48 @@
+{
+  "capturedAt": "2026-08-13T13:30:00.000Z",
+  "scene": {
+    "name": "NYC production Overture semantics",
+    "latitude": 40.713,
+    "longitude": -74.006,
+    "altitudeMeters": 610,
+    "quality": "ultra",
+    "targetFps": 60,
+    "forcedGovernorPressure": 1,
+    "freshBrowserContext": true
+  },
+  "productionData": {
+    "release": "2026-06-17.0",
+    "schema": "v1.17.0",
+    "roads": 25432,
+    "connectors": 41001,
+    "buildings": 28523,
+    "buildingParts": 13131,
+    "water": 199,
+    "infrastructure": 49985,
+    "places": 120779,
+    "landUse": 8765,
+    "landCover": 72,
+    "runtimePackBytesApproximate": 112197632,
+    "characterEvidenceRepresentation": "offline category histograms with source counts"
+  },
+  "performance": {
+    "sampleFrames": 1148,
+    "medianFps": 119.0476190476,
+    "averageFps": 95.6069123465,
+    "onePercentLowFps": 57.1428571429,
+    "pointOnePercentLowFps": 56.4971751412,
+    "p50FrameMs": 8.4,
+    "p95FrameMs": 16.9,
+    "p99FrameMs": 17.5,
+    "maxFrameMs": 25.1,
+    "longFrames": 0,
+    "cpuP95Ms": 8.7,
+    "cesiumGpuP95Ms": 8.010933587,
+    "threeGpuP95Ms": 6.697014761,
+    "drawCalls": 461,
+    "triangles": 568997,
+    "maximumStreamingQueue": 0,
+    "averageResolutionScale": 0.6,
+    "unsustainable": false
+  }
+}

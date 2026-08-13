@@ -5,6 +5,10 @@ export interface SemanticWaterFeature {
   id: string;
   subtype?: string;
   class?: string;
+  name?: string;
+  isSalt?: boolean;
+  intermittent?: boolean;
+  level?: number;
   geometry:
     | { type: "Point"; latitude: number; longitude: number }
     | { type: "LineString"; coordinates: readonly { latitude: number; longitude: number }[] }
@@ -19,19 +23,34 @@ export interface SemanticWaterFeature {
 
 /** Overture water owns fine local geometry and ocean/coast mask semantics. */
 export class SemanticWaterField {
-  private readonly tiles = new Map<string, readonly SemanticWaterFeature[]>();
+  private readonly tiles = new Map<
+    string,
+    readonly { feature: SemanticWaterFeature; bounds: readonly [number, number, number, number] }[]
+  >();
+  private revisionValue = 0;
 
   install(address: SemanticTileAddress, features: readonly SemanticWaterFeature[]): void {
-    this.tiles.set(semanticTileKey(address), features);
+    this.tiles.set(
+      semanticTileKey(address),
+      features.map((feature) => ({ feature, bounds: featureBounds(feature) }))
+    );
+    this.revisionValue += 1;
   }
 
   remove(address: SemanticTileAddress): void {
-    this.tiles.delete(semanticTileKey(address));
+    if (this.tiles.delete(semanticTileKey(address))) this.revisionValue += 1;
   }
 
   sampleAt(latitude: number, longitude: number): WaterStateSample | null {
-    for (const feature of this.tiles.values())
-      for (const water of feature) {
+    for (const tile of this.tiles.values())
+      for (const { feature: water, bounds } of tile) {
+        if (
+          longitude < bounds[0] ||
+          latitude < bounds[1] ||
+          longitude > bounds[2] ||
+          latitude > bounds[3]
+        )
+          continue;
         if (!contains(water, latitude, longitude)) continue;
         const kind = waterKind(water.subtype ?? water.class ?? "");
         return {
@@ -46,7 +65,7 @@ export class SemanticWaterField {
           confidence: 0.94,
           source: "semantic",
           waterIdentity: water.id,
-          saltFreshContext: kind === "ocean" ? "salt" : "fresh"
+          saltFreshContext: water.isSalt === true || kind === "ocean" ? "salt" : "fresh"
         };
       }
     return null;
@@ -55,6 +74,37 @@ export class SemanticWaterField {
   get residentTileCount(): number {
     return this.tiles.size;
   }
+
+  get revision(): number {
+    return this.revisionValue;
+  }
+}
+
+function featureBounds(
+  feature: SemanticWaterFeature
+): readonly [
+  minimumLongitude: number,
+  minimumLatitude: number,
+  maximumLongitude: number,
+  maximumLatitude: number
+] {
+  const points =
+    feature.geometry.type === "Point"
+      ? [feature.geometry]
+      : feature.geometry.type === "LineString"
+        ? feature.geometry.coordinates
+        : feature.geometry.polygons.flatMap((polygon) => [polygon.outer, ...polygon.holes]).flat();
+  let minimumLongitude = Infinity;
+  let minimumLatitude = Infinity;
+  let maximumLongitude = -Infinity;
+  let maximumLatitude = -Infinity;
+  for (const point of points) {
+    minimumLongitude = Math.min(minimumLongitude, point.longitude);
+    minimumLatitude = Math.min(minimumLatitude, point.latitude);
+    maximumLongitude = Math.max(maximumLongitude, point.longitude);
+    maximumLatitude = Math.max(maximumLatitude, point.latitude);
+  }
+  return [minimumLongitude, minimumLatitude, maximumLongitude, maximumLatitude];
 }
 
 function waterKind(value: string): WaterKind {

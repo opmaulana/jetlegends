@@ -332,9 +332,30 @@ export function normalizeSemanticEvidence(input, theme, report) {
     ...(input.subtype ? { subtype: String(input.subtype) } : {}),
     ...(input.class ? { class: String(input.class) } : {}),
     ...(input.name ? { name: String(input.name) } : {}),
-    ...(input.categories?.primary ? { primaryCategory: String(input.categories.primary) } : {}),
+    ...(input.basic_category || input.categories?.primary
+      ? { primaryCategory: String(input.basic_category ?? input.categories.primary) }
+      : {}),
     ...(Array.isArray(input.categories?.alternate)
       ? { alternateCategories: input.categories.alternate.map(String) }
+      : {}),
+    ...(input.taxonomy?.primary ? { taxonomyCategory: String(input.taxonomy.primary) } : {}),
+    ...(Array.isArray(input.taxonomy?.hierarchy)
+      ? { taxonomyHierarchy: input.taxonomy.hierarchy.map(String) }
+      : {}),
+    ...(typeof input.is_salt === "boolean" ? { isSalt: input.is_salt } : {}),
+    ...(typeof input.is_intermittent === "boolean" ? { intermittent: input.is_intermittent } : {}),
+    ...(input.level != null && Number.isFinite(Number(input.level))
+      ? { level: Number(input.level) }
+      : {}),
+    ...(input.height != null && Number.isFinite(Number(input.height))
+      ? { heightMeters: Number(input.height) }
+      : {}),
+    ...(input.elevation != null && Number.isFinite(Number(input.elevation))
+      ? { elevationMeters: Number(input.elevation) }
+      : {}),
+    ...(input.surface ? { surface: String(input.surface) } : {}),
+    ...(input.confidence != null && Number.isFinite(Number(input.confidence))
+      ? { confidence: Number(input.confidence) }
       : {})
   };
 }
@@ -348,17 +369,40 @@ function evidencePoints(feature) {
     : feature.geometry.polygons.flatMap((polygon) => polygon.outer);
 }
 
-function evidenceAddresses(feature, level) {
+function evidenceAddresses(feature, level, coverageBbox) {
   const points = evidencePoints(feature);
   const addresses = points.map((point) => webMercatorTile(point.latitude, point.longitude, level));
-  const minimumX = Math.min(...addresses.map((address) => address.x));
-  const maximumX = Math.max(...addresses.map((address) => address.x));
-  const minimumY = Math.min(...addresses.map((address) => address.y));
-  const maximumY = Math.max(...addresses.map((address) => address.y));
+  let minimumX = Math.min(...addresses.map((address) => address.x));
+  let maximumX = Math.max(...addresses.map((address) => address.x));
+  let minimumY = Math.min(...addresses.map((address) => address.y));
+  let maximumY = Math.max(...addresses.map((address) => address.y));
+  if (Array.isArray(coverageBbox) && coverageBbox.length === 4) {
+    const northwest = webMercatorTile(coverageBbox[3], coverageBbox[0], level);
+    const southeast = webMercatorTile(coverageBbox[1], coverageBbox[2], level);
+    minimumX = Math.max(minimumX, northwest.x);
+    maximumX = Math.min(maximumX, southeast.x);
+    minimumY = Math.max(minimumY, northwest.y);
+    maximumY = Math.min(maximumY, southeast.y);
+  }
   const result = [];
   for (let x = minimumX; x <= maximumX; x += 1)
     for (let y = minimumY; y <= maximumY; y += 1) result.push({ z: level, x, y });
   return result;
+}
+
+function evidenceOwnershipAddresses(feature, level, kind, coverageBbox) {
+  if (kind === "water") return evidenceAddresses(feature, level, coverageBbox);
+  const points = evidencePoints(feature);
+  const longitude = points.reduce((sum, point) => sum + point.longitude, 0) / points.length;
+  const latitude = points.reduce((sum, point) => sum + point.latitude, 0) / points.length;
+  const address = webMercatorTile(latitude, longitude, level);
+  if (Array.isArray(coverageBbox) && coverageBbox.length === 4) {
+    const northwest = webMercatorTile(coverageBbox[3], coverageBbox[0], level);
+    const southeast = webMercatorTile(coverageBbox[1], coverageBbox[2], level);
+    address.x = Math.max(northwest.x, Math.min(southeast.x, address.x));
+    address.y = Math.max(northwest.y, Math.min(southeast.y, address.y));
+  }
+  return [address];
 }
 
 export async function writeEvidenceTiles({
@@ -367,22 +411,50 @@ export async function writeEvidenceTiles({
   release,
   generatedAt,
   level,
-  format
+  maximumLevel = level,
+  maximumFeaturesPerTile = 20_000,
+  format,
+  coverageBbox
 }) {
   const diagnostics = {};
   const extension = format === "json" ? "json" : "jlst";
   for (const [kind, features] of Object.entries(evidence)) {
-    const groups = new Map();
-    for (const feature of features) {
-      for (const address of evidenceAddresses(feature, level)) {
-        const key = `${address.z}/${address.x}/${address.y}`;
-        const tile = groups.get(key) ?? { address, features: [] };
-        tile.features.push(feature);
-        groups.set(key, tile);
+    let groups = groupEvidence(features, level, kind, coverageBbox);
+    const leaves = [];
+    while (groups.size) {
+      const next = new Map();
+      for (const tile of groups.values()) {
+        if (tile.features.length <= maximumFeaturesPerTile || tile.address.z >= maximumLevel) {
+          leaves.push(tile);
+          continue;
+        }
+        for (const feature of tile.features) {
+          for (const address of evidenceOwnershipAddresses(
+            feature,
+            tile.address.z + 1,
+            kind,
+            coverageBbox
+          )) {
+            if (
+              Math.floor(address.x / 2) !== tile.address.x ||
+              Math.floor(address.y / 2) !== tile.address.y
+            )
+              continue;
+            const key = `${address.z}/${address.x}/${address.y}`;
+            const child = next.get(key) ?? { address, features: [] };
+            child.features.push(feature);
+            next.set(key, child);
+          }
+        }
       }
+      groups = next;
     }
     diagnostics[kind] = [];
-    for (const tile of groups.values()) {
+    for (const tile of leaves) {
+      const storedFeatures =
+        kind === "water"
+          ? tile.features
+          : [aggregateEvidenceTile(kind, tile.address, tile.features)];
       const envelope = {
         schemaVersion: SEMANTIC_SCHEMA_VERSION,
         tileFormatVersion: TILE_FORMAT_VERSION,
@@ -390,12 +462,12 @@ export async function writeEvidenceTiles({
         address: tile.address,
         overtureRelease: release,
         generatedAt,
-        features: tile.features
+        features: storedFeatures
       };
       const path = join(
         outputDir,
         kind,
-        String(level),
+        String(tile.address.z),
         String(tile.address.x),
         `${tile.address.y}.${extension}`
       );
@@ -403,10 +475,56 @@ export async function writeEvidenceTiles({
       const encoded =
         format === "json" ? `${JSON.stringify(envelope)}\n` : encodeSemanticTile(envelope);
       await writeFile(path, encoded);
-      diagnostics[kind].push({ address: tile.address, features: tile.features.length });
+      diagnostics[kind].push({
+        address: tile.address,
+        features: tile.features.length,
+        storedFeatures: storedFeatures.length
+      });
     }
   }
   return diagnostics;
+}
+
+function aggregateEvidenceTile(kind, address, features) {
+  const categoryCounts = {};
+  for (const feature of features) {
+    const token = [
+      feature.class,
+      feature.subtype,
+      feature.primaryCategory,
+      ...(feature.alternateCategories ?? []),
+      feature.taxonomyCategory,
+      ...(feature.taxonomyHierarchy ?? [])
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (token) categoryCounts[token] = (categoryCounts[token] ?? 0) + 1;
+  }
+  const n = 2 ** address.z;
+  const longitude = ((address.x + 0.5) / n) * 360 - 180;
+  const mercator = Math.PI * (1 - (2 * (address.y + 0.5)) / n);
+  const latitude = (Math.atan(Math.sinh(mercator)) * 180) / Math.PI;
+  return {
+    id: `overture-${kind}-aggregate-${address.z}-${address.x}-${address.y}`,
+    theme: kind,
+    geometry: { type: "Point", longitude, latitude },
+    sources: [],
+    aggregate: { sourceFeatureCount: features.length, categoryCounts }
+  };
+}
+
+function groupEvidence(features, level, kind, coverageBbox) {
+  const groups = new Map();
+  for (const feature of features) {
+    for (const address of evidenceOwnershipAddresses(feature, level, kind, coverageBbox)) {
+      const key = `${address.z}/${address.x}/${address.y}`;
+      const tile = groups.get(key) ?? { address, features: [] };
+      tile.features.push(feature);
+      groups.set(key, tile);
+    }
+  }
+  return groups;
 }
 
 function centroidGeometry(feature, kind) {
