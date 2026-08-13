@@ -125,7 +125,7 @@ export interface BuildingStreamingTileset {
 // A map-view default of 16 over-refines thousands of individual OSM meshes in
 // a fast flight viewport (roughly 1,600 Cesium commands over Manhattan). Keep
 // the premium silhouette, but spend detail where projected size warrants it.
-export const BUILDING_BASE_SCREEN_SPACE_ERROR = 32;
+export const BUILDING_BASE_SCREEN_SPACE_ERROR = 36;
 
 /**
  * Make city streaming a *regional* decision instead of per-tile pop-in.
@@ -1021,7 +1021,7 @@ export class CesiumFlightPerformanceController {
         BUILDING_BASE_SCREEN_SPACE_ERROR * (budget?.premiumBuildingSseMultiplier ?? 1) +
           travelPressure * 4,
         BUILDING_BASE_SCREEN_SPACE_ERROR,
-        80
+        96
       );
       this.osmBuildings.maximumScreenSpaceError +=
         (buildingDesiredSse - this.osmBuildings.maximumScreenSpaceError) * 0.35;

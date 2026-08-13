@@ -114,7 +114,10 @@ export interface FrameGovernorDebugOverride {
 
 const AUTO_BUCKETS = [60, 90, 120, 144] as const;
 const MAX_FRAME_SAMPLES = 600;
-const DEGRADE_EVIDENCE_SECONDS = 0.35;
+// A jet can enter a dense city far faster than a map camera can. React within
+// one quarter-second evidence windows so Ultra reaches its sustainable city
+// budget in about three seconds instead of lingering below target for six.
+const DEGRADE_EVIDENCE_SECONDS = 0.25;
 const RECOVERY_EVIDENCE_SECONDS = 2.5;
 const UNSUSTAINABLE_EVIDENCE_SECONDS = 2;
 
@@ -420,7 +423,7 @@ export class FrameBudgetGovernor {
       this.recoveryEvidence = Math.max(0, this.recoveryEvidence - dt * 0.25);
     }
     if (this.degradeEvidence >= DEGRADE_EVIDENCE_SECONDS) {
-      this.qualityPressure = clamp01(this.qualityPressure + 0.06);
+      this.qualityPressure = clamp01(this.qualityPressure + 0.08);
       this.degradeEvidence = 0;
     }
     if (this.recoveryEvidence >= RECOVERY_EVIDENCE_SECONDS) {

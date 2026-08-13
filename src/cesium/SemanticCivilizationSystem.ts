@@ -14,7 +14,8 @@ import {
   roadAwareFallbackBuildings,
   semanticBuildingTileRadius,
   type BuildingGraphTile,
-  type SemanticBuilding
+  type SemanticBuilding,
+  type SemanticBuildingPart
 } from "../world/buildings";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
@@ -173,9 +174,17 @@ function resolveOptionalEndpoint(
     : undefined;
 }
 
-const MAX_BUILDINGS_PER_ADMISSION = 1_024;
-const MAX_ROAD_SEGMENTS_PER_RENDER_BATCH = 512;
-const MAX_ROAD_VERTICES_PER_RENDER_BATCH = 4_000;
+// Cesium charges a command/model cost per render batch. The old 512 / 4k road
+// split turned the 14-tile Manhattan pack into hundreds of commands even after
+// every stream queue had settled. These limits remain comfortably bounded for
+// asynchronous ground-primitive construction while avoiding that command tax.
+const MAX_ROAD_SEGMENTS_PER_RENDER_BATCH = 1_024;
+const MAX_ROAD_VERTICES_PER_RENDER_BATCH = 8_000;
+
+// The instanced building GLB supports 8,192 identities. A parent with parts is
+// represented by those parts (not by parent + parts), so split by the actual
+// expanded render count and leave headroom below the builder's hard limit.
+export const MAX_BUILDING_IDENTITIES_PER_ADMISSION = 7_500;
 
 /** Split only Cesium materialization; the authoritative RoadGraph tile remains whole. */
 export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
@@ -209,31 +218,47 @@ export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
   return batches;
 }
 
-function splitBuildingAdmissions(
+export function splitBuildingAdmissions(
   baseKey: string,
   feature: BuildingGraphTile,
   featureIndex: number
 ): Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> {
-  if (feature.buildings.length <= MAX_BUILDINGS_PER_ADMISSION) {
-    return [{ baseKey, key: `${baseKey}:${featureIndex}:0`, feature }];
+  const externalParts = new Map<string, SemanticBuildingPart[]>();
+  for (const part of feature.parts) {
+    const parts = externalParts.get(part.buildingId) ?? [];
+    parts.push(part);
+    externalParts.set(part.buildingId, parts);
   }
   const jobs: Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> = [];
-  for (
-    let offset = 0, chunkIndex = 0;
-    offset < feature.buildings.length;
-    offset += MAX_BUILDINGS_PER_ADMISSION, chunkIndex += 1
-  ) {
-    const buildings = feature.buildings.slice(offset, offset + MAX_BUILDINGS_PER_ADMISSION);
+  let buildings: SemanticBuilding[] = [];
+  let identityCount = 0;
+  const flush = () => {
+    if (buildings.length === 0) return;
     const parentIds = new Set(buildings.map((building) => building.id));
     jobs.push({
       baseKey,
-      key: `${baseKey}:${featureIndex}:${chunkIndex}`,
+      key: `${baseKey}:${featureIndex}:${jobs.length}`,
       feature: {
         buildings,
         parts: feature.parts.filter((part) => parentIds.has(part.buildingId))
       }
     });
+    buildings = [];
+    identityCount = 0;
+  };
+  for (const building of feature.buildings) {
+    const partCount = building.parts?.length ?? externalParts.get(building.id)?.length ?? 0;
+    const buildingIdentityCount = Math.max(1, partCount);
+    if (
+      buildings.length > 0 &&
+      identityCount + buildingIdentityCount > MAX_BUILDING_IDENTITIES_PER_ADMISSION
+    ) {
+      flush();
+    }
+    buildings.push(building);
+    identityCount += buildingIdentityCount;
   }
+  flush();
   return jobs;
 }
 

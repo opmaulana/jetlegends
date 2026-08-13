@@ -9,6 +9,7 @@ import {
   type Viewer
 } from "cesium";
 import { createBuildingFacadeShader } from "./BuildingFacadeShader";
+import { createBuildingMassingShader } from "./BuildingMassingShader";
 import { createIrregularBuildingFacadeShader } from "./IrregularBuildingFacadeShader";
 import { buildBuildingChunkGlb } from "./buildBuildingChunkGlb";
 import type {
@@ -75,6 +76,7 @@ interface UploadWaiter {
  */
 export class BuildingChunkManager {
   private readonly shader: CustomShader;
+  private readonly massingShader: CustomShader;
   private readonly irregularShader: CustomShader;
   private readonly workers: Worker[];
   private readonly loaded = new Map<string, LoadedChunk>();
@@ -107,6 +109,7 @@ export class BuildingChunkManager {
     workerCount = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 4) - 2))
   ) {
     this.shader = createBuildingFacadeShader();
+    this.massingShader = createBuildingMassingShader();
     this.irregularShader = createIrregularBuildingFacadeShader();
     // Starting no more than one GPU upload per rendered frame prevents a fast
     // network/worker burst from turning into a single long main-thread hitch.
@@ -167,14 +170,25 @@ export class BuildingChunkManager {
         modelMatrix: Transforms.eastNorthUpToFixedFrame(origin),
         upAxis: Axis.Z,
         forwardAxis: Axis.X,
-        customShader: descriptor.irregularBuildings?.length ? this.irregularShader : this.shader,
+        customShader:
+          descriptor.representationTier === "massing"
+            ? this.massingShader
+            : descriptor.irregularBuildings?.length
+              ? this.irregularShader
+              : this.shader,
         allowPicking: false,
         asynchronous: true,
         incrementallyLoadTextures: false,
         releaseGltfJson: true,
         cull: true,
         backFaceCulling: true,
-        shadows: ShadowMode.RECEIVE_ONLY,
+        // The mass tier is a distant/aggregate existence layer. Shadow lookup
+        // over every proxy fragment costs more than the visual information it
+        // can carry; structural/full and premium buildings retain shadows.
+        shadows:
+          descriptor.representationTier === "massing"
+            ? ShadowMode.DISABLED
+            : ShadowMode.RECEIVE_ONLY,
         enableVerticalExaggeration: false,
         distanceDisplayCondition: this.distanceDisplayCondition(descriptor)
       });
@@ -304,6 +318,7 @@ export class BuildingChunkManager {
 
   setNightFactor(factor: number): void {
     this.shader.setUniform("u_nightFactor", Math.min(1, Math.max(0, factor)));
+    this.massingShader.setUniform("u_nightFactor", Math.min(1, Math.max(0, factor)));
     this.irregularShader.setUniform("u_nightFactor", Math.min(1, Math.max(0, factor)));
   }
 
@@ -333,6 +348,12 @@ export class BuildingChunkManager {
       this.shader.setUniform(name, value);
       this.irregularShader.setUniform(name, value);
     }
+    this.massingShader.setUniform("u_nightFactor", clampUnit(state.nightFactor));
+    this.massingShader.setUniform("u_buildingProxyWeight", clampUnit(state.buildingProxyWeight));
+    this.massingShader.setUniform(
+      "u_buildingAggregateWeight",
+      clampUnit(state.buildingAggregateWeight)
+    );
   }
 
   get stats(): BuildingChunkManagerStats {
@@ -385,6 +406,7 @@ export class BuildingChunkManager {
     }
     this.uploadWaiters.length = 0;
     if (!this.shader.isDestroyed()) this.shader.destroy();
+    if (!this.massingShader.isDestroyed()) this.massingShader.destroy();
     if (!this.irregularShader.isDestroyed()) this.irregularShader.destroy();
   }
 

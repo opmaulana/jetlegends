@@ -19,7 +19,7 @@ function segment(index: number): RoadSegment {
 
 describe("road render batching", () => {
   it("bounds materialization batches without dropping graph identities or connectors", () => {
-    const segments = Array.from({ length: 900 }, (_, index) => segment(index));
+    const segments = Array.from({ length: 1_800 }, (_, index) => segment(index));
     const tile: RoadGraphTile = {
       segments,
       connectors: segments.map((road, index) => ({
@@ -31,10 +31,10 @@ describe("road render batching", () => {
 
     const batches = splitRoadRenderTiles(tile);
     expect(batches.length).toBeGreaterThan(1);
-    expect(batches.every((batch) => batch.segments.length <= 512)).toBe(true);
+    expect(batches.every((batch) => batch.segments.length <= 1_024)).toBe(true);
     expect(
       batches.every(
-        (batch) => batch.segments.reduce((sum, road) => sum + road.geometry.length, 0) <= 4_000
+        (batch) => batch.segments.reduce((sum, road) => sum + road.geometry.length, 0) <= 8_000
       )
     ).toBe(true);
     expect(batches.flatMap((batch) => batch.segments.map((road) => road.id))).toEqual(
