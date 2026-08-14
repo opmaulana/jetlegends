@@ -1,0 +1,4 @@
+copernicusmarine>=2,<3
+netCDF4>=1.7,<2
+numpy>=2,<3
+xarray>=2025.1

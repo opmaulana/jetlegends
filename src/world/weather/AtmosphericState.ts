@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { DEFAULT_HUMIDITY, humidityAtAltitude, type WeatherSample } from "./WeatherTypes";
 import type { AtmosphericFlowSample } from "./AtmosphericFlowField";
+import type { CloudStateSample } from "./CloudStateField";
 
 /**
  * One canonical description of the atmosphere the aircraft is currently in.
@@ -52,6 +53,8 @@ export interface AtmosphericInputs {
   terrainElevationMSL: number;
   /** Optional assimilated 3D flow; standard weather remains the fallback. */
   flow?: AtmosphericFlowSample;
+  /** Shared satellite/NWP cloud state; weather remains the fallback. */
+  cloudState?: CloudStateSample;
 }
 
 export interface AtmosphericState {
@@ -132,6 +135,11 @@ export interface AtmosphericState {
   temperatureKelvin: number;
   pressurePascals: number;
   densityKilogramsPerCubicMeter: number;
+  dynamicViscosityPascalSeconds: number;
+  speedOfSoundMetersPerSecond: number;
+  verticalWindShearPerSecond: number;
+  terrainVerticalCorrectionMetersPerSecond: number;
+  convectiveVerticalCorrectionMetersPerSecond: number;
   icingRisk: number;
   flowSource: AtmosphericFlowSample["source"] | "weather-surface";
   flowValidAt?: string;
@@ -157,16 +165,28 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
   const smoothstep = THREE.MathUtils.smoothstep;
 
   const surfaceHumidity = clamp(weather.humidity ?? DEFAULT_HUMIDITY, 0, 1);
-  const cloudBaseAGL = weather.cloudBaseAGL ?? 1_500;
+  const cloudBaseAGL = inputs.cloudState?.cloudBaseAGL ?? weather.cloudBaseAGL ?? 1_500;
 
   // The single moisture derivation. Every consumer reads this rather than
   // calling `humidityAtAltitude` with its own idea of the arguments.
-  const humidity = humidityAtAltitude(surfaceHumidity, altitudeAGL, cloudBaseAGL);
+  const humidity = clamp(
+    inputs.flow?.relativeHumidity ?? humidityAtAltitude(surfaceHumidity, altitudeAGL, cloudBaseAGL),
+    0,
+    1
+  );
 
   const cloudBaseMSL = terrainElevationMSL + cloudBaseAGL;
   const storminess = clamp(weather.cloudiness * 0.6 + weather.rainIntensity * 0.4, 0, 1);
-  const cloudTopMSL =
-    cloudBaseMSL + THREE.MathUtils.lerp(DECK_THICKNESS_BASE, DECK_THICKNESS_STORM, storminess);
+  const cloudTopMSL = inputs.cloudState
+    ? terrainElevationMSL + inputs.cloudState.cloudTopAGL
+    : cloudBaseMSL + THREE.MathUtils.lerp(DECK_THICKNESS_BASE, DECK_THICKNESS_STORM, storminess);
+  const cloudCoverage = inputs.cloudState
+    ? Math.max(
+        inputs.cloudState.lowCoverage,
+        inputs.cloudState.midCoverage,
+        inputs.cloudState.highCoverage
+      )
+    : weather.cloudiness;
 
   const insideCloud = altitudeMSL >= cloudBaseMSL && altitudeMSL <= cloudTopMSL;
   const aboveCloudDeck = altitudeMSL > cloudTopMSL;
@@ -174,7 +194,7 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
   // Sunlight reaching the viewer. Overcast blocks most of it; being *inside*
   // the deck blocks nearly all of it, which is what makes flying into cloud
   // read as flying into cloud rather than as a fog colour change.
-  const deckLoss = smoothstep(weather.cloudiness, 0.25, 0.95);
+  const deckLoss = smoothstep(cloudCoverage, 0.25, 0.95);
   const directSunlight = clamp(
     inputs.dayFactor * (1 - deckLoss * 0.85) * (insideCloud ? 0.12 : 1),
     0,
@@ -250,6 +270,13 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
   const pressurePascals = flow?.pressurePascals ?? standardPressure;
   const densityKilogramsPerCubicMeter =
     flow?.densityKilogramsPerCubicMeter ?? pressurePascals / (287.05 * temperatureKelvin);
+  const dynamicViscosityPascalSeconds =
+    flow?.dynamicViscosityPascalSeconds ??
+    1.716e-5 *
+      Math.pow(temperatureKelvin / 273.15, 1.5) *
+      ((273.15 + 110.4) / (temperatureKelvin + 110.4));
+  const speedOfSoundMetersPerSecond =
+    flow?.speedOfSoundMetersPerSecond ?? Math.sqrt(1.4 * 287.05 * temperatureKelvin);
   const icingTemperature =
     (1 - smoothstep(temperatureKelvin, 268.15, 273.15)) *
     smoothstep(temperatureKelvin, 248.15, 253.15);
@@ -270,7 +297,7 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
     humidity,
     moistureAvailableForCondensation,
     contrailProbability,
-    cloudCoverage: clamp(weather.cloudiness, 0, 1),
+    cloudCoverage: clamp(cloudCoverage, 0, 1),
     cloudBaseMSL,
     cloudTopMSL,
     insideCloud,
@@ -285,6 +312,12 @@ export function deriveAtmosphericState(inputs: AtmosphericInputs): AtmosphericSt
     temperatureKelvin,
     pressurePascals,
     densityKilogramsPerCubicMeter,
+    dynamicViscosityPascalSeconds,
+    speedOfSoundMetersPerSecond,
+    verticalWindShearPerSecond: flow?.verticalWindShearPerSecond ?? 0,
+    terrainVerticalCorrectionMetersPerSecond: flow?.terrainVerticalCorrectionMetersPerSecond ?? 0,
+    convectiveVerticalCorrectionMetersPerSecond:
+      flow?.convectiveVerticalCorrectionMetersPerSecond ?? 0,
     icingRisk,
     flowSource: flow?.source ?? "weather-surface",
     ...(flow?.validAt ? { flowValidAt: flow.validAt } : {}),

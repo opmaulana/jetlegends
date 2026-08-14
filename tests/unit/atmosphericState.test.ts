@@ -69,8 +69,9 @@ describe("humid coastal morning", () => {
   const dryNoon = state({ weather: weather({ humidity: 0.2 }) });
 
   it("holds far more moisture for condensation than a dry midday", () => {
-    expect(humid.moistureAvailableForCondensation)
-      .toBeGreaterThan(dryNoon.moistureAvailableForCondensation * 2);
+    expect(humid.moistureAvailableForCondensation).toBeGreaterThan(
+      dryNoon.moistureAvailableForCondensation * 2
+    );
   });
 
   it("is in the golden-hour band with a low sun", () => {
@@ -123,6 +124,33 @@ describe("flying into cloud", () => {
     expect(inside.visibilityMeters).toBeLessThan(2_000);
     expect(inside.directSunlight).toBeLessThan(0.1);
   });
+
+  it("uses the shared physical cloud bounds instead of a conflicting weather deck", () => {
+    const physical = state({
+      weather: weather({ cloudiness: 0.05, cloudBaseAGL: 5_000 }),
+      altitudeAGL: 1_500,
+      altitudeMSL: 1_500,
+      cloudState: {
+        lowCoverage: 0.9,
+        midCoverage: 0,
+        highCoverage: 0,
+        cloudBaseAGL: 1_000,
+        cloudTopAGL: 2_000,
+        opticalThickness: 18,
+        motionEastMetersPerSecond: 0,
+        motionNorthMetersPerSecond: 0,
+        assimilationWeight: 0.9,
+        source: "noaa-goes19-abi-l2",
+        phase: "supercooled-liquid",
+        liquidWaterContent: 0.8,
+        iceWaterContent: 0.1
+      }
+    });
+    expect(physical.insideCloud).toBe(true);
+    expect(physical.cloudCoverage).toBe(0.9);
+    expect(physical.cloudBaseMSL).toBe(1_000);
+    expect(physical.cloudTopMSL).toBe(2_000);
+  });
 });
 
 describe("breaking above the cloud deck", () => {
@@ -140,8 +168,9 @@ describe("breaking above the cloud deck", () => {
   it("puts a storm's cloud top far above a fair-weather one", () => {
     const fair = state({ weather: weather({ cloudiness: 0.2 }) });
     const storm = state({ weather: weather({ cloudiness: 1, rainIntensity: 0.9 }) });
-    expect(storm.cloudTopMSL - storm.cloudBaseMSL)
-      .toBeGreaterThan((fair.cloudTopMSL - fair.cloudBaseMSL) * 3);
+    expect(storm.cloudTopMSL - storm.cloudBaseMSL).toBeGreaterThan(
+      (fair.cloudTopMSL - fair.cloudBaseMSL) * 3
+    );
   });
 });
 

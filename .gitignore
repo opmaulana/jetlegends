@@ -9,12 +9,15 @@ test-results
 .DS_Store
 *.local
 *.tsbuildinfo
+__pycache__/
+*.pyc
 
 # Overture production inputs/outputs never belong in Git. The tiny JSON QA
 # fixture under public/data/semantic is intentionally tracked.
 *.parquet
 tmp/overture-*
 tmp/phase35/
+tmp/phase43-goes19/
 public/world/
 world/v*/
 

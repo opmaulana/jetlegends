@@ -4,6 +4,7 @@ import type { QualityPreset } from "../../game/store";
 import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
 import type { WeatherSample } from "./WeatherTypes";
 import type { CloudStateSample } from "./CloudStateField";
+import type { CloudMacroPatch } from "./CloudObservationField";
 
 const CLOUD_COUNT = 28;
 const NEAR_FIELD_RADIUS = 16_000;
@@ -382,6 +383,8 @@ const deckFragmentShader = /* glsl */ `
   uniform float uOpacity;
   uniform float uScale;
   uniform float uSoftness;
+  uniform sampler2D uObservationMap;
+  uniform float uObservationWeight;
 
   float hash21(vec2 point) {
     point = fract(point * vec2(123.34, 456.21));
@@ -415,6 +418,10 @@ const deckFragmentShader = /* glsl */ `
   void main() {
     vec2 centred = vUv - 0.5;
     vec2 point = centred * uScale + uOffset;
+    vec3 observedCoverage = texture2D(uObservationMap, vUv).rgb;
+    float lowCoverage = mix(uLowCoverage, observedCoverage.r, uObservationWeight);
+    float midCoverage = mix(uMidCoverage, observedCoverage.g, uObservationWeight);
+    float highCoverage = mix(uHighCoverage, observedCoverage.b, uObservationWeight);
 
     // Low cumulus / stratocumulus: cellular towers with eroded cauliflower
     // edges. Mid cloud: broader, softer sheets. High cirrus: stretched,
@@ -424,34 +431,34 @@ const deckFragmentShader = /* glsl */ `
     float lowBroad = fbm(point * 1.18);
     float lowDetail = fbm(point * 3.15 - 9.3);
     float lowDensity = lowBroad * 0.74 + lowDetail * 0.26;
-    float lowThreshold = mix(0.82, 0.49, uLowCoverage);
+    float lowThreshold = mix(0.82, 0.49, lowCoverage);
     float lowCloud = smoothstep(
       lowThreshold - uSoftness,
       lowThreshold + uSoftness,
       lowDensity
-    ) * smoothstep(0.01, 0.12, uLowCoverage);
+    ) * smoothstep(0.01, 0.12, lowCoverage);
     lowCloud *= mix(0.5, 1.0, smoothstep(0.3, 0.82, lowDetail));
 
     float midBroad = fbm(point * 0.54 + vec2(19.7, -8.1));
     float midDetail = fbm(point * 1.22 - vec2(4.0, 23.0));
     float midDensity = midBroad * 0.86 + midDetail * 0.14;
-    float midThreshold = mix(0.84, 0.47, uMidCoverage);
+    float midThreshold = mix(0.84, 0.47, midCoverage);
     float midCloud = smoothstep(
       midThreshold - uSoftness * 1.6,
       midThreshold + uSoftness * 1.6,
       midDensity
-    ) * smoothstep(0.01, 0.12, uMidCoverage) * 0.82;
+    ) * smoothstep(0.01, 0.12, midCoverage) * 0.82;
 
     vec2 cirrusPoint = vec2(point.x * 0.25 + point.y * 0.08, point.y * 2.7);
     float highBroad = fbm(cirrusPoint + vec2(43.0, 11.0));
     float highDetail = valueNoise(cirrusPoint * 3.4 - 7.0);
     float highDensity = highBroad * smoothstep(0.26, 0.78, highDetail);
-    float highThreshold = mix(0.82, 0.42, uHighCoverage);
+    float highThreshold = mix(0.82, 0.42, highCoverage);
     float highCloud = smoothstep(
       highThreshold - uSoftness * 0.72,
       highThreshold + uSoftness * 0.72,
       highDensity
-    ) * smoothstep(0.01, 0.12, uHighCoverage) * 0.66;
+    ) * smoothstep(0.01, 0.12, highCoverage) * 0.66;
 
     float cloud = 1.0
       - (1.0 - lowCloud) * (1.0 - midCloud) * (1.0 - highCloud);
@@ -484,6 +491,13 @@ export class CloudLayer {
   private readonly deckGeometry = new THREE.PlaneGeometry(2, 2, 48, 48);
   private readonly densityTexture = buildDensityTexture();
   private readonly volumes: CloudVolume[] = [];
+  private observationTexture = new THREE.DataTexture(
+    new Uint8Array([0, 0, 0]),
+    1,
+    1,
+    THREE.RGBFormat
+  );
+  private observationPatchKey = "";
   private readonly cloudDeckMaterial = this.createDeckMaterial();
   private readonly fogDeckMaterial = this.createDeckMaterial();
   private readonly cloudDeck = new THREE.Mesh(this.deckGeometry, this.cloudDeckMaterial);
@@ -506,6 +520,10 @@ export class CloudLayer {
     this.adaptiveVolumeCount = QUALITY[quality].count;
     this.mesh.name = "volumetric-cloud-layer";
     this.mesh.renderOrder = 5;
+    this.observationTexture.colorSpace = THREE.NoColorSpace;
+    this.observationTexture.minFilter = THREE.LinearFilter;
+    this.observationTexture.magFilter = THREE.LinearFilter;
+    this.observationTexture.needsUpdate = true;
     for (const [deck, order, name] of [
       [this.fogDeck, 3, "live-weather-fog-deck"],
       [this.cloudDeck, 4, "live-weather-cloud-deck"]
@@ -622,7 +640,9 @@ export class CloudLayer {
         uOpacity: { value: 0 },
         uScale: { value: 9 },
         uSoftness: { value: 0.08 },
-        uRadius: { value: NEAR_FIELD_RADIUS }
+        uRadius: { value: NEAR_FIELD_RADIUS },
+        uObservationMap: { value: this.observationTexture },
+        uObservationWeight: { value: 0 }
       },
       vertexShader: deckVertexShader,
       fragmentShader: deckFragmentShader
@@ -676,7 +696,8 @@ export class CloudLayer {
     fogTopMSL = terrainElevationMSL + 500,
     latitude = 0,
     longitude = 0,
-    cloudState?: CloudStateSample
+    cloudState?: CloudStateSample,
+    observationPatch?: CloudMacroPatch | null
   ): void {
     if (cloudState) {
       weather = {
@@ -725,7 +746,9 @@ export class CloudLayer {
         ? targetBaseMSL
         : THREE.MathUtils.lerp(this.cloudBaseMSL, targetBaseMSL, 1 - Math.exp(-0.08 * dt));
     const localBase = this.cloudBaseMSL - originAltitudeMSL;
-    const deckTopMSL = cloudDeckTopMSL(weather, groundedMSL);
+    const deckTopMSL = cloudState
+      ? groundedMSL + cloudState.cloudTopAGL
+      : cloudDeckTopMSL(weather, groundedMSL);
     const deckRadius = cloudFieldRadiusForAltitude(cameraAltitudeMSL, deckTopMSL);
     const volumeRadius = THREE.MathUtils.clamp(
       NEAR_FIELD_RADIUS + Math.max(0, cameraAltitudeMSL - deckTopMSL) * 1.45,
@@ -826,7 +849,9 @@ export class CloudLayer {
       fogTopMSL,
       deckRadius,
       latitude,
-      longitude
+      longitude,
+      cloudState,
+      observationPatch
     );
   }
 
@@ -845,7 +870,9 @@ export class CloudLayer {
     fogTopMSL: number,
     fieldRadius: number,
     latitude: number,
-    longitude: number
+    longitude: number,
+    cloudState?: CloudStateSample,
+    observationPatch?: CloudMacroPatch | null
   ): void {
     const low = weather.lowCloudiness ?? weather.cloudiness;
     const mid = weather.midCloudiness ?? weather.cloudiness * 0.45;
@@ -873,6 +900,9 @@ export class CloudLayer {
         coverage
       );
       this.cloudDeckMaterial.uniforms.uRadius.value = fieldRadius;
+      this.updateObservationTexture(observationPatch);
+      this.cloudDeckMaterial.uniforms.uObservationWeight.value =
+        observationPatch && cloudState ? cloudState.assimilationWeight : 0;
       (this.cloudDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
       (this.cloudDeckMaterial.uniforms.uShadowColor.value as THREE.Color).copy(this.shadowColor);
       (this.cloudDeckMaterial.uniforms.uOffset.value as THREE.Vector2).set(
@@ -905,6 +935,7 @@ export class CloudLayer {
       this.fogDeckMaterial.uniforms.uScale.value = 5.2;
       this.fogDeckMaterial.uniforms.uSoftness.value = 0.24;
       this.fogDeckMaterial.uniforms.uRadius.value = fogRadius;
+      this.fogDeckMaterial.uniforms.uObservationWeight.value = 0;
       (this.fogDeckMaterial.uniforms.uLightColor.value as THREE.Color).copy(this.litColor);
       (this.fogDeckMaterial.uniforms.uShadowColor.value as THREE.Color)
         .copy(this.shadowColor)
@@ -914,6 +945,30 @@ export class CloudLayer {
         latitude * 0.11 + this.drift.z / 64_000
       );
     }
+  }
+
+  private updateObservationTexture(patch?: CloudMacroPatch | null): void {
+    if (!patch) return;
+    const key = `${patch.revision}:${patch.latitude.toFixed(2)}:${patch.longitude.toFixed(2)}:${patch.radiusMeters}:${patch.size}`;
+    if (key === this.observationPatchKey) return;
+    const replacement = new THREE.DataTexture(
+      new Uint8Array(patch.coverage),
+      patch.size,
+      patch.size,
+      THREE.RGBFormat
+    );
+    replacement.colorSpace = THREE.NoColorSpace;
+    replacement.minFilter = THREE.LinearFilter;
+    replacement.magFilter = THREE.LinearFilter;
+    replacement.wrapS = THREE.ClampToEdgeWrapping;
+    replacement.wrapT = THREE.ClampToEdgeWrapping;
+    replacement.needsUpdate = true;
+    const previous = this.observationTexture;
+    this.observationTexture = replacement;
+    this.cloudDeckMaterial.uniforms.uObservationMap.value = replacement;
+    this.fogDeckMaterial.uniforms.uObservationMap.value = replacement;
+    this.observationPatchKey = key;
+    previous.dispose();
   }
 
   setFog(color: THREE.Color, density: number): void {
@@ -928,6 +983,7 @@ export class CloudLayer {
     this.geometry.dispose();
     this.deckGeometry.dispose();
     this.densityTexture.dispose();
+    this.observationTexture.dispose();
     this.cloudDeckMaterial.dispose();
     this.fogDeckMaterial.dispose();
     for (const volume of this.volumes) volume.material.dispose();

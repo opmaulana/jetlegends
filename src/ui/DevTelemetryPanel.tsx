@@ -332,12 +332,24 @@ export function DevTelemetryPanel(): JSX.Element | null {
               value={telemetry.environment.flowModelRunAt ?? "not exposed by provider"}
             />
             <Row
+              label="flow shear / terrain / convection"
+              value={`${telemetry.environment.flowVerticalShearPerSecond.toFixed(4)} s⁻¹ / ${telemetry.environment.flowTerrainCorrectionMetersPerSecond.toFixed(2)} / ${telemetry.environment.flowConvectiveCorrectionMetersPerSecond.toFixed(2)} m/s`}
+            />
+            <Row
               label="satellite / observation"
               value={`${telemetry.environment.satelliteProvider} / ${telemetry.environment.cloudObservationTimestamp ?? "no assimilated observation"}`}
             />
             <Row
-              label="cloud observation cells"
-              value={telemetry.environment.cloudObservationCount.toString()}
+              label="cloud cells / grid"
+              value={`${telemetry.environment.cloudObservationCount} / ${telemetry.environment.cloudObservationGridCells}`}
+            />
+            <Row
+              label="cloud source / assimilation"
+              value={`${telemetry.environment.cloudObservationSource} / ${(telemetry.environment.cloudAssimilationWeight * 100).toFixed(1)}%`}
+            />
+            <Row
+              label="cloud phase / top / optical"
+              value={`${telemetry.environment.cloudPhase} / ${telemetry.environment.cloudTopAGL.toFixed(0)} m AGL / ${telemetry.environment.cloudOpticalThickness.toFixed(2)}`}
             />
             <Row
               label="bathymetry source / depth"

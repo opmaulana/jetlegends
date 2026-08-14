@@ -492,9 +492,18 @@ export interface DevTelemetry {
     flowSource: string;
     flowValidAt?: string;
     flowModelRunAt?: string;
+    flowVerticalShearPerSecond: number;
+    flowTerrainCorrectionMetersPerSecond: number;
+    flowConvectiveCorrectionMetersPerSecond: number;
     satelliteProvider: string;
     cloudObservationCount: number;
+    cloudObservationGridCells: number;
     cloudObservationTimestamp?: string;
+    cloudObservationSource: string;
+    cloudAssimilationWeight: number;
+    cloudPhase: string;
+    cloudTopAGL: number;
+    cloudOpticalThickness: number;
     bathymetrySource: string;
     bathymetryDepthMeters: number;
     bathymetryRequests: number;

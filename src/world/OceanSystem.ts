@@ -117,6 +117,14 @@ export class OceanSystem {
         uTurbidity: { value: this.currentState.appearance.turbidity },
         uWaveHeight: { value: this.currentState.physics.significantWaveHeightMeters },
         uWaveDirection: { value: this.currentState.physics.meanDirectionRadians },
+        uCurrent: {
+          value: new THREE.Vector2(
+            this.currentState.physics.currentEastMetersPerSecond,
+            this.currentState.physics.currentNorthMetersPerSecond
+          )
+        },
+        uDepthMeters: { value: this.currentState.bathymetry.depthMeters },
+        uShoalingFactor: { value: this.currentState.physics.shoalingFactor },
         uNormalMap: { value: this.normalTexture },
         uOceanMask: { value: this.maskTexture }
       },
@@ -125,6 +133,7 @@ export class OceanSystem {
         uniform float uTime;
         uniform float uWaveHeight;
         uniform float uWaveDirection;
+        uniform vec2 uCurrent;
         varying vec3 vWorldPosition;
         varying float vRadius;
         varying float vWave;
@@ -133,8 +142,9 @@ export class OceanSystem {
           vec3 transformed = position;
           vec2 direction = vec2(sin(uWaveDirection), cos(uWaveDirection));
           vec2 crossDirection = vec2(-direction.y, direction.x);
-          float largeWave = sin(dot(transformed.xz, direction) * 0.011 - uTime * 1.15);
-          float crossWave = sin(dot(transformed.xz, crossDirection) * 0.024 - uTime * 1.8 + 1.7);
+          vec2 currentOffset = uCurrent * uTime;
+          float largeWave = sin(dot(transformed.xz - currentOffset, direction) * 0.011 - uTime * 1.15);
+          float crossWave = sin(dot(transformed.xz - currentOffset, crossDirection) * 0.024 - uTime * 1.8 + 1.7);
           float detail = sin((transformed.x + transformed.z) * 0.071 + uTime * 2.6);
           float distanceAttenuation = 1.0 - smoothstep(18000.0, 70000.0, aRadius);
           vWave = (largeWave * 0.58 + crossWave * 0.29 + detail * 0.13);
@@ -150,6 +160,10 @@ export class OceanSystem {
         uniform float uTime;
         uniform float uAlpha;
         uniform float uTurbidity;
+        uniform float uWaveHeight;
+        uniform float uDepthMeters;
+        uniform float uShoalingFactor;
+        uniform vec2 uCurrent;
         uniform vec3 uSunDirection;
         uniform vec3 uDeepColour;
         uniform sampler2D uNormalMap;
@@ -161,8 +175,9 @@ export class OceanSystem {
         void main() {
           float oceanCoverage = texture2D(uOceanMask, vOceanUv).r;
           if (oceanCoverage < 0.004) discard;
-          vec2 uvA = vWorldPosition.xz * 0.0042 + vec2(uTime * 0.018, -uTime * 0.012);
-          vec2 uvB = vWorldPosition.zx * 0.0073 + vec2(-uTime * 0.011, uTime * 0.015);
+          vec2 currentDrift = uCurrent * uTime * 0.0008;
+          vec2 uvA = vWorldPosition.xz * 0.0042 + vec2(uTime * 0.018, -uTime * 0.012) - currentDrift;
+          vec2 uvB = vWorldPosition.zx * 0.0073 + vec2(-uTime * 0.011, uTime * 0.015) - currentDrift.yx;
           vec3 normalA = texture2D(uNormalMap, uvA).xyz * 2.0 - 1.0;
           vec3 normalB = texture2D(uNormalMap, uvB).xyz * 2.0 - 1.0;
           vec3 normal = normalize(vec3(normalA.x + normalB.y, 2.25, normalA.y + normalB.x));
@@ -171,8 +186,13 @@ export class OceanSystem {
           vec3 halfVector = normalize(viewDirection + normalize(uSunDirection));
           float glint = pow(max(0.0, dot(normal, halfVector)), 150.0) * 1.35;
           vec3 shallow = mix(vec3(0.025, 0.23, 0.24), vec3(0.11, 0.22, 0.12), uTurbidity);
-          vec3 colour = mix(uDeepColour, shallow, 0.20 + vWave * 0.045);
+          float shallowAuthority = 1.0 - smoothstep(18.0, 180.0, uDepthMeters);
+          vec3 colour = mix(uDeepColour, shallow, shallowAuthority * 0.72 + 0.08 + vWave * 0.035);
           colour = mix(colour, vec3(0.34, 0.53, 0.67), fresnel * 0.58) + glint;
+          float foam = smoothstep(0.7, 1.0, vWave * 0.5 + 0.5)
+            * smoothstep(0.8, 3.8, uWaveHeight * uShoalingFactor)
+            * mix(0.14, 0.75, shallowAuthority);
+          colour = mix(colour, vec3(0.82, 0.9, 0.92), foam);
           float rim = 1.0 - smoothstep(78000.0, 92000.0, vRadius);
           gl_FragColor = vec4(colour, uAlpha * rim * oceanCoverage * 0.91);
         }
@@ -231,6 +251,12 @@ export class OceanSystem {
       this.material.uniforms.uWaveHeight.value =
         this.currentState.physics.significantWaveHeightMeters;
       this.material.uniforms.uWaveDirection.value = this.currentState.physics.meanDirectionRadians;
+      (this.material.uniforms.uCurrent.value as THREE.Vector2).set(
+        this.currentState.physics.currentEastMetersPerSecond,
+        this.currentState.physics.currentNorthMetersPerSecond
+      );
+      this.material.uniforms.uDepthMeters.value = this.currentState.bathymetry.depthMeters;
+      this.material.uniforms.uShoalingFactor.value = this.currentState.physics.shoalingFactor;
     }
   }
 

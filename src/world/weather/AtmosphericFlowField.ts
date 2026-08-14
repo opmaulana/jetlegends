@@ -1,5 +1,6 @@
 import type { NwpColumn, NwpLevelSample } from "./NwpProvider";
 import type { WeatherSample } from "./WeatherTypes";
+import type { CloudStateSample } from "./CloudStateField";
 
 export interface AtmosphericFlowSample {
   windEastMetersPerSecond: number;
@@ -8,8 +9,13 @@ export interface AtmosphericFlowSample {
   temperatureKelvin: number;
   pressurePascals: number;
   densityKilogramsPerCubicMeter: number;
+  dynamicViscosityPascalSeconds: number;
+  speedOfSoundMetersPerSecond: number;
   relativeHumidity: number;
+  verticalWindShearPerSecond: number;
   turbulence: number;
+  terrainVerticalCorrectionMetersPerSecond: number;
+  convectiveVerticalCorrectionMetersPerSecond: number;
   source: "nwp" | "weather-fallback";
   validAt?: string;
   modelRunAt?: string;
@@ -71,6 +77,8 @@ export function applyTerrainFlowModifier(
     windEastMetersPerSecond: flow.windEastMetersPerSecond * friction,
     windNorthMetersPerSecond: flow.windNorthMetersPerSecond * friction,
     windUpMetersPerSecond: flow.windUpMetersPerSecond + terrainLift,
+    terrainVerticalCorrectionMetersPerSecond:
+      flow.terrainVerticalCorrectionMetersPerSecond + terrainLift,
     turbulence: Math.max(
       0,
       Math.min(
@@ -80,6 +88,41 @@ export function applyTerrainFlowModifier(
           urban * boundaryWeight * 0.18 +
           coastal * 0.08
       )
+    )
+  };
+}
+
+/** Couple satellite cloud water and forecast instability back into the flow. */
+export function applyConvectiveFlowModifier(
+  flow: AtmosphericFlowSample,
+  cloud: CloudStateSample,
+  weather: WeatherSample,
+  altitudeAGL: number
+): AtmosphericFlowSample {
+  const insideLayer =
+    altitudeAGL >= cloud.cloudBaseAGL - 500 && altitudeAGL <= cloud.cloudTopAGL + 800;
+  const depth = Math.max(200, cloud.cloudTopAGL - cloud.cloudBaseAGL);
+  const normalizedHeight = (altitudeAGL - cloud.cloudBaseAGL) / depth;
+  const layerEnvelope = insideLayer
+    ? Math.max(0, Math.sin(Math.max(0, Math.min(1, normalizedHeight)) * Math.PI))
+    : 0;
+  const convectiveAuthority = Math.max(
+    0,
+    Math.min(
+      1,
+      cloud.liquidWaterContent * 0.5 + cloud.iceWaterContent * 0.25 + weather.rainIntensity * 0.45
+    )
+  );
+  const correction = Math.min(14, layerEnvelope * convectiveAuthority * 10);
+  return {
+    ...flow,
+    windUpMetersPerSecond: flow.windUpMetersPerSecond + correction,
+    convectiveVerticalCorrectionMetersPerSecond: correction,
+    turbulence: Math.min(
+      1,
+      flow.turbulence +
+        convectiveAuthority * layerEnvelope * 0.38 +
+        flow.verticalWindShearPerSecond * 8
     )
   };
 }
@@ -102,18 +145,34 @@ function interpolateColumn(column: NwpColumn, altitude: number): AtmosphericFlow
   const value = (key: keyof NwpLevelSample) =>
     Number(lower[key]) + (Number(upper[key]) - Number(lower[key])) * t;
   const temperatureKelvin = value("temperatureKelvin");
-  const pressurePascals = value("pressurePascals");
+  const pressurePascals = Math.exp(
+    Math.log(lower.pressurePascals) +
+      (Math.log(upper.pressurePascals) - Math.log(lower.pressurePascals)) * t
+  );
   const windEast = value("windEastMetersPerSecond");
   const windNorth = value("windNorthMetersPerSecond");
+  const relativeHumidity = Math.max(0, Math.min(1, value("relativeHumidity")));
+  const density = moistAirDensity(pressurePascals, temperatureKelvin, relativeHumidity);
+  const levelDepth = Math.max(1, upper.altitudeMeters - lower.altitudeMeters);
+  const shear =
+    Math.hypot(
+      upper.windEastMetersPerSecond - lower.windEastMetersPerSecond,
+      upper.windNorthMetersPerSecond - lower.windNorthMetersPerSecond
+    ) / levelDepth;
   return {
     windEastMetersPerSecond: windEast,
     windNorthMetersPerSecond: windNorth,
     windUpMetersPerSecond: value("verticalVelocityMetersPerSecond"),
     temperatureKelvin,
     pressurePascals,
-    densityKilogramsPerCubicMeter: pressurePascals / (287.05 * Math.max(150, temperatureKelvin)),
-    relativeHumidity: Math.max(0, Math.min(1, value("relativeHumidity"))),
-    turbulence: Math.max(0, Math.min(1, Math.hypot(windEast, windNorth) / 80)),
+    densityKilogramsPerCubicMeter: density,
+    dynamicViscosityPascalSeconds: dynamicViscosity(temperatureKelvin),
+    speedOfSoundMetersPerSecond: Math.sqrt(1.4 * 287.05 * temperatureKelvin),
+    relativeHumidity,
+    verticalWindShearPerSecond: shear,
+    turbulence: Math.max(0, Math.min(1, Math.hypot(windEast, windNorth) / 80 + shear * 10)),
+    terrainVerticalCorrectionMetersPerSecond: 0,
+    convectiveVerticalCorrectionMetersPerSecond: 0,
     source: "nwp",
     validAt: column.validAt,
     ...(column.modelRunAt ? { modelRunAt: column.modelRunAt } : {})
@@ -125,6 +184,7 @@ function fallbackFlow(altitude: number, weather: WeatherSample): AtmosphericFlow
   const pressurePascals = 101_325 * Math.pow(Math.max(0.01, temperatureKelvin / 288.15), 5.25588);
   const veer = Math.max(0, Math.min(1, altitude / 10_000)) * 0.28;
   const speed = weather.windSpeed * (1 + Math.max(0, Math.min(1, altitude / 5_000)) * 0.45);
+  const relativeHumidity = weather.humidity ?? 0.55;
   return {
     // Preserve Jet Legends' established heading convention: zero points east,
     // increasing angle rotates toward north.
@@ -133,9 +193,40 @@ function fallbackFlow(altitude: number, weather: WeatherSample): AtmosphericFlow
     windUpMetersPerSecond: 0,
     temperatureKelvin,
     pressurePascals,
-    densityKilogramsPerCubicMeter: pressurePascals / (287.05 * temperatureKelvin),
-    relativeHumidity: weather.humidity ?? 0.55,
+    densityKilogramsPerCubicMeter: moistAirDensity(
+      pressurePascals,
+      temperatureKelvin,
+      relativeHumidity
+    ),
+    dynamicViscosityPascalSeconds: dynamicViscosity(temperatureKelvin),
+    speedOfSoundMetersPerSecond: Math.sqrt(1.4 * 287.05 * temperatureKelvin),
+    relativeHumidity,
+    verticalWindShearPerSecond: (weather.windSpeed * 0.45) / 5_000,
     turbulence: weather.turbulence,
+    terrainVerticalCorrectionMetersPerSecond: 0,
+    convectiveVerticalCorrectionMetersPerSecond: 0,
     source: "weather-fallback"
   };
+}
+
+function dynamicViscosity(temperatureKelvin: number): number {
+  // Sutherland's law for air.
+  return (
+    1.716e-5 *
+    Math.pow(Math.max(150, temperatureKelvin) / 273.15, 1.5) *
+    ((273.15 + 110.4) / (Math.max(150, temperatureKelvin) + 110.4))
+  );
+}
+
+function moistAirDensity(
+  pressurePascals: number,
+  temperatureKelvin: number,
+  relativeHumidity: number
+): number {
+  const celsius = temperatureKelvin - 273.15;
+  const saturationVaporPressure =
+    610.94 * Math.exp((17.625 * celsius) / Math.max(1, celsius + 243.04));
+  const vaporPressure = Math.min(pressurePascals * 0.2, saturationVaporPressure * relativeHumidity);
+  const dryPressure = pressurePascals - vaporPressure;
+  return dryPressure / (287.05 * temperatureKelvin) + vaporPressure / (461.495 * temperatureKelvin);
 }

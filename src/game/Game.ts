@@ -25,6 +25,7 @@ import { RealWeatherProvider } from "../world/weather/RealWeatherProvider";
 import { WeatherObservationField } from "../world/weather/WeatherObservationField";
 import {
   AtmosphericFlowField,
+  applyConvectiveFlowModifier,
   type TerrainFlowContext
 } from "../world/weather/AtmosphericFlowField";
 import { configuredNwpProvider } from "../world/weather/NwpProvider";
@@ -1071,11 +1072,15 @@ export class Game {
       );
       this.weather.setObservation(observation);
     });
-    void this.cloudObservationProvider.load(geo.latitude, geo.longitude).then((observation) => {
-      if (!observation || this.disposed) return;
+    void this.cloudObservationProvider.load(geo.latitude, geo.longitude).then((document) => {
+      if (!document || this.disposed) return;
+      if ("cells" in document) {
+        this.cloudObservations.installGrid(document);
+        return;
+      }
       this.cloudObservations.install(
-        `${observation.source}:${observation.latitude.toFixed(2)}:${observation.longitude.toFixed(2)}`,
-        observation
+        `${document.source}:${document.latitude.toFixed(2)}:${document.longitude.toFixed(2)}`,
+        document
       );
     });
     const nwpRequest = this.nwpProvider?.loadColumn(geo.latitude, geo.longitude);
@@ -2793,9 +2798,7 @@ export class Game {
       densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
       pressurePascals: this.atmosphericState.pressurePascals,
       temperatureKelvin: this.atmosphericState.temperatureKelvin,
-      speedOfSoundMetersPerSecond: Math.sqrt(
-        1.4 * 287.05 * this.atmosphericState.temperatureKelvin
-      ),
+      speedOfSoundMetersPerSecond: this.atmosphericState.speedOfSoundMetersPerSecond,
       relativeHumidity: this.atmosphericState.humidity,
       turbulence: this.atmosphericState.turbulence,
       precipitation: this.atmosphericState.precipitation,
@@ -2969,9 +2972,7 @@ export class Game {
       densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
       pressurePascals: this.atmosphericState.pressurePascals,
       temperatureKelvin: this.atmosphericState.temperatureKelvin,
-      speedOfSoundMetersPerSecond: Math.sqrt(
-        1.4 * 287.05 * this.atmosphericState.temperatureKelvin
-      ),
+      speedOfSoundMetersPerSecond: this.atmosphericState.speedOfSoundMetersPerSecond,
       relativeHumidity: this.atmosphericState.humidity,
       turbulence: this.atmosphericState.turbulence,
       precipitation: this.atmosphericState.precipitation,
@@ -3324,11 +3325,22 @@ export class Game {
         ...(this.atmosphericState.flowModelRunAt
           ? { flowModelRunAt: this.atmosphericState.flowModelRunAt }
           : {}),
+        flowVerticalShearPerSecond: this.atmosphericState.verticalWindShearPerSecond,
+        flowTerrainCorrectionMetersPerSecond:
+          this.atmosphericState.terrainVerticalCorrectionMetersPerSecond,
+        flowConvectiveCorrectionMetersPerSecond:
+          this.atmosphericState.convectiveVerticalCorrectionMetersPerSecond,
         satelliteProvider: satelliteProvider?.id ?? "none",
         cloudObservationCount: this.cloudObservations.count,
+        cloudObservationGridCells: this.cloudObservations.gridCellCount,
         ...(cloudObservation?.observedAt
           ? { cloudObservationTimestamp: cloudObservation.observedAt }
           : {}),
+        cloudObservationSource: this.cloudState.source,
+        cloudAssimilationWeight: this.cloudState.assimilationWeight,
+        cloudPhase: this.cloudState.phase,
+        cloudTopAGL: this.cloudState.cloudTopAGL,
+        cloudOpticalThickness: this.cloudState.opticalThickness,
         bathymetrySource: worldTelemetry.ocean.bathymetrySource,
         bathymetryDepthMeters: worldTelemetry.ocean.bathymetryDepthMeters,
         bathymetryRequests: worldTelemetry.ocean.bathymetryProvider.requests,
@@ -3563,10 +3575,27 @@ export class Game {
     // how much direct sun survives the deck, how much medium there is to
     // scatter in — reads it from here rather than recomputing its own. See
     // `AtmosphericState`.
-    const flow = this.atmosphericFlow.sampleAt(
+    const baseFlow = this.atmosphericFlow.sampleAt(
       this.altitudeState.altitudeMSL,
       this.weather.current,
       this.terrainFlowContext
+    );
+    this.cloudState = this.cloudStateField.sample(
+      this.weather.current,
+      this.cloudObservations.nearest(observer.latitude, observer.longitude),
+      Date.now(),
+      {
+        latitude: observer.latitude,
+        longitude: observer.longitude,
+        terrainElevationMSL: this.altitudeState.terrainElevationMSL,
+        flow: baseFlow
+      }
+    );
+    const flow = applyConvectiveFlowModifier(
+      baseFlow,
+      this.cloudState,
+      this.weather.current,
+      this.altitudeState.altitudeAGL
     );
     this.atmosphericState = deriveAtmosphericState({
       weather: this.weather.current,
@@ -3576,17 +3605,16 @@ export class Game {
       altitudeAGL: this.altitudeState.altitudeAGL,
       altitudeMSL: this.altitudeState.altitudeMSL,
       terrainElevationMSL: this.altitudeState.terrainElevationMSL,
-      flow
+      flow,
+      cloudState: this.cloudState
     });
-    this.cloudState = this.cloudStateField.sample(
-      this.weather.current,
-      this.cloudObservations.nearest(observer.latitude, observer.longitude)
-    );
     this.icingEnvironment = deriveIcingEnvironment({
       temperatureKelvin: this.atmosphericState.temperatureKelvin,
       relativeHumidity: this.atmosphericState.humidity,
       precipitation: this.atmosphericState.precipitation,
-      insideCloud: this.atmosphericState.insideCloud
+      insideCloud: this.atmosphericState.insideCloud,
+      cloudPhase: this.cloudState.phase,
+      cloudLiquidWaterContent: this.cloudState.liquidWaterContent
     });
     const shadowActive = this.groundShadow.update(
       this.player.position,
@@ -3618,7 +3646,22 @@ export class Game {
       this.atmosphere.getFogBandTopMSL(),
       observer.latitude,
       observer.longitude,
-      this.cloudState
+      this.cloudState,
+      this.cloudObservations.macroPatchAt(
+        observer.latitude,
+        observer.longitude,
+        Math.max(
+          100_000,
+          Math.min(
+            3_200_000,
+            Math.sqrt(
+              Math.max(0, this.altitudeState.altitudeMSL - this.altitudeState.terrainElevationMSL) *
+                2 *
+                6_378_137
+            ) * 1.08
+          )
+        )
+      )
     );
     this.rain.update(dt, this.weather.current, cameraPosition, this.altitudeState.altitudeAGL);
     this.fire.setWind(this.wind);

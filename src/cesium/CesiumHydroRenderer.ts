@@ -39,6 +39,7 @@ export class CesiumHydroRenderer {
   private readonly rivers = new Map<string, ResidentHydroPrimitive[]>();
   private readonly lakes = new Map<string, ResidentHydroPrimitive[]>();
   private metresPerPixel = 0;
+  private lodBand = -1;
 
   constructor(private readonly viewer: Viewer) {}
 
@@ -151,6 +152,11 @@ export class CesiumHydroRenderer {
 
   update(metresPerPixel: number): void {
     this.metresPerPixel = Math.max(0, metresPerPixel);
+    const nextBand = this.metresPerPixel < 70 ? 2 : this.metresPerPixel < 260 ? 1 : 0;
+    // Primitive show state changes only at the two screen-space thresholds.
+    // Avoid walking and dirtying Cesium ground commands on every flight frame.
+    if (nextBand === this.lodBand) return;
+    this.lodBand = nextBand;
     for (const entries of [...this.rivers.values(), ...this.lakes.values()])
       for (const entry of entries) entry.primitive.show = this.visible(entry.tier);
   }
