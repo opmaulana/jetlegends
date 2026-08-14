@@ -91,10 +91,12 @@ Both paths deduplicate in-flight requests and invalidate the settled ocean mask 
 arrives; render and physics sampling remain synchronous.
 
 Copernicus Marine ocean colour, wave and current data use `VITE_OCEAN_STATE_CACHE_URL`, a
-deployment-owned spatial subset endpoint. Provider credentials and NetCDF decoding stay on the
-server. Expected response values include spectral `rrs443`, `rrs560`, `rrs665`, optional chlorophyll
-and suspended matter, current east/north components, significant wave height, period, direction and
-valid time.
+deployment-owned spatial subset endpoint such as `/world/live/copernicus/latest.json`. Provider credentials and NetCDF decoding stay on
+the server. `scripts/ocean/fetch-copernicus-ocean.py` calls the official Toolbox for bounded current,
+wave and reflectance subsets, then emits a capped regular grid. Runtime bilinearly interpolates
+spectral `rrs443`, `rrs560`, `rrs665`, current east/north components, significant wave height,
+period and circular direction while retaining the last valid grid through refresh failure. The local
+annular shader consumes the same state for current advection, depth colour, shoaling and foam.
 
 ## Regional character and building grammar
 
@@ -124,28 +126,33 @@ refresh rule. The atmosphere can also request seven real GFS pressure levels fro
 endpoint. Both use bounded coordinate-cell caches and in-flight request deduplication. Configured
 deployment caches retain priority:
 
-| Variable                 | Environment setting                | Browser cadence                      |
-| ------------------------ | ---------------------------------- | ------------------------------------ |
-| GFS column               | `VITE_GFS_NWP_CACHE_URL`           | preferred cache, then Open-Meteo GFS |
-| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`         | preferred when configured            |
-| satellite cloud analysis | `VITE_CLOUD_OBSERVATION_CACHE_URL` | movement/weather refresh             |
-| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`      | provider product cadence             |
+| Variable                 | Environment setting                | Browser cadence                       |
+| ------------------------ | ---------------------------------- | ------------------------------------- |
+| GFS column               | `VITE_GFS_NWP_CACHE_URL`           | preferred cache, then Open-Meteo GFS  |
+| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`         | preferred when configured             |
+| satellite cloud analysis | `VITE_CLOUD_OBSERVATION_CACHE_URL` | one resident grid; ten-minute refresh |
+| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`      | provider product cadence              |
 
 `SatelliteProviderRegistry` also declares NASA GIBS GOES-East, GOES-West, Himawari and global VIIRS
 adapters and selects the lowest-latency enabled footprint. The imagery registry does not infer physical
-clouds from RGB in the browser. A deployment analysis service must provide low/mid/high masks,
-optical thickness, cloud-top temperature and optional motion vectors. `CloudStateField` age/confidence
-weights observations and exponentially assimilates them instead of replacing the sky. The existing
-raymarched `CloudLayer` remains the renderer; macro coverage, optical density, phase, motion and broad
-decks now come from that shared state, while meso/micro erosion remains procedural.
+clouds from RGB in the browser. `scripts/weather/fetch-goes-cloud.py` instead joins one timestamp-
+aligned GOES-19 ABI Full Disk clear-sky mask, cloud-top height, temperature, pressure, phase and
+optical-depth scan from NOAA's public unsigned AWS bucket. It projects those physical L2 products to
+a bounded geographic grid; raw NetCDF remains offline. `CloudObservationField` bilinearly samples the
+grid and produces one capped macro texture. `CloudStateField` keeps spatially separate persistent
+cells, confidence/age assimilates the observation, uses observed phase/top directly, and clearly marks
+cloud base as inferred. The existing raymarched `CloudLayer` remains the renderer; its one-draw-call
+broad deck receives the physical macro texture while meso/micro erosion remains procedural.
 
 ## Atmospheric flow and aircraft environment
 
-`AtmosphericFlowField` interpolates cached NWP pressure levels and exposes east/north/up wind,
-temperature, pressure, density, humidity and turbulence. Without NWP it uses a bounded altitude veer
-and speed profile over current weather. `applyTerrainFlowModifier` adds boundary-layer friction,
-orographic vertical motion, roughness turbulence and coastal/urban hooks. This is an evidence-
-constrained terrain-flow approximation, not a real-time Navier-Stokes solver.
+`AtmosphericFlowField` log-interpolates pressure between cached NWP levels and exposes east/north/up
+wind, vertical shear, temperature, moist-air density, Sutherland viscosity, speed of sound, humidity
+and turbulence. Without NWP it uses a bounded altitude veer and speed profile over current weather.
+`applyTerrainFlowModifier` adds boundary-layer friction, orographic vertical motion, roughness
+turbulence and coastal/urban hooks. `applyConvectiveFlowModifier` adds a bounded updraft/turbulence
+term only inside the shared cloud layer, using its liquid/ice path and precipitation. This is an
+evidence-constrained terrain/convection approximation, not a real-time Navier-Stokes solver.
 
 One `AeroEnvironmentSample` enters `FlightDynamics`. Ground velocity minus its world wind vector is
 still calculated exactly once. Density and speed of sound come from the same sample used by effects.
@@ -224,8 +231,8 @@ Mississippi pack was materialized and runtime-validated. This proves bounded ful
 one regional runtime, not worldwide runtime coverage. Real NYC and Rotterdam Overture extractions were
 also materialized.
 
-Cesium bathymetry and Open-Meteo GFS were live-validated in the NYC browser run. No Copernicus Marine
-credentials/cache or physical GOES analysis endpoint was configured. NASA GIBS selection is imagery
-availability, not cloud assimilation. JRC GSW is deferred and not required. No live Copernicus,
-GOES-assimilation, worldwide coverage, or CFD claim is made. See
-`docs/PLANETARY_WORLD_PHASE_4_2_RESULTS.md` for exact evidence and remaining gaps.
+Cesium bathymetry and Open-Meteo GFS were live-validated in the Phase 4.2 NYC browser run. Phase 4.3
+materialized and normalized one real, timestamp-aligned GOES-19 physical analysis scan. Copernicus
+credentials were absent, so only its complete worker/cache/runtime path—not live product content—was
+validated. JRC GSW is deferred and not required. No worldwide coverage or CFD claim is made. See
+`docs/PLANETARY_WORLD_PHASE_4_3_RESULTS.md` for exact evidence and remaining gaps.
