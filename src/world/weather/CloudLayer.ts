@@ -761,7 +761,9 @@ export class CloudLayer {
     this.litColor
       .copy(sunColor)
       .lerp(WHITE, THREE.MathUtils.lerp(0.48, 0.78, dayFactor))
-      .multiplyScalar(THREE.MathUtils.lerp(1.08, 0.62, storminess));
+      .multiplyScalar(
+        THREE.MathUtils.lerp(1.08, 0.62, storminess) * THREE.MathUtils.lerp(0.16, 1, dayFactor)
+      );
     this.shadowColor
       .copy(horizonColor)
       .lerp(FAIR_SHADOW, 0.58)

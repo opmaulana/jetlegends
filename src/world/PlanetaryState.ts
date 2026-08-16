@@ -12,9 +12,11 @@ import { AtmosphericFlowField } from "./weather/AtmosphericFlowField";
 import { CloudObservationField } from "./weather/CloudObservationField";
 import { CloudStateField } from "./weather/CloudStateField";
 import { WeatherObservationField } from "./weather/WeatherObservationField";
+import { LiveEnvironmentManifestProvider } from "./live/LiveEnvironmentManifest";
 
 /** One authority graph shared by render, streaming, weather and physics. */
 export class PlanetaryState {
+  readonly liveEnvironment = new LiveEnvironmentManifestProvider();
   readonly water = new WaterStateField();
   readonly surfaceWaterObservations = new SurfaceWaterObservationField();
   readonly hydroLakes = new HydroLakeField();

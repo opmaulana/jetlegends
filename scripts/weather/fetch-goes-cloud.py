@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -48,6 +49,12 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--step", type=float, default=0.5)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--scan-time", help="UTC ISO time used to find the containing hourly prefix")
+    parser.add_argument(
+        "--satellite",
+        default="goes19",
+        choices=("goes18", "goes19"),
+        help="Official NOAA public bucket/platform to normalize.",
+    )
     return parser.parse_args()
 
 
@@ -55,13 +62,13 @@ def run(*command: str) -> str:
     return subprocess.run(command, check=True, text=True, capture_output=True).stdout
 
 
-def list_prefix(product: str, time: datetime) -> list[str]:
-    prefix = f"s3://noaa-goes19/{product}/{time.year}/{time.timetuple().tm_yday:03d}/{time.hour:02d}/"
+def list_prefix(satellite: str, product: str, time: datetime) -> list[str]:
+    prefix = f"s3://noaa-{satellite}/{product}/{time.year}/{time.timetuple().tm_yday:03d}/{time.hour:02d}/"
     listing = run("aws", "s3", "ls", "--region", "us-east-1", "--no-sign-request", prefix)
     return [line.split()[-1] for line in listing.splitlines() if line.strip().endswith(".nc")]
 
 
-def fetch_aligned(target: Path, requested: datetime | None) -> dict[str, Path]:
+def fetch_aligned(target: Path, requested: datetime | None, satellite: str) -> dict[str, Path]:
     target.mkdir(parents=True, exist_ok=True)
     anchor = requested or datetime.now(timezone.utc) - timedelta(minutes=12)
     selected_names = None
@@ -70,7 +77,8 @@ def fetch_aligned(target: Path, requested: datetime | None) -> dict[str, Path]:
     for hours_back in range(4):
         candidate_hour = anchor - timedelta(hours=hours_back)
         listings = {
-            kind: list_prefix(product, candidate_hour) for kind, product in PRODUCTS.items()
+            kind: list_prefix(satellite, product, candidate_hour)
+            for kind, product in PRODUCTS.items()
         }
         # NOAA publishes companion products independently. The newest mask can
         # briefly lead height/phase/optical files, so select the newest scan
@@ -92,14 +100,16 @@ def fetch_aligned(target: Path, requested: datetime | None) -> dict[str, Path]:
         if selected_names:
             break
     if not selected_names or not selected_scan or not scan_hour:
-        raise RuntimeError("No recent complete timestamp-aligned GOES-19 Full Disk scan was found.")
+        raise RuntimeError(
+            f"No recent complete timestamp-aligned {satellite.upper()} Full Disk scan was found."
+        )
 
     files: dict[str, Path] = {}
     for kind, product in PRODUCTS.items():
         name = selected_names[kind]
         assert name is not None
         remote = (
-            f"s3://noaa-goes19/{product}/{scan_hour.year}/"
+            f"s3://noaa-{satellite}/{product}/{scan_hour.year}/"
             f"{scan_hour.timetuple().tm_yday:03d}/{scan_hour.hour:02d}/{name}"
         )
         local = target / name
@@ -223,7 +233,12 @@ def rounded(value: float, digits: int = 3) -> float | None:
     return round(float(value), digits) if math.isfinite(float(value)) else None
 
 
-def normalize(files: dict[str, Path], bbox: tuple[float, float, float, float], step: float) -> dict:
+def normalize(
+    files: dict[str, Path],
+    bbox: tuple[float, float, float, float],
+    step: float,
+    satellite: str = "goes19",
+) -> dict:
     latitudes, longitudes = target_grid(bbox, step)
     metadata = {}
     samples = {}
@@ -271,7 +286,17 @@ def normalize(files: dict[str, Path], bbox: tuple[float, float, float, float], s
             "midCoverage": rounded(mid[index]),
             "highCoverage": rounded(high[index]),
             "confidence": rounded(min(0.95, 0.55 + confidence[index] * 0.4)),
-            "source": "noaa-goes19-abi-l2",
+            "source": f"noaa-{satellite}-abi-l2",
+            "provider": "NOAA",
+            "satellite": satellite.upper().replace("GOES", "GOES-"),
+            "observedFields": [
+                "cloud-mask",
+                "cloud-top-height",
+                "cloud-top-temperature",
+                "cloud-top-pressure",
+                "cloud-phase",
+                "cloud-optical-depth",
+            ],
             "product": "ABI-L2 physical cloud composite",
             "horizontalResolutionMeters": 2_000,
         }
@@ -286,8 +311,8 @@ def normalize(files: dict[str, Path], bbox: tuple[float, float, float, float], s
         cells.append(cell)
     return {
         "schemaVersion": 1,
-        "provider": "NOAA GOES-19 ABI",
-        "source": "s3://noaa-goes19",
+        "provider": f"NOAA {satellite.upper().replace('GOES', 'GOES-')} ABI",
+        "source": f"s3://noaa-{satellite}",
         "observedAt": observed_at,
         "generatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "coverage": list(bbox),
@@ -295,6 +320,19 @@ def normalize(files: dict[str, Path], bbox: tuple[float, float, float, float], s
         "products": metadata,
         "cells": cells,
     }
+
+
+def write_json_atomic(path: Path, document: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(document, separators=(",", ":")) + "\n"
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
 
 
 def main() -> None:
@@ -309,10 +347,9 @@ def main() -> None:
         temporary = None if args.work_dir else tempfile.TemporaryDirectory(prefix="jl-goes19-")
         work = args.work_dir or Path(temporary.name)
         requested = datetime.fromisoformat(args.scan_time.replace("Z", "+00:00")) if args.scan_time else None
-        files = fetch_aligned(work, requested)
-    document = normalize(files, bbox, args.step)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(document, separators=(",", ":")) + "\n")
+        files = fetch_aligned(work, requested, args.satellite)
+    document = normalize(files, bbox, args.step, args.satellite)
+    write_json_atomic(args.output, document)
     print(json.dumps({
         "output": str(args.output),
         "observedAt": document["observedAt"],

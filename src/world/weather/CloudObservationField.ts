@@ -21,6 +21,10 @@ export interface CloudObservation {
   confidence: number;
   source: string;
   product?: string;
+  provider?: string;
+  satellite?: string;
+  observedFields?: readonly string[];
+  inferredFields?: readonly string[];
 }
 
 export interface CloudObservationGrid {
@@ -33,6 +37,7 @@ export interface CloudObservationGrid {
   gridStepDegrees: number;
   products?: Record<string, unknown>;
   cells: CloudObservation[];
+  regionId?: string;
 }
 
 export interface CloudMacroPatch {
@@ -45,17 +50,24 @@ export interface CloudMacroPatch {
   coverage: Uint8Array;
 }
 
+interface ResidentCloudGrid {
+  id: string;
+  grid: Omit<CloudObservationGrid, "cells">;
+  cells: Map<string, CloudObservation>;
+  lastUsedMilliseconds: number;
+}
+
 /** Bounded observations plus one compact, regular satellite analysis grid. */
 export class CloudObservationField {
   private readonly samples = new Map<string, CloudObservation>();
-  private grid: CloudObservationGrid | null = null;
-  private gridCells = new Map<string, CloudObservation>();
+  private readonly grids = new Map<string, ResidentCloudGrid>();
   private revisionValue = 0;
   private patchCache?: { key: string; patch: CloudMacroPatch };
 
   constructor(
     readonly maximumObservations = 256,
-    readonly maximumGridCells = 20_000
+    readonly maximumGridCells = 20_000,
+    readonly maximumResidentGrids = 4
   ) {}
 
   install(key: string, observation: CloudObservation): void {
@@ -78,8 +90,23 @@ export class CloudObservationField {
       const sanitized = sanitize(cell);
       cells.set(gridKey(sanitized.latitude, sanitized.longitude, grid.gridStepDegrees), sanitized);
     }
-    this.grid = { ...grid, cells: [] };
-    this.gridCells = cells;
+    const id = grid.regionId?.trim() || `${grid.provider}:${grid.source}`;
+    const { cells: _unusedCells, ...descriptor } = grid;
+    void _unusedCells;
+    this.grids.delete(id);
+    this.grids.set(id, {
+      id,
+      grid: descriptor,
+      cells,
+      lastUsedMilliseconds: Date.now()
+    });
+    while (this.grids.size > this.maximumResidentGrids) {
+      const oldest = [...this.grids.values()].sort(
+        (left, right) => left.lastUsedMilliseconds - right.lastUsedMilliseconds
+      )[0];
+      if (!oldest) break;
+      this.grids.delete(oldest.id);
+    }
     this.revisionValue += 1;
     this.patchCache = undefined;
   }
@@ -89,8 +116,8 @@ export class CloudObservationField {
   }
 
   sampleAt(latitude: number, longitude: number, now = Date.now()): CloudObservation | null {
-    const gridded = this.sampleGrid(latitude, longitude);
-    if (gridded) return gridded;
+    const gridded = this.sampleCandidatesAt(latitude, longitude, now);
+    if (gridded.length) return gridded[0];
     let selected: CloudObservation | null = null;
     let score = -Infinity;
     for (const sample of this.samples.values()) {
@@ -105,6 +132,29 @@ export class CloudObservationField {
     return selected;
   }
 
+  /** All physical candidates at a point, ranked without choosing provider policy. */
+  sampleCandidatesAt(
+    latitude: number,
+    longitude: number,
+    now = Date.now()
+  ): readonly CloudObservation[] {
+    const candidates: Array<{ observation: CloudObservation; score: number }> = [];
+    for (const resident of this.grids.values()) {
+      const observation = this.sampleGrid(resident, latitude, longitude);
+      if (!observation) continue;
+      resident.lastUsedMilliseconds = now;
+      const ageSeconds = Math.max(0, now - Date.parse(observation.observedAt)) / 1_000;
+      const completeness = observationCompleteness(observation);
+      candidates.push({
+        observation,
+        score: observation.confidence * completeness * Math.exp(-ageSeconds / 10_800)
+      });
+    }
+    return candidates
+      .sort((left, right) => right.score - left.score)
+      .map((candidate) => candidate.observation);
+  }
+
   /** Backward-compatible local query. */
   nearest(latitude: number, longitude: number, now = Date.now()): CloudObservation | null {
     return this.sampleAt(latitude, longitude, now);
@@ -114,9 +164,13 @@ export class CloudObservationField {
     latitude: number,
     longitude: number,
     radiusMeters: number,
-    size = 32
+    size = 32,
+    sampler: (latitude: number, longitude: number) => CloudObservation | null = (
+      sampleLatitude,
+      sampleLongitude
+    ) => this.sampleAt(sampleLatitude, sampleLongitude)
   ): CloudMacroPatch | null {
-    if (!this.grid || !this.gridCells.size) return null;
+    if (!this.grids.size) return null;
     const boundedSize = Math.max(8, Math.min(64, Math.round(size)));
     const boundedRadius = Math.max(25_000, Math.min(3_200_000, radiusMeters));
     const key = `${this.revisionValue}:${latitude.toFixed(2)}:${longitude.toFixed(2)}:${Math.round(boundedRadius / 25_000)}:${boundedSize}`;
@@ -127,7 +181,7 @@ export class CloudObservationField {
       boundedRadius / Math.max(20_000, 111_320 * Math.cos((latitude * Math.PI) / 180));
     for (let y = 0; y < boundedSize; y += 1) {
       for (let x = 0; x < boundedSize; x += 1) {
-        const sample = this.sampleGrid(
+        const sample = sampler(
           // PlaneGeometry rotates local +Y toward world -Z; row zero must be
           // geographic north so the macro mask is not mirrored north/south.
           latitude - (((y + 0.5) / boundedSize) * 2 - 1) * latitudeRadius,
@@ -152,11 +206,19 @@ export class CloudObservationField {
   }
 
   get count(): number {
-    return this.samples.size + this.gridCells.size;
+    return this.samples.size + this.gridCellCount;
   }
 
   get gridCellCount(): number {
-    return this.gridCells.size;
+    return [...this.grids.values()].reduce((sum, resident) => sum + resident.cells.size, 0);
+  }
+
+  get residentGridCount(): number {
+    return this.grids.size;
+  }
+
+  get residentGridIds(): readonly string[] {
+    return [...this.grids.keys()];
   }
 
   get revision(): number {
@@ -164,21 +226,51 @@ export class CloudObservationField {
   }
 
   get metadata() {
-    return this.grid
+    const resident = [...this.grids.values()].at(-1);
+    return resident
       ? {
-          provider: this.grid.provider,
-          observedAt: this.grid.observedAt,
-          generatedAt: this.grid.generatedAt,
-          coverage: this.grid.coverage,
-          gridStepDegrees: this.grid.gridStepDegrees,
-          products: this.grid.products ?? null
+          provider: resident.grid.provider,
+          observedAt: resident.grid.observedAt,
+          generatedAt: resident.grid.generatedAt,
+          coverage: resident.grid.coverage,
+          gridStepDegrees: resident.grid.gridStepDegrees,
+          products: resident.grid.products ?? null,
+          regionId: resident.id
         }
       : null;
   }
 
-  private sampleGrid(latitude: number, longitude: number): CloudObservation | null {
-    const grid = this.grid;
-    if (!grid) return null;
+  metadataFor(source: string) {
+    const resident = [...this.grids.values()].find(
+      (entry) =>
+        entry.grid.provider === source || entry.id === source || entry.grid.source === source
+    );
+    return resident
+      ? {
+          provider: resident.grid.provider,
+          observedAt: resident.grid.observedAt,
+          generatedAt: resident.grid.generatedAt,
+          coverage: resident.grid.coverage,
+          gridStepDegrees: resident.grid.gridStepDegrees,
+          products: resident.grid.products ?? null,
+          regionId: resident.id
+        }
+      : null;
+  }
+
+  removeGrid(id: string): void {
+    if (this.grids.delete(id)) {
+      this.revisionValue += 1;
+      this.patchCache = undefined;
+    }
+  }
+
+  private sampleGrid(
+    resident: ResidentCloudGrid,
+    latitude: number,
+    longitude: number
+  ): CloudObservation | null {
+    const grid = resident.grid;
     const [west, south, east, north] = grid.coverage;
     if (latitude < south || latitude > north || longitude < west || longitude > east) return null;
     const step = grid.gridStepDegrees;
@@ -195,7 +287,7 @@ export class CloudObservationField {
       [x1, y1, (x - x0) * (y - y0)]
     ] as const;
     const weighted = candidates.flatMap(([column, row, weight]) => {
-      const cell = this.gridCells.get(gridKey(south + row * step, west + column * step, step));
+      const cell = resident.cells.get(gridKey(south + row * step, west + column * step, step));
       return cell && weight > 0 ? [{ cell, weight }] : [];
     });
     if (!weighted.length) return null;
@@ -213,6 +305,8 @@ export class CloudObservationField {
       ...strongest.cell,
       latitude,
       longitude,
+      provider: strongest.cell.provider ?? grid.provider,
+      satellite: strongest.cell.satellite ?? grid.provider,
       lowCoverage: number("lowCoverage") ?? 0,
       midCoverage: number("midCoverage") ?? 0,
       highCoverage: number("highCoverage") ?? 0,
@@ -253,6 +347,29 @@ function sanitize(sample: CloudObservation): CloudObservation {
     ),
     confidence: clamp(sample.confidence)
   };
+}
+
+function observationCompleteness(sample: CloudObservation): number {
+  if (sample.observedFields?.length) {
+    const physical = [
+      "cloud-mask",
+      "cloud-top-height",
+      "cloud-top-temperature",
+      "cloud-top-pressure",
+      "cloud-phase",
+      "cloud-optical-depth"
+    ];
+    const observed = physical.filter((field) => sample.observedFields!.includes(field)).length;
+    return 0.55 + (observed / physical.length) * 0.45;
+  }
+  const optional = [
+    sample.cloudTopHeightMetersMSL,
+    sample.cloudTopTemperatureKelvin,
+    sample.cloudTopPressureHectopascals,
+    sample.phase,
+    sample.opticalThickness
+  ];
+  return 0.55 + (optional.filter((value) => value !== undefined).length / optional.length) * 0.45;
 }
 
 function gridKey(latitude: number, longitude: number, step: number): string {

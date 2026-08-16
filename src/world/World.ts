@@ -296,6 +296,8 @@ export class World {
     elapsed: number,
     playerPos: THREE.Vector3,
     sunDirection: THREE.Vector3,
+    horizonColour?: THREE.Color,
+    dayFactor = 1,
     camera?: THREE.Camera
   ): void {
     // Data authorities keep following the observer even when Cesium owns every
@@ -310,7 +312,7 @@ export class World {
     // a second terrain quadtree and update invisible hydrology every rAF spent
     // CPU on a world that could not contribute a pixel. Height providers and
     // runway collision remain available independently of these visual updates.
-    this.ocean.update(elapsed, sunDirection);
+    this.ocean.update(elapsed, sunDirection, horizonColour, dayFactor);
     // Keep the ocean centred under the player so the finite water plane always
     // reaches the horizon in an endless world.
     this.ocean.mesh.position.x = playerPos.x;

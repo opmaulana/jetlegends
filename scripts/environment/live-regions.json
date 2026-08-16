@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "ocean": [
+    { "id": "north-atlantic", "bbox": [-80, 25, -42, 55], "step": 0.25 },
+    { "id": "north-sea", "bbox": [-12, 47, 16, 67], "step": 0.25 },
+    { "id": "mediterranean", "bbox": [-8, 29, 38, 47], "step": 0.25 },
+    { "id": "arabian-sea", "bbox": [42, 5, 78, 28], "step": 0.25 },
+    { "id": "persian-gulf", "bbox": [46, 20, 60, 31], "step": 0.2 },
+    { "id": "bay-of-bengal", "bbox": [76, 5, 101, 26], "step": 0.25 },
+    { "id": "west-pacific", "bbox": [110, -10, 155, 38], "step": 0.3 },
+    { "id": "caribbean", "bbox": [-90, 8, -58, 28], "step": 0.25 }
+  ],
+  "weather": [
+    {
+      "id": "goes19-americas",
+      "kind": "goes",
+      "satellite": "goes19",
+      "bbox": [-130, 5, -20, 65],
+      "step": 0.6,
+      "confidence": 0.94,
+      "featherDegrees": 4
+    },
+    {
+      "id": "goes18-east-pacific",
+      "kind": "goes",
+      "satellite": "goes18",
+      "bbox": [-180, -10, -90, 65],
+      "step": 0.6,
+      "confidence": 0.92,
+      "featherDegrees": 4
+    },
+    {
+      "id": "goes18-west-pacific",
+      "kind": "goes",
+      "satellite": "goes18",
+      "bbox": [120, -10, 180, 50],
+      "step": 0.5,
+      "confidence": 0.82,
+      "featherDegrees": 5
+    },
+    {
+      "id": "eumetsat-europe-africa",
+      "kind": "eumetsat",
+      "platform": "MTG-I1",
+      "bbox": [-65, -60, 65, 70],
+      "step": 1.0,
+      "confidence": 0.94,
+      "featherDegrees": 4,
+      "optional": true
+    }
+  ],
+  "restrictedProviders": [
+    {
+      "provider": "JMA",
+      "platform": "Himawari-9",
+      "product": "HCAI physical cloud analysis",
+      "status": "runtime-supported-but-not-publicly-materialized",
+      "reason": "JMA real-time HCAI distribution requires an authorized NMHS, JDDS, or HimawariCloud account"
+    }
+  ]
+}

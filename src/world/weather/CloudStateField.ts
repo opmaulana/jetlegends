@@ -90,9 +90,19 @@ export class CloudStateField {
     );
     const modelEast = Math.cos(weather.windDirection) * weather.windSpeed;
     const modelNorth = Math.sin(weather.windDirection) * weather.windSpeed;
+    const modelOpticalThickness = 2 + weather.cloudiness * 15;
+    const opticalObserved = observation
+      ? observation.observedFields
+        ? observation.observedFields.includes("cloud-optical-depth")
+        : Number.isFinite(observation.opticalThickness)
+      : false;
     const opticalThickness = Math.max(
       0,
-      lerp(2 + weather.cloudiness * 15, observation?.opticalThickness ?? 0, assimilationWeight)
+      lerp(
+        modelOpticalThickness,
+        opticalObserved ? observation!.opticalThickness : modelOpticalThickness,
+        assimilationWeight
+      )
     );
     const phase = physicalPhase(observation, context?.flow?.temperatureKelvin);
     const waterPath = clamp01(opticalThickness / 35) * clamp01(Math.max(low, mid, high));

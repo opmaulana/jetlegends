@@ -37,8 +37,16 @@ import {
 } from "../world/weather/IcingEnvironmentState";
 import { WakeVortexField } from "../aircraft/WakeVortexField";
 import { getPlanetaryState } from "../world/PlanetaryState";
+import {
+  auditLiveEnvironmentRoute,
+  PHASE_44_CERTIFICATION_ROUTE
+} from "../world/live/LiveEnvironmentRouteQa";
 import { CachedCloudObservationProvider } from "../world/weather/CachedCloudObservationProvider";
 import { SatelliteProviderRegistry } from "../world/weather/SatelliteProviderRegistry";
+import {
+  SatelliteCloudAuthorityRouter,
+  type CloudAuthoritySelection
+} from "../world/weather/SatelliteCloudAuthorityRouter";
 import { PlanetaryDebugController } from "../world/PlanetaryDebug";
 import { nextImageryDebugMode } from "../cesium/PlanetImagery";
 import {
@@ -302,7 +310,14 @@ export class Game {
   private readonly atmosphericFlow: AtmosphericFlowField;
   private readonly nwpProvider = configuredNwpProvider();
   private readonly cloudObservations: CloudObservationField;
-  private readonly cloudObservationProvider = new CachedCloudObservationProvider();
+  private readonly cloudObservationProvider = new CachedCloudObservationProvider(
+    undefined,
+    this.planetaryState.liveEnvironment
+  );
+  private readonly cloudAuthorityRouter = new SatelliteCloudAuthorityRouter(
+    this.planetaryState.liveEnvironment
+  );
+  private cloudAuthoritySelection: CloudAuthoritySelection;
   private readonly satelliteProviders = SatelliteProviderRegistry.defaults();
   private readonly planetaryDebug = new PlanetaryDebugController();
   private readonly cloudStateField: CloudStateField;
@@ -559,6 +574,7 @@ export class Game {
     this.atmosphericFlow = this.planetaryState.atmosphericFlow;
     this.cloudObservations = this.planetaryState.cloudObservations;
     this.cloudStateField = this.planetaryState.cloudState;
+    this.cloudAuthoritySelection = this.cloudAuthorityRouter.telemetry;
     this.cloudState = this.cloudStateField.sample(WEATHER_PRESETS[0], null);
     this.frameGovernor = new FrameBudgetGovernor({
       quality: this.settings.quality,
@@ -585,17 +601,23 @@ export class Game {
         debug: this.planetaryDebug,
         telemetry: () => ({
           world: this.world.planetaryTelemetry,
+          liveEnvironment: this.planetaryState.liveEnvironment.telemetry,
           weatherObservations: this.weatherObservations.count,
           cloudObservations: this.cloudObservations.count,
+          cloudCache: this.cloudObservationProvider.telemetry,
+          cloudAuthority: this.cloudAuthoritySelection,
+          observer: { ...this.origin.currentObserverGeodetic },
+          liveRouteQa: () => {
+            const index = this.planetaryState.liveEnvironment.index;
+            return index ? auditLiveEnvironmentRoute(index) : null;
+          },
+          runLongRouteQa: (dwellMilliseconds = 500) =>
+            this.runLiveEnvironmentRouteQa(dwellMilliseconds),
           cloudState: this.cloudState,
           flow: this.atmosphericState.flowSource,
           icing: this.icingEnvironment,
           wakeVortices: this.wakeVortices.activeCount,
-          satelliteProvider:
-            this.satelliteProviders.select(
-              this.origin.currentObserverGeodetic.latitude,
-              this.origin.currentObserverGeodetic.longitude
-            )?.id ?? "none",
+          satelliteProvider: this.cloudAuthoritySelection.sources[0]?.satellite ?? "none",
           debugMode: this.planetaryDebug.mode
         })
       };
@@ -1074,17 +1096,26 @@ export class Game {
       );
       this.weather.setObservation(observation);
     });
-    void this.cloudObservationProvider.load(geo.latitude, geo.longitude).then((document) => {
-      if (!document || this.disposed) return;
-      if ("cells" in document) {
-        this.cloudObservations.installGrid(document);
-        return;
-      }
-      this.cloudObservations.install(
-        `${document.source}:${document.latitude.toFixed(2)}:${document.longitude.toFixed(2)}`,
-        document
-      );
-    });
+    void this.cloudObservationProvider
+      .load(
+        geo.latitude,
+        geo.longitude,
+        -this.player.state.velocity.x,
+        this.player.state.velocity.z
+      )
+      .then((documents) => {
+        if (this.disposed) return;
+        for (const document of documents) {
+          if ("cells" in document) {
+            this.cloudObservations.installGrid(document);
+            continue;
+          }
+          this.cloudObservations.install(
+            `${document.source}:${document.latitude.toFixed(2)}:${document.longitude.toFixed(2)}`,
+            document
+          );
+        }
+      });
     const nwpRequest = this.nwpProvider?.loadColumn(geo.latitude, geo.longitude);
     if (nwpRequest) {
       void nwpRequest
@@ -2395,7 +2426,75 @@ export class Game {
       originECEF: this.origin.currentOriginECEF,
       rebases: this.rebaseCount,
       terrain: this.world.terrainStats,
-      provider: this.world.terrainProviderName
+      provider: this.world.terrainProviderName,
+      liveEnvironment: this.planetaryState.liveEnvironment.telemetry,
+      cloudCache: this.cloudObservationProvider.telemetry,
+      cloudAuthority: this.cloudAuthoritySelection,
+      oceanCache: this.world.planetaryTelemetry.ocean.oceanDataProvider
+    };
+  }
+
+  /** DEV-only sequential teleport audit of provider/cache lifecycle. */
+  async runLiveEnvironmentRouteQa(dwellMilliseconds = 500) {
+    if (!import.meta.env.DEV) return null;
+    const results = [];
+    const boundedDwell = THREE.MathUtils.clamp(dwellMilliseconds, 100, 5_000);
+    for (const point of PHASE_44_CERTIFICATION_ROUTE) {
+      if (this.disposed) break;
+      this.teleportTo(point.latitude, point.longitude, 11_582);
+      this.weatherRefreshTimer = 0;
+      const started = performance.now();
+      const minimumDwellDeadline = started + boundedDwell;
+      const deadline = started + Math.max(4_000, boundedDwell);
+      do {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+        const liveEnvironment = this.planetaryState.liveEnvironment.telemetry;
+        const cloudPending = this.cloudObservationProvider.telemetry.pending;
+        const oceanPending = this.world.planetaryTelemetry.ocean.oceanDataProvider.regionalPending;
+        if (
+          performance.now() >= deadline ||
+          (performance.now() >= minimumDwellDeadline &&
+            liveEnvironment.revision !== null &&
+            liveEnvironment.pending + cloudPending + oceanPending === 0)
+        )
+          break;
+      } while (!this.disposed);
+      const cloud = this.cloudAuthoritySelection;
+      const ocean = this.world.planetaryTelemetry.ocean;
+      results.push({
+        name: point.name,
+        latitude: point.latitude,
+        longitude: point.longitude,
+        cloud: {
+          mode: cloud.mode,
+          sources: cloud.sources,
+          fallbackReason: cloud.fallbackReason,
+          stateSource: this.cloudState.source
+        },
+        ocean: {
+          source: ocean.oceanDataProvider.source,
+          activeRegions: ocean.oceanDataProvider.activeRegions,
+          nextRegion: ocean.oceanDataProvider.nextRegion,
+          residentRegions: ocean.oceanDataProvider.residentRegions,
+          appearanceValidAt: ocean.oceanDataProvider.appearanceValidAt,
+          waveValidAt: ocean.oceanDataProvider.waveValidAt,
+          currentValidAt: ocean.oceanDataProvider.currentValidAt,
+          residentBytes: ocean.oceanDataProvider.residentBytes
+        },
+        atmosphere: {
+          source: this.atmosphericState.flowSource,
+          validAt: this.atmosphericState.flowValidAt,
+          temperatureKelvin: this.atmosphericState.temperatureKelvin,
+          pressurePascals: this.atmosphericState.pressurePascals
+        },
+        canvases: document.querySelectorAll("canvas").length
+      });
+    }
+    return {
+      revision: this.planetaryState.liveEnvironment.telemetry.revision,
+      results,
+      cloudCache: this.cloudObservationProvider.telemetry,
+      oceanCache: this.world.planetaryTelemetry.ocean.oceanDataProvider
     };
   }
 
@@ -3274,9 +3373,12 @@ export class Game {
     const civilization = this.cesium?.performance.civilizationTelemetry;
     const worldTelemetry = this.world.planetaryTelemetry;
     const observer = this.origin.currentObserverGeodetic;
-    const cloudObservation = this.cloudObservations.nearest(observer.latitude, observer.longitude);
+    const cloudObservation = this.cloudAuthoritySelection.observation;
     const satelliteProvider = this.satelliteProviders.select(observer.latitude, observer.longitude);
     const cloudMetadata = this.cloudObservations.metadata;
+    const liveManifest = this.planetaryState.liveEnvironment.telemetry;
+    const cloudCache = this.cloudObservationProvider.telemetry;
+    const oceanCache = worldTelemetry.ocean.oceanDataProvider;
     const cloudObservedAtMilliseconds = cloudObservation?.observedAt
       ? Date.parse(cloudObservation.observedAt)
       : Number.NaN;
@@ -3416,7 +3518,8 @@ export class Game {
         flowWindNorthMetersPerSecond: this.atmosphericState.wind.z,
         flowWindUpMetersPerSecond: this.atmosphericState.wind.y,
         flowTurbulence: this.atmosphericState.turbulence,
-        satelliteProvider: satelliteProvider?.id ?? "none",
+        satelliteProvider:
+          this.cloudAuthoritySelection.sources[0]?.satellite ?? satelliteProvider?.id ?? "none",
         satelliteProducts: cloudMetadata?.products
           ? Object.values(cloudMetadata.products).flatMap((entry) => {
               if (!entry || typeof entry !== "object" || !("product" in entry)) return [];
@@ -3433,6 +3536,28 @@ export class Game {
           : null,
         cloudObservationConfidence: cloudObservation?.confidence ?? 0,
         cloudObservationSource: this.cloudState.source,
+        cloudAuthorityMode: this.cloudAuthoritySelection.mode,
+        cloudTransitionWeight: this.cloudAuthoritySelection.transitionWeight,
+        cloudFallbackReason: this.cloudAuthoritySelection.fallbackReason,
+        cloudAuthoritySources: this.cloudAuthoritySelection.sources,
+        liveManifestRevision: liveManifest.revision,
+        liveManifestGeneratedAt: liveManifest.generatedAt,
+        liveManifestWeatherRegions: liveManifest.weatherRegions,
+        liveManifestOceanRegions: liveManifest.oceanRegions,
+        liveManifestRequests: liveManifest.requests,
+        liveManifestCacheHits: liveManifest.cacheHits,
+        liveManifestPending: liveManifest.pending,
+        liveManifestFailures: liveManifest.failures,
+        liveManifestRetries: liveManifest.retries,
+        liveManifestResidentBytes: liveManifest.residentBytes,
+        cloudCacheRequests: cloudCache.requests,
+        cloudCacheHits: cloudCache.cacheHits,
+        cloudCacheRetries: cloudCache.retries,
+        cloudCacheFailures: cloudCache.failures,
+        cloudCachePending: cloudCache.pending,
+        cloudCacheResidentRegions: cloudCache.residentRegions,
+        cloudCacheNextRegion: cloudCache.nextRegion,
+        cloudCacheResidentBytes: cloudCache.residentBytes,
         cloudAssimilationWeight: this.cloudState.assimilationWeight,
         cloudPhase: this.cloudState.phase,
         cloudBaseAGL: this.cloudState.cloudBaseAGL,
@@ -3461,6 +3586,15 @@ export class Game {
         oceanDataConfigured: worldTelemetry.ocean.oceanDataProvider.configured,
         oceanDataGridCells: worldTelemetry.ocean.oceanDataProvider.gridCells,
         oceanDataSchemaVersion: worldTelemetry.ocean.oceanDataProvider.schemaVersion,
+        oceanDataRequests: oceanCache.requests,
+        oceanDataCacheHits: oceanCache.cacheHits,
+        oceanDataRetries: oceanCache.retries,
+        oceanDataFailures: oceanCache.failed,
+        oceanDataPending: oceanCache.pending + oceanCache.regionalPending,
+        oceanDataActiveRegions: oceanCache.activeRegions,
+        oceanDataResidentRegions: oceanCache.residentRegions,
+        oceanDataNextRegion: oceanCache.nextRegion,
+        oceanDataResidentBytes: oceanCache.residentBytes,
         oceanColourSource: worldTelemetry.ocean.oceanColourSource,
         ...(worldTelemetry.ocean.oceanColourValidTime
           ? { oceanColourValidTime: worldTelemetry.ocean.oceanColourValidTime }
@@ -3718,9 +3852,14 @@ export class Game {
       this.weather.current,
       this.terrainFlowContext
     );
+    this.cloudAuthoritySelection = this.cloudAuthorityRouter.route(
+      this.cloudObservations,
+      observer.latitude,
+      observer.longitude
+    );
     this.cloudState = this.cloudStateField.sample(
       this.weather.current,
-      this.cloudObservations.nearest(observer.latitude, observer.longitude),
+      this.cloudAuthoritySelection.observation,
       Date.now(),
       {
         latitude: observer.latitude,
@@ -3798,7 +3937,10 @@ export class Game {
                 6_378_137
             ) * 1.08
           )
-        )
+        ),
+        undefined,
+        (sampleLatitude, sampleLongitude) =>
+          this.cloudAuthorityRouter.sample(this.cloudObservations, sampleLatitude, sampleLongitude)
       )
     );
     this.rain.update(dt, this.weather.current, cameraPosition, this.altitudeState.altitudeAGL);
@@ -3814,6 +3956,8 @@ export class Game {
       elapsed,
       this.player.position,
       this.sunDirection,
+      this.horizonColor,
+      this.atmosphere.dayFactor,
       this.sceneManager.camera
     );
   }

@@ -166,7 +166,9 @@ button {
   backdrop-filter: blur(6px);
 }
 
-.overlay--front { z-index: 85; }
+.overlay--front {
+  z-index: 85;
+}
 
 /* ── Loading screen ──────────────────────────────────────────────────────── */
 
@@ -264,7 +266,12 @@ button {
   flex-direction: column;
   justify-content: space-between;
   padding: clamp(24px, 5vw, 64px);
-  background: linear-gradient(105deg, rgba(4, 7, 12, 0.9) 0%, rgba(4, 7, 12, 0.45) 42%, transparent 72%);
+  background: linear-gradient(
+    105deg,
+    rgba(4, 7, 12, 0.9) 0%,
+    rgba(4, 7, 12, 0.45) 42%,
+    transparent 72%
+  );
   animation: fadeIn 0.5s ease;
   overflow: hidden;
   overscroll-behavior: none;
@@ -348,7 +355,10 @@ button {
   background: rgba(6, 12, 19, 0.6);
   color: var(--text-dim);
   text-align: left;
-  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease;
 }
 
 .worldPicker__option:hover:not(:disabled) {
@@ -464,7 +474,9 @@ button {
   color: #bdf7f4;
 }
 
-.btn--zen:hover { border-color: var(--accent); }
+.btn--zen:hover {
+  border-color: var(--accent);
+}
 
 .menu__footer {
   display: flex;
@@ -725,7 +737,9 @@ input[type="range"] {
   font: inherit;
 }
 
-.airportSearch input::placeholder { color: var(--text-faint); }
+.airportSearch input::placeholder {
+  color: var(--text-faint);
+}
 
 .airportList {
   flex: 1;
@@ -749,9 +763,13 @@ input[type="range"] {
   letter-spacing: 0.08em;
 }
 
-.airportRow__identity { min-width: 0; }
+.airportRow__identity {
+  min-width: 0;
+}
 .airportRow__identity strong,
-.airportRow__identity span { display: block; }
+.airportRow__identity span {
+  display: block;
+}
 .airportRow__identity strong {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -765,7 +783,10 @@ input[type="range"] {
   font-size: 10.5px;
 }
 
-.airportRow__actions { display: flex; gap: 7px; }
+.airportRow__actions {
+  display: flex;
+  gap: 7px;
+}
 .airportRow__actions button {
   display: inline-flex;
   align-items: center;
@@ -776,11 +797,22 @@ input[type="range"] {
   color: var(--text-dim);
   font-size: 11px;
 }
-.airportRow__actions button:hover { border-color: var(--stroke-strong); color: var(--text); }
-.airportRow__actions button[data-primary="true"] { border-color: var(--accent); color: var(--accent); }
+.airportRow__actions button:hover {
+  border-color: var(--stroke-strong);
+  color: var(--text);
+}
+.airportRow__actions button[data-primary="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
-.airportPanel__source { padding-top: 12px; line-height: 1.5; }
-.airportPanel__error { color: var(--danger); }
+.airportPanel__source {
+  padding-top: 12px;
+  line-height: 1.5;
+}
+.airportPanel__error {
+  color: var(--danger);
+}
 .airportPanel__empty {
   min-height: 180px;
   display: grid;
@@ -819,8 +851,13 @@ input[type="range"] {
   line-height: 1.6;
 }
 
-.zenPanel__search { flex: 0 0 auto; margin-bottom: 12px; }
-.zenPanel__list { min-height: 0; }
+.zenPanel__search {
+  flex: 0 0 auto;
+  margin-bottom: 12px;
+}
+.zenPanel__list {
+  min-height: 0;
+}
 
 .zenCoordinate {
   display: flex;
@@ -837,8 +874,13 @@ input[type="range"] {
 
 .zenCoordinate span,
 .zenCoordinate strong,
-.zenCoordinate small { display: block; }
-.zenCoordinate small { margin-top: 3px; color: var(--text-faint); }
+.zenCoordinate small {
+  display: block;
+}
+.zenCoordinate small {
+  margin-top: 3px;
+  color: var(--text-faint);
+}
 
 /* ── Atomic airport transition ─────────────────────────────────────────── */
 
@@ -849,9 +891,7 @@ input[type="range"] {
   display: grid;
   place-items: center;
   padding: 28px;
-  background:
-    radial-gradient(circle at 50% 45%, rgba(18, 36, 48, 0.38), transparent 42%),
-    #03060a;
+  background: radial-gradient(circle at 50% 45%, rgba(18, 36, 48, 0.38), transparent 42%), #03060a;
   animation: fadeIn 0.22s ease;
 }
 
@@ -924,8 +964,12 @@ input[type="range"] {
 }
 
 @keyframes flightLaunchScan {
-  from { transform: translateX(-110%); }
-  to { transform: translateX(290%); }
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(290%);
+  }
 }
 
 .airportLoading {
@@ -1033,10 +1077,20 @@ input[type="range"] {
 }
 
 @media (max-width: 720px) {
-  .airportToolbar { align-items: stretch; flex-direction: column; }
-  .airportSearch { width: 100%; }
-  .airportRow { grid-template-columns: 54px 1fr; }
-  .airportRow__actions { grid-column: 1 / -1; justify-content: flex-end; }
+  .airportToolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .airportSearch {
+    width: 100%;
+  }
+  .airportRow {
+    grid-template-columns: 54px 1fr;
+  }
+  .airportRow__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
 }
 
 /* ── HUD ─────────────────────────────────────────────────────────────────── */
@@ -1157,14 +1211,37 @@ input[type="range"] {
   stroke-linejoin: round;
   stroke-width: 0.9;
 }
-.miniMap__route { fill: none; stroke: var(--accent); stroke-width: 0.72; stroke-dasharray: 2 1.8; }
-.miniMap__destination { fill: var(--warm); stroke: rgba(255, 255, 255, 0.8); stroke-width: 0.65; }
-.miniMap__destination--edge { filter: drop-shadow(0 0 2px rgba(255, 183, 111, 0.8)); }
-.miniMap__aircraft { fill: #edffff; stroke: var(--accent); stroke-width: 0.38; }
+.miniMap__route {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 0.72;
+  stroke-dasharray: 2 1.8;
+}
+.miniMap__destination {
+  fill: var(--warm);
+  stroke: rgba(255, 255, 255, 0.8);
+  stroke-width: 0.65;
+}
+.miniMap__destination--edge {
+  filter: drop-shadow(0 0 2px rgba(255, 183, 111, 0.8));
+}
+.miniMap__aircraft {
+  fill: #edffff;
+  stroke: var(--accent);
+  stroke-width: 0.38;
+}
 
 /* Live traffic contacts: present but subordinate to the player's own symbol. */
-.miniMap__trafficMark { fill: rgba(255, 206, 148, 0.92); stroke: rgba(24, 16, 8, 0.55); stroke-width: 0.22; }
-.miniMap__trafficMark--ground { fill: rgba(168, 186, 196, 0.72); stroke: rgba(16, 22, 26, 0.5); stroke-width: 0.22; }
+.miniMap__trafficMark {
+  fill: rgba(255, 206, 148, 0.92);
+  stroke: rgba(24, 16, 8, 0.55);
+  stroke-width: 0.22;
+}
+.miniMap__trafficMark--ground {
+  fill: rgba(168, 186, 196, 0.72);
+  stroke: rgba(16, 22, 26, 0.5);
+  stroke-width: 0.22;
+}
 /* Where each contact has come from. Map only — the sky itself stays clean. */
 .miniMap__trafficTrack {
   fill: none;
@@ -1192,7 +1269,11 @@ input[type="range"] {
   text-shadow: 0 2px 12px rgba(0, 0, 0, 0.9);
 }
 
-.zenStatus__top { display: flex; justify-content: flex-end; gap: 12px; }
+.zenStatus__top {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
 .zenStatus__top strong,
 .zenStatus__top span {
   color: var(--accent);
@@ -1209,12 +1290,20 @@ input[type="range"] {
 }
 
 /* Training lesson rows have no airport-code column. */
-.trainingRow { grid-template-columns: minmax(260px, 1fr) auto; }
+.trainingRow {
+  grid-template-columns: minmax(260px, 1fr) auto;
+}
 
 /* Instructor banner: shares the Zen banner frame, sits below it if both show. */
-.trainingStatus { top: 252px; }
-.trainingStatus p { font-size: 10px; }
-.trainingStatus__hint { color: var(--warm, #ffb76f) !important; }
+.trainingStatus {
+  top: 252px;
+}
+.trainingStatus p {
+  font-size: 10px;
+}
+.trainingStatus__hint {
+  color: var(--warm, #ffb76f) !important;
+}
 .trainingEntry {
   display: block;
   color: rgba(226, 241, 244, 0.5);
@@ -1230,9 +1319,15 @@ input[type="range"] {
   text-transform: uppercase;
   font-variant-numeric: tabular-nums;
 }
-.hud__fps--good { color: #6ee7b7; }
-.hud__fps--ok { color: #fcd34d; }
-.hud__fps--poor { color: #fca5a5; }
+.hud__fps--good {
+  color: #6ee7b7;
+}
+.hud__fps--ok {
+  color: #fcd34d;
+}
+.hud__fps--poor {
+  color: #fca5a5;
+}
 
 /* Heading ribbon */
 .compass {
@@ -1845,4 +1940,114 @@ kbd {
   background: transparent;
   color: var(--text-dim);
   cursor: pointer;
+}
+
+.liveEnvironmentMap {
+  position: fixed;
+  right: 18px;
+  bottom: 54px;
+  z-index: 30;
+  width: min(540px, calc(100vw - 36px));
+  padding: 10px;
+  border: 1px solid rgba(63, 220, 224, 0.32);
+  border-radius: 10px;
+  background: rgba(2, 8, 14, 0.9);
+  box-shadow: 0 12px 45px rgba(0, 0, 0, 0.5);
+  color: var(--text-dim);
+  font: 10px/1.35 var(--mono);
+  pointer-events: none;
+}
+
+.liveEnvironmentMap header,
+.liveEnvironmentMap__legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.liveEnvironmentMap header {
+  margin-bottom: 7px;
+  color: var(--accent);
+  letter-spacing: 0.12em;
+}
+
+.liveEnvironmentMap svg {
+  display: block;
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #02060a;
+}
+
+.liveEnvironmentMap__missing {
+  fill: #03070b;
+}
+
+.liveEnvironmentMap__grid {
+  stroke: rgba(150, 190, 205, 0.1);
+  stroke-width: 0.6;
+}
+
+.liveEnvironmentMap__ocean,
+.liveEnvironmentMap__weather {
+  vector-effect: non-scaling-stroke;
+}
+
+.liveEnvironmentMap__ocean {
+  fill: rgba(34, 207, 224, 0.11);
+  stroke: rgba(34, 207, 224, 0.52);
+  stroke-width: 1;
+}
+
+.liveEnvironmentMap__weather {
+  fill: rgba(255, 174, 74, 0.1);
+  stroke: rgba(255, 174, 74, 0.58);
+  stroke-width: 1;
+  stroke-dasharray: 4 2;
+}
+
+.liveEnvironmentMap .is-resident {
+  fill-opacity: 0.58;
+  stroke-width: 2;
+}
+
+.liveEnvironmentMap .is-active {
+  fill: rgba(34, 244, 224, 0.34);
+  stroke: #5dfff1;
+}
+
+.liveEnvironmentMap .is-next {
+  stroke: #fff57d;
+  stroke-dasharray: 2 2;
+}
+
+.liveEnvironmentMap .is-stale {
+  fill: rgba(255, 62, 78, 0.18);
+  stroke: #ff5362;
+}
+
+.liveEnvironmentMap__route {
+  fill: #f4f7f8;
+  stroke: #05080a;
+  stroke-width: 0.8;
+}
+
+.liveEnvironmentMap__route.is-missing {
+  fill: #ff5362;
+}
+
+.liveEnvironmentMap__observer {
+  fill: #ffffff;
+  stroke: #45f8ee;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.liveEnvironmentMap__legend {
+  margin-top: 6px;
+  color: var(--text-faint);
+}
+
+.liveEnvironmentMap p {
+  margin: 5px 0 0;
+  color: var(--text);
 }

@@ -17,6 +17,8 @@ export const PLANETARY_DEBUG_MODES = [
   "GHSL MORPHOLOGY",
   "BUILDING GRAMMAR",
   "SATELLITE CLOUD MASK",
+  "SATELLITE AUTHORITY",
+  "LIVE CACHE REGIONS",
   "CLOUD TOP",
   "CLOUD OPTICAL DEPTH",
   "CLOUD PHASE",
@@ -29,7 +31,7 @@ export const PLANETARY_DEBUG_MODES = [
   "WAKE VORTICES"
 ] as const;
 
-export type PlanetaryDebugMode = typeof PLANETARY_DEBUG_MODES[number];
+export type PlanetaryDebugMode = (typeof PLANETARY_DEBUG_MODES)[number];
 
 export function nextPlanetaryDebugMode(mode: PlanetaryDebugMode): PlanetaryDebugMode {
   const index = PLANETARY_DEBUG_MODES.indexOf(mode);
@@ -42,7 +44,9 @@ export class PlanetaryDebugController {
 
   constructor() {
     if (!import.meta.env.DEV || typeof window === "undefined") return;
-    const requested = new URLSearchParams(window.location.search).get("planetaryDebug")?.toUpperCase();
+    const requested = new URLSearchParams(window.location.search)
+      .get("planetaryDebug")
+      ?.toUpperCase();
     if (PLANETARY_DEBUG_MODES.includes(requested as PlanetaryDebugMode)) {
       this.modeValue = requested as PlanetaryDebugMode;
     }

@@ -356,6 +356,26 @@ export function DevTelemetryPanel(): JSX.Element | null {
               value={`${telemetry.environment.satelliteProvider} / ${telemetry.environment.cloudObservationTimestamp ?? "no assimilated observation"}`}
             />
             <Row
+              label="cloud authority / handoff"
+              value={`${telemetry.environment.cloudAuthorityMode} / ${(telemetry.environment.cloudTransitionWeight * 100).toFixed(1)}%${telemetry.environment.cloudFallbackReason ? ` · ${telemetry.environment.cloudFallbackReason}` : ""}`}
+            />
+            <Row
+              label="live manifest / regions"
+              value={`${telemetry.environment.liveManifestRevision ?? "not loaded"} / W${telemetry.environment.liveManifestWeatherRegions} O${telemetry.environment.liveManifestOceanRegions} · ${(telemetry.environment.liveManifestResidentBytes / 1024).toFixed(1)} KiB`}
+            />
+            <Row
+              label="manifest req/hit/retry/fail/pending"
+              value={`${telemetry.environment.liveManifestRequests} / ${telemetry.environment.liveManifestCacheHits} / ${telemetry.environment.liveManifestRetries} / ${telemetry.environment.liveManifestFailures} / ${telemetry.environment.liveManifestPending}`}
+            />
+            <Row
+              label="cloud req/hit/retry/fail/pending"
+              value={`${telemetry.environment.cloudCacheRequests} / ${telemetry.environment.cloudCacheHits} / ${telemetry.environment.cloudCacheRetries} / ${telemetry.environment.cloudCacheFailures} / ${telemetry.environment.cloudCachePending}`}
+            />
+            <Row
+              label="cloud active / predicted"
+              value={`${telemetry.environment.cloudCacheResidentRegions.join(", ") || "fallback"} / ${telemetry.environment.cloudCacheNextRegion ?? "none"}`}
+            />
+            <Row
               label="sat products / age"
               value={`${telemetry.environment.satelliteProducts.join(", ") || "none"} / ${telemetry.environment.cloudObservationAgeHours?.toFixed(2) ?? "n/a"} h`}
             />
@@ -398,6 +418,18 @@ export function DevTelemetryPanel(): JSX.Element | null {
             <Row
               label="ocean cache schema / cells"
               value={`v${telemetry.environment.oceanDataSchemaVersion ?? "-"} / ${telemetry.environment.oceanDataGridCells}`}
+            />
+            <Row
+              label="ocean req/hit/retry/fail/pending"
+              value={`${telemetry.environment.oceanDataRequests} / ${telemetry.environment.oceanDataCacheHits} / ${telemetry.environment.oceanDataRetries} / ${telemetry.environment.oceanDataFailures} / ${telemetry.environment.oceanDataPending}`}
+            />
+            <Row
+              label="ocean active / predicted"
+              value={`${telemetry.environment.oceanDataActiveRegions.join(", ") || "fallback"} / ${telemetry.environment.oceanDataNextRegion ?? "none"}`}
+            />
+            <Row
+              label="ocean resident / memory"
+              value={`${telemetry.environment.oceanDataResidentRegions.join(", ") || "none"} / ${(telemetry.environment.oceanDataResidentBytes / 1024).toFixed(1)} KiB`}
             />
             <Row
               label="colour valid / freshness"

@@ -33,10 +33,16 @@ export class OceanSystem {
   private lastStateUpdate = -Infinity;
   private currentState: OceanStateSample;
   private triangleCount = 0;
+  private readonly planetaryState = getPlanetaryState();
   private readonly bathymetryProvider = new CesiumBathymetryProvider();
-  private readonly oceanDataProvider = new CachedOceanDataProvider();
-  private readonly oceanMask = getPlanetaryState().oceanMask;
-  private readonly semanticWater = getPlanetaryState().semanticWater;
+  private readonly oceanDataProvider = new CachedOceanDataProvider(
+    undefined,
+    undefined,
+    undefined,
+    this.planetaryState.liveEnvironment
+  );
+  private readonly oceanMask = this.planetaryState.oceanMask;
+  private readonly semanticWater = this.planetaryState.semanticWater;
   private readonly maskData = new Uint8Array(MASK_SIZE * MASK_SIZE * 4);
   private readonly maskTexture = new THREE.DataTexture(
     this.maskData,
@@ -53,10 +59,13 @@ export class OceanSystem {
   private oceanMaskRevision = -1;
   private observedOceanMaskRevision = -1;
   private semanticWaterChangedElapsed = -Infinity;
+  private lastObservationMilliseconds = Number.NaN;
+  private velocityEastMetersPerSecond = 0;
+  private velocityNorthMetersPerSecond = 0;
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
-    this.state = getPlanetaryState().ocean;
+    this.state = this.planetaryState.ocean;
     this.bathymetryProvider.attach(this.state.bathymetry, this.oceanMask);
     this.state.appearance.setSampler(this.oceanDataProvider.appearanceSampler);
     this.state.physics.setSampler(this.oceanDataProvider.physicsSampler);
@@ -113,9 +122,12 @@ export class OceanSystem {
         uTime: { value: 0 },
         uAlpha: { value: 1 },
         uSunDirection: { value: new THREE.Vector3(-0.5, 0.7, 0.3) },
+        uHorizonColour: { value: new THREE.Color(0x8fb5ca) },
+        uDayFactor: { value: 1 },
         uDeepColour: { value: new THREE.Color(colour[0], colour[1], colour[2]) },
         uTurbidity: { value: this.currentState.appearance.turbidity },
         uWaveHeight: { value: this.currentState.physics.significantWaveHeightMeters },
+        uWavePeriod: { value: this.currentState.physics.meanPeriodSeconds },
         uWaveDirection: { value: this.currentState.physics.meanDirectionRadians },
         uCurrent: {
           value: new THREE.Vector2(
@@ -132,6 +144,7 @@ export class OceanSystem {
         attribute float aRadius;
         uniform float uTime;
         uniform float uWaveHeight;
+        uniform float uWavePeriod;
         uniform float uWaveDirection;
         uniform vec2 uCurrent;
         varying vec3 vWorldPosition;
@@ -143,7 +156,8 @@ export class OceanSystem {
           vec2 direction = vec2(sin(uWaveDirection), cos(uWaveDirection));
           vec2 crossDirection = vec2(-direction.y, direction.x);
           vec2 currentOffset = uCurrent * uTime;
-          float largeWave = sin(dot(transformed.xz - currentOffset, direction) * 0.011 - uTime * 1.15);
+          float periodScale = clamp(uWavePeriod / 8.0, 0.55, 1.8);
+          float largeWave = sin(dot(transformed.xz - currentOffset, direction) * 0.011 / periodScale - uTime * 1.15 / periodScale);
           float crossWave = sin(dot(transformed.xz - currentOffset, crossDirection) * 0.024 - uTime * 1.8 + 1.7);
           float detail = sin((transformed.x + transformed.z) * 0.071 + uTime * 2.6);
           float distanceAttenuation = 1.0 - smoothstep(18000.0, 70000.0, aRadius);
@@ -161,10 +175,14 @@ export class OceanSystem {
         uniform float uAlpha;
         uniform float uTurbidity;
         uniform float uWaveHeight;
+        uniform float uWavePeriod;
+        uniform float uWaveDirection;
         uniform float uDepthMeters;
         uniform float uShoalingFactor;
         uniform vec2 uCurrent;
         uniform vec3 uSunDirection;
+        uniform vec3 uHorizonColour;
+        uniform float uDayFactor;
         uniform vec3 uDeepColour;
         uniform sampler2D uNormalMap;
         uniform sampler2D uOceanMask;
@@ -176,23 +194,32 @@ export class OceanSystem {
           float oceanCoverage = texture2D(uOceanMask, vOceanUv).r;
           if (oceanCoverage < 0.004) discard;
           vec2 currentDrift = uCurrent * uTime * 0.0008;
-          vec2 uvA = vWorldPosition.xz * 0.0042 + vec2(uTime * 0.018, -uTime * 0.012) - currentDrift;
-          vec2 uvB = vWorldPosition.zx * 0.0073 + vec2(-uTime * 0.011, uTime * 0.015) - currentDrift.yx;
+          vec2 direction = vec2(sin(uWaveDirection), cos(uWaveDirection));
+          vec2 crossDirection = vec2(-direction.y, direction.x);
+          vec2 oriented = vec2(dot(vWorldPosition.xz, direction), dot(vWorldPosition.xz, crossDirection));
+          float periodScale = clamp(uWavePeriod / 8.0, 0.55, 1.8);
+          vec2 uvA = oriented * vec2(0.0042 / periodScale, 0.0061) + vec2(uTime * 0.018, -uTime * 0.012) - currentDrift;
+          vec2 uvB = oriented.yx * vec2(0.0073, 0.0052) + vec2(-uTime * 0.011, uTime * 0.015) - currentDrift.yx;
           vec3 normalA = texture2D(uNormalMap, uvA).xyz * 2.0 - 1.0;
           vec3 normalB = texture2D(uNormalMap, uvB).xyz * 2.0 - 1.0;
-          vec3 normal = normalize(vec3(normalA.x + normalB.y, 2.25, normalA.y + normalB.x));
+          vec2 orientedSlope = vec2(normalA.x + normalB.y, normalA.y + normalB.x);
+          vec2 worldSlope = direction * orientedSlope.x + crossDirection * orientedSlope.y;
+          vec3 normal = normalize(vec3(worldSlope.x, 2.25, worldSlope.y));
           vec3 viewDirection = normalize(cameraPosition - vWorldPosition);
           float fresnel = pow(1.0 - max(0.0, dot(normal, viewDirection)), 3.0);
           vec3 halfVector = normalize(viewDirection + normalize(uSunDirection));
-          float glint = pow(max(0.0, dot(normal, halfVector)), 150.0) * 1.35;
+          float glint = pow(max(0.0, dot(normal, halfVector)), mix(95.0, 180.0, clamp(1.0 / periodScale, 0.0, 1.0))) * 1.35 * uDayFactor;
           vec3 shallow = mix(vec3(0.025, 0.23, 0.24), vec3(0.11, 0.22, 0.12), uTurbidity);
           float shallowAuthority = 1.0 - smoothstep(18.0, 180.0, uDepthMeters);
           vec3 colour = mix(uDeepColour, shallow, shallowAuthority * 0.72 + 0.08 + vWave * 0.035);
-          colour = mix(colour, vec3(0.34, 0.53, 0.67), fresnel * 0.58) + glint;
-          float foam = smoothstep(0.7, 1.0, vWave * 0.5 + 0.5)
-            * smoothstep(0.8, 3.8, uWaveHeight * uShoalingFactor)
+          vec3 reflectedSky = mix(uHorizonColour * 0.28, uHorizonColour, 0.25 + uDayFactor * 0.75);
+          colour = mix(colour, reflectedSky, fresnel * 0.62) + glint;
+          float steepness = uWaveHeight / max(1.0, uWavePeriod * uWavePeriod * 0.055);
+          float foam = smoothstep(0.68, 1.0, vWave * 0.5 + 0.5)
+            * smoothstep(0.08, 0.32, steepness * uShoalingFactor)
             * mix(0.14, 0.75, shallowAuthority);
-          colour = mix(colour, vec3(0.82, 0.9, 0.92), foam);
+          colour = mix(colour, mix(vec3(0.18, 0.22, 0.25), vec3(0.82, 0.9, 0.92), uDayFactor), foam);
+          colour *= mix(0.16, 1.0, uDayFactor);
           float rim = 1.0 - smoothstep(78000.0, 92000.0, vRadius);
           gl_FragColor = vec4(colour, uAlpha * rim * oceanCoverage * 0.91);
         }
@@ -207,10 +234,44 @@ export class OceanSystem {
 
   /** Observer coordinates drive data fields; geometry remains render-local. */
   setObservationLocation(latitude: number, longitude: number): void {
+    const now = performance.now();
+    if (Number.isFinite(this.lastObservationMilliseconds)) {
+      const dt = Math.max(0.001, (now - this.lastObservationMilliseconds) / 1_000);
+      const east =
+        (((longitude - this.longitude + 540) % 360) - 180) *
+        111_320 *
+        Math.max(0.05, Math.cos((latitude * Math.PI) / 180));
+      const north = (latitude - this.latitude) * 111_132;
+      const distance = Math.hypot(east, north);
+      if (distance < 5_000 && dt < 2) {
+        const blend = 1 - Math.exp(-dt / 2.5);
+        this.velocityEastMetersPerSecond = THREE.MathUtils.lerp(
+          this.velocityEastMetersPerSecond,
+          east / dt,
+          blend
+        );
+        this.velocityNorthMetersPerSecond = THREE.MathUtils.lerp(
+          this.velocityNorthMetersPerSecond,
+          north / dt,
+          blend
+        );
+      } else {
+        // A QA teleport is not a 20,000 km/s aircraft. Reset prediction so it
+        // cannot create a request corridor across the entire planet.
+        this.velocityEastMetersPerSecond = 0;
+        this.velocityNorthMetersPerSecond = 0;
+      }
+    }
+    this.lastObservationMilliseconds = now;
     this.latitude = latitude;
     this.longitude = longitude;
     this.bathymetryProvider.warm(latitude, longitude);
-    this.oceanDataProvider.warm(latitude, longitude);
+    this.oceanDataProvider.warm(
+      latitude,
+      longitude,
+      this.velocityEastMetersPerSecond,
+      this.velocityNorthMetersPerSecond
+    );
     const moved =
       !Number.isFinite(this.lastMaskLatitude) ||
       Math.hypot(
@@ -220,11 +281,20 @@ export class OceanSystem {
     if (moved) this.rebuildMask(latitude, longitude);
   }
 
-  update(elapsed: number, sunDirection?: THREE.Vector3): void {
+  update(
+    elapsed: number,
+    sunDirection?: THREE.Vector3,
+    horizonColour?: THREE.Color,
+    dayFactor = 1
+  ): void {
     this.material.uniforms.uTime.value = elapsed;
     if (sunDirection) {
       (this.material.uniforms.uSunDirection.value as THREE.Vector3).copy(sunDirection);
     }
+    if (horizonColour) {
+      (this.material.uniforms.uHorizonColour.value as THREE.Color).copy(horizonColour);
+    }
+    this.material.uniforms.uDayFactor.value = THREE.MathUtils.clamp(dayFactor, 0, 1);
     if (
       this.semanticWater.revision !== this.observedSemanticWaterRevision ||
       this.oceanMask.revision !== this.observedOceanMaskRevision
@@ -250,6 +320,7 @@ export class OceanSystem {
       this.material.uniforms.uTurbidity.value = this.currentState.appearance.turbidity;
       this.material.uniforms.uWaveHeight.value =
         this.currentState.physics.significantWaveHeightMeters;
+      this.material.uniforms.uWavePeriod.value = this.currentState.physics.meanPeriodSeconds;
       this.material.uniforms.uWaveDirection.value = this.currentState.physics.meanDirectionRadians;
       (this.material.uniforms.uCurrent.value as THREE.Vector2).set(
         this.currentState.physics.currentEastMetersPerSecond,

@@ -63,4 +63,27 @@ describe("spatial persistent cloud state", () => {
     expect(other.lowCoverage).toBe(1);
     expect(field.persistentCellCount).toBe(2);
   });
+
+  it("does not treat a schema placeholder as observed optical depth", () => {
+    const now = Date.parse("2026-08-16T18:00:00Z");
+    const state = new CloudStateField().sample(
+      weather,
+      {
+        latitude: 0,
+        longitude: 0,
+        observedAt: "2026-08-16T17:50:00Z",
+        lowCoverage: 0.8,
+        midCoverage: 0.2,
+        highCoverage: 0.1,
+        opticalThickness: 0,
+        confidence: 0.95,
+        source: "physical-mask-and-height",
+        observedFields: ["cloud-mask", "cloud-top-height"],
+        cloudTopHeightMetersMSL: 6_000
+      },
+      now,
+      { latitude: 0, longitude: 0, terrainElevationMSL: 0 }
+    );
+    expect(state.opticalThickness).toBeCloseTo(2 + weather.cloudiness * 15);
+  });
 });

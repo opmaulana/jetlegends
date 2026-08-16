@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CachedOceanDataProvider } from "../../src/world/ocean/CachedOceanDataProvider";
+import {
+  CachedOceanDataProvider,
+  type OceanCacheGridV2
+} from "../../src/world/ocean/CachedOceanDataProvider";
+import {
+  LiveEnvironmentManifestProvider,
+  type LiveEnvironmentManifestDocument
+} from "../../src/world/live/LiveEnvironmentManifest";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -145,9 +152,158 @@ describe("Copernicus ocean cache grid", () => {
     expect(provider.appearanceSampler(0.5, 0.5, 0)?.rrs443).toBeCloseTo(0.002);
     expect(provider.appearanceSampler(0, 0, 0)).toBeNull();
   });
+
+  it("prefetches the route, caps residency, and replaces regions after a teleport", async () => {
+    const manifest = new LiveEnvironmentManifestProvider("");
+    manifest.installDocument(regionalManifest());
+    const fetchMock = vi.fn(async (input: URL) => {
+      const id = /\/ocean\/(r\d)\.json/.exec(String(input))?.[1] ?? "r1";
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: () => "512" },
+        json: async () => constantCompactDocument(Number(id.slice(1)))
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost/" },
+      setTimeout,
+      clearTimeout
+    });
+    const provider = new CachedOceanDataProvider("", 1_000, 64, manifest, 3);
+
+    provider.warm(0.5, 0.25, 220, 0);
+    await vi.waitFor(() => expect(provider.telemetry.residentRegionCount).toBe(3));
+    expect(provider.telemetry.nextRegion).not.toBeNull();
+    expect(provider.telemetry.residentBytes).toBe(1_536);
+
+    provider.warm(0.5, 3.4, 0, 0);
+    await vi.waitFor(() => expect(provider.telemetry.residentRegions).toContain("r4"));
+    expect(provider.telemetry.residentRegionCount).toBeLessThanOrEqual(3);
+    expect(provider.telemetry.activeRegions).toContain("r4");
+  });
+
+  it("blends geographic overlap while preserving independently missing physics fields", async () => {
+    const manifest = new LiveEnvironmentManifestProvider("");
+    const document = regionalManifest();
+    document.ocean.regions = document.ocean.regions.slice(0, 2);
+    manifest.installDocument(document);
+    const fetchMock = vi.fn(async (input: URL) => {
+      const second = String(input).includes("r2.json");
+      const cache = constantCompactDocument(second ? 3 : 1);
+      if (second) {
+        cache.fields.physics.significantWaveHeightMeters.fill(null);
+        cache.fields.physics.meanPeriodSeconds.fill(null);
+        cache.fields.physics.meanDirectionDegrees.fill(null);
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: () => null },
+        json: async () => cache
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost/" },
+      setTimeout,
+      clearTimeout
+    });
+    const provider = new CachedOceanDataProvider("", 1_000, 64, manifest, 3);
+    provider.warm(0.5, 0.95, 0, 0);
+    await vi.waitFor(() => expect(provider.telemetry.residentRegionCount).toBe(2));
+
+    const sample = provider.physicsSampler(0.5, 0.95, 0)!;
+    expect(sample.significantWaveHeightMeters).toBeCloseTo(1);
+    expect(sample.currentEastMetersPerSecond).toBeGreaterThan(1);
+    expect(sample.currentEastMetersPerSecond).toBeLessThan(3);
+  });
+
+  it("replaces a stable region id when the manifest publishes a new versioned URL", async () => {
+    const manifest = new LiveEnvironmentManifestProvider("");
+    const firstManifest = regionalManifest();
+    firstManifest.ocean.regions = firstManifest.ocean.regions.slice(0, 1);
+    manifest.installDocument(firstManifest);
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost/" },
+      setTimeout,
+      clearTimeout
+    });
+    const fetchMock = vi.fn(async (input: URL) => ({
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      json: async () => constantCompactDocument(String(input).includes("next") ? 4 : 1)
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const provider = new CachedOceanDataProvider("", 1_000, 64, manifest, 2);
+    provider.warm(0.5, 0.5);
+    await vi.waitFor(() => expect(provider.telemetry.residentRegionCount).toBe(1));
+    expect(provider.physicsSampler(0.5, 0.5, 0)?.significantWaveHeightMeters).toBe(1);
+
+    const replacement = regionalManifest();
+    replacement.revision = "regional-test-next";
+    replacement.ocean.regions = replacement.ocean.regions.slice(0, 1);
+    replacement.ocean.regions[0].url = "/ocean/next/r1.json";
+    manifest.installDocument(replacement);
+    provider.warm(0.5, 0.5);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(provider.physicsSampler(0.5, 0.5, 0)?.significantWaveHeightMeters).toBe(4)
+    );
+    expect(provider.telemetry.residentRegionCount).toBe(1);
+  });
 });
 
-function compactDocument() {
+function regionalManifest(): LiveEnvironmentManifestDocument {
+  const regions = [0, 0.8, 1.8, 2.8].map((west, index) => ({
+    id: `r${index + 1}`,
+    bbox: [west, 0, west + 1.2, 1] as const,
+    provider: "Copernicus Marine Service",
+    url: `/ocean/r${index + 1}.json`,
+    confidence: 0.9,
+    featherDegrees: 0.4,
+    colour: {
+      dataset: "colour",
+      validTime: "2026-08-15T00:00:00Z",
+      url: `/ocean/r${index + 1}.json`
+    },
+    waves: {
+      dataset: "waves",
+      validTime: "2026-08-16T15:00:00Z",
+      url: `/ocean/r${index + 1}.json`
+    },
+    currents: {
+      dataset: "currents",
+      validTime: "2026-08-16T12:00:00Z",
+      url: `/ocean/r${index + 1}.json`
+    }
+  }));
+  return {
+    schemaVersion: 1,
+    revision: "regional-test",
+    generatedAt: "2026-08-16T18:00:00Z",
+    weather: { regions: [] },
+    ocean: { regions }
+  };
+}
+
+function constantCompactDocument(value: number) {
+  const document = compactDocument();
+  document.coverage = [0, 0, 4, 1];
+  document.grid.west = 0;
+  document.grid.east = 4;
+  document.grid.width = 2;
+  document.fields.appearance.rrs443.fill(value * 0.001);
+  document.fields.appearance.rrs560.fill(value * 0.002);
+  document.fields.appearance.rrs665.fill(value * 0.0001);
+  document.fields.physics.significantWaveHeightMeters.fill(value);
+  document.fields.physics.currentEastMetersPerSecond.fill(value);
+  return document;
+}
+
+function compactDocument(): OceanCacheGridV2 {
   return {
     schemaVersion: 2 as const,
     provider: "Copernicus Marine Service",
