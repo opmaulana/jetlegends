@@ -11,6 +11,13 @@ test-results
 *.tsbuildinfo
 __pycache__/
 *.pyc
+.venv-ocean/
+.venv*/
+*.nc
+*.nc4
+*.grib
+*.grib2
+*.zarr/
 
 # Overture production inputs/outputs never belong in Git. The tiny JSON QA
 # fixture under public/data/semantic is intentionally tracked.
@@ -18,6 +25,7 @@ __pycache__/
 tmp/overture-*
 tmp/phase35/
 tmp/phase43-goes19/
+tmp/phase431-*
 public/world/
 world/v*/
 

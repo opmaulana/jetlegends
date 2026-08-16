@@ -10,6 +10,8 @@ import type { OceanMaskField } from "./OceanMaskField";
 export const CESIUM_WORLD_BATHYMETRY_ASSET_ID = 2_426_648;
 
 interface CachedDepth extends BathymetrySample {
+  latitude: number;
+  longitude: number;
   sampledAt: number;
 }
 
@@ -55,6 +57,16 @@ export class CesiumBathymetryProvider {
         source: "cesium-water-mask"
       };
     });
+    oceanMask?.addSampler((latitude, longitude) => {
+      const sample = nearestDeepOceanSample(this.cache.values(), latitude, longitude);
+      return sample
+        ? {
+            coverage: 1,
+            confidence: 0.64,
+            source: "cesium-bathymetry"
+          }
+        : null;
+    });
   }
 
   warm(latitude: number, longitude: number): void {
@@ -80,6 +92,8 @@ export class CesiumBathymetryProvider {
         const northDepth = Math.max(0, -(sampled[2].height ?? 0));
         const slope = Math.hypot(eastDepth - depthMeters, northDepth - depthMeters) / 2_200;
         this.cache.set(key, {
+          latitude,
+          longitude,
           depthMeters,
           slope,
           shelfFactor: 1 - smoothstep(depthMeters, 80, 1_200),
@@ -87,6 +101,7 @@ export class CesiumBathymetryProvider {
           source: "cesium-world-bathymetry",
           sampledAt: Date.now()
         });
+        this.oceanMask?.invalidate();
         while (this.cache.size > this.maximumCells)
           this.cache.delete(this.cache.keys().next().value!);
       })
@@ -170,6 +185,28 @@ export class CesiumBathymetryProvider {
       source: "cesium-world-bathymetry"
     } as const;
   }
+}
+
+function nearestDeepOceanSample(
+  samples: Iterable<CachedDepth>,
+  latitude: number,
+  longitude: number
+): CachedDepth | null {
+  const longitudeScale = 111_320 * Math.max(0.05, Math.cos(CesiumMath.toRadians(latitude)));
+  let nearest: CachedDepth | null = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const sample of samples) {
+    if (sample.depthMeters < 1_200 || sample.confidence < 0.75) continue;
+    const distance = Math.hypot(
+      (sample.latitude - latitude) * 111_132,
+      (sample.longitude - longitude) * longitudeScale
+    );
+    if (distance < nearestDistance) {
+      nearest = sample;
+      nearestDistance = distance;
+    }
+  }
+  return nearestDistance <= 30_000 ? nearest : null;
 }
 
 export function cesiumWaterMaskKey(latitude: number, longitude: number): string {

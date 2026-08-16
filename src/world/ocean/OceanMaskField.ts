@@ -1,7 +1,7 @@
 export interface OceanMaskSample {
   coverage: number;
   confidence: number;
-  source: "overture-water" | "cesium-water-mask" | "land-mask" | "none";
+  source: "overture-water" | "cesium-water-mask" | "cesium-bathymetry" | "land-mask" | "none";
 }
 
 export type OceanMaskSampler = (latitude: number, longitude: number) => OceanMaskSample | null;

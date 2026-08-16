@@ -11,6 +11,7 @@ export class Renderer {
   /** Shadow silhouettes have their own 60 Hz budget at any display refresh. */
   private shadowElapsed = 1;
   private shadowsEnabled = true;
+  private disposed = false;
 
   constructor(canvas: HTMLCanvasElement, settings: GameSettings) {
     this.renderer = new THREE.WebGLRenderer({
@@ -95,6 +96,8 @@ export class Renderer {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.renderer.dispose();
     // Hand the GPU context back immediately instead of waiting for GC. Browsers
     // cap live WebGL contexts (~16), and repeated HMR reloads would otherwise

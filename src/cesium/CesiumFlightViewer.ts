@@ -475,232 +475,249 @@ export async function createCesiumFlightViewer(
       }
     });
 
-  let viewer = instantiateViewer(googleRequested, standardSources);
-  if (googleRequested) {
-    try {
-      // The viewer's WebGL context initializes Cesium's GPU limits before a
-      // tileset constructs its environment maps. This shell contains no globe,
-      // imagery or terrain, so it still loads only the selected Google source.
-      googlePhotorealistic = await createGooglePhotorealistic3DTileset(
-        { onlyUsingWithGoogleGeocoder: true },
-        {
-          maximumScreenSpaceError: config.googleMaximumScreenSpaceError,
-          cacheBytes: config.googleCacheMegabytes * 1024 * 1024,
-          maximumCacheOverflowBytes: config.googleCacheOverflowMegabytes * 1024 * 1024,
-          cullRequestsWhileMoving: true,
-          cullRequestsWhileMovingMultiplier: 80,
-          dynamicScreenSpaceError: true,
-          dynamicScreenSpaceErrorFactor: 28,
-          foveatedScreenSpaceError: true,
-          progressiveResolutionHeightFraction: 0.25,
-          enableCollision: true,
-          showCreditsOnScreen: true
-        }
-      );
-    } catch (error) {
-      fallbackReason = "Google tiles could not be opened with this token or network connection.";
-      console.warn(`${fallbackReason} Using the standard Cesium world.`, error);
-      viewer.destroy();
-      worldSource = "cesium-standard";
-      standardSources = await createGeodataSources(config);
-      viewer = instantiateViewer(false, standardSources);
+  // Until the runtime object is returned, this function owns the viewer. Any
+  // later async setup failure must destroy that context here; the caller cannot
+  // clean up a viewer it never received.
+  let ownedViewer: Viewer | undefined;
+  try {
+    let viewer = instantiateViewer(googleRequested, standardSources);
+    ownedViewer = viewer;
+    if (googleRequested) {
+      try {
+        // The viewer's WebGL context initializes Cesium's GPU limits before a
+        // tileset constructs its environment maps. This shell contains no globe,
+        // imagery or terrain, so it still loads only the selected Google source.
+        googlePhotorealistic = await createGooglePhotorealistic3DTileset(
+          { onlyUsingWithGoogleGeocoder: true },
+          {
+            maximumScreenSpaceError: config.googleMaximumScreenSpaceError,
+            cacheBytes: config.googleCacheMegabytes * 1024 * 1024,
+            maximumCacheOverflowBytes: config.googleCacheOverflowMegabytes * 1024 * 1024,
+            cullRequestsWhileMoving: true,
+            cullRequestsWhileMovingMultiplier: 80,
+            dynamicScreenSpaceError: true,
+            dynamicScreenSpaceErrorFactor: 28,
+            foveatedScreenSpaceError: true,
+            progressiveResolutionHeightFraction: 0.25,
+            enableCollision: true,
+            showCreditsOnScreen: true
+          }
+        );
+      } catch (error) {
+        fallbackReason = "Google tiles could not be opened with this token or network connection.";
+        console.warn(`${fallbackReason} Using the standard Cesium world.`, error);
+        viewer.destroy();
+        ownedViewer = undefined;
+        worldSource = "cesium-standard";
+        standardSources = await createGeodataSources(config);
+        viewer = instantiateViewer(false, standardSources);
+        ownedViewer = viewer;
+      }
     }
-  }
 
-  const globe = cesiumWorldLoadPlan(worldSource).cesiumGlobe ? viewer.scene.globe : undefined;
-  if (globe) {
-    globe.maximumScreenSpaceError = config.maximumScreenSpaceError;
-    globe.tileCacheSize = config.tileCacheSize;
-    globe.loadingDescendantLimit = 20;
-    globe.preloadAncestors = true;
-    globe.preloadSiblings = false;
-    globe.depthTestAgainstTerrain = true;
-    globe.showSkirts = true;
-    globe.enableLighting = true;
-    globe.dynamicAtmosphereLighting = true;
-    globe.dynamicAtmosphereLightingFromSun = true;
-    globe.baseColor.alpha = 1;
-  }
+    const globe = cesiumWorldLoadPlan(worldSource).cesiumGlobe ? viewer.scene.globe : undefined;
+    if (globe) {
+      globe.maximumScreenSpaceError = config.maximumScreenSpaceError;
+      globe.tileCacheSize = config.tileCacheSize;
+      globe.loadingDescendantLimit = 20;
+      globe.preloadAncestors = true;
+      globe.preloadSiblings = false;
+      globe.depthTestAgainstTerrain = true;
+      globe.showSkirts = true;
+      globe.enableLighting = true;
+      globe.dynamicAtmosphereLighting = true;
+      globe.dynamicAtmosphereLightingFromSun = true;
+      globe.baseColor.alpha = 1;
+    }
 
-  const setSkyModel = configureAtmosphere(viewer);
-  viewer.scene.highDynamicRange = viewer.scene.highDynamicRangeSupported;
-  viewer.scene.postProcessStages.fxaa.enabled = config.msaaSamples <= 1;
-  viewer.resolutionScale = config.maximumResolutionScale;
-  viewer.scene.screenSpaceCameraController.minimumZoomDistance = 2;
-  viewer.scene.screenSpaceCameraController.maximumZoomDistance = 80_000_000;
+    const setSkyModel = configureAtmosphere(viewer);
+    viewer.scene.highDynamicRange = viewer.scene.highDynamicRangeSupported;
+    viewer.scene.postProcessStages.fxaa.enabled = config.msaaSamples <= 1;
+    viewer.resolutionScale = config.maximumResolutionScale;
+    viewer.scene.screenSpaceCameraController.minimumZoomDistance = 2;
+    viewer.scene.screenSpaceCameraController.maximumZoomDistance = 80_000_000;
 
-  // Start with a physically useful far view instead of Cesium's generic home.
-  viewer.camera.frustum.near = 0.5;
-  viewer.camera.frustum.far = 100_000_000;
+    // Start with a physically useful far view instead of Cesium's generic home.
+    viewer.camera.frustum.near = 0.5;
+    viewer.camera.frustum.far = 100_000_000;
 
-  // The aircraft drives the camera; Cesium's own mouse navigation would fight
-  // it and lets the player drift away from the aeroplane.
-  viewer.scene.screenSpaceCameraController.enableInputs = false;
+    // The aircraft drives the camera; Cesium's own mouse navigation would fight
+    // it and lets the player drift away from the aeroplane.
+    viewer.scene.screenSpaceCameraController.enableInputs = false;
 
-  if (googlePhotorealistic) {
-    viewer.scene.primitives.add(googlePhotorealistic);
-    console.info(
-      `Google Photorealistic 3D Tiles active (Cesium ion asset ${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}).`
-    );
-  }
+    if (googlePhotorealistic) {
+      viewer.scene.primitives.add(googlePhotorealistic);
+      console.info(
+        `Google Photorealistic 3D Tiles active (Cesium ion asset ${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}).`
+      );
+    }
 
-  const surface: CesiumSurfaceSampler = googlePhotorealistic
-    ? {
-        key: `google-photorealistic-${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}`,
-        sampleMostDetailed: (positions: Cartographic[]) =>
-          viewer.scene.sampleHeightMostDetailed(positions, [], 0.2),
-        getHeight: (position: Cartographic) => {
-          if (!viewer.scene.sampleHeightSupported) return undefined;
-          try {
-            return viewer.scene.sampleHeight(position, [], 0.2);
-          } catch {
-            return undefined;
+    const surface: CesiumSurfaceSampler = googlePhotorealistic
+      ? {
+          key: `google-photorealistic-${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}`,
+          sampleMostDetailed: (positions: Cartographic[]) =>
+            viewer.scene.sampleHeightMostDetailed(positions, [], 0.2),
+          getHeight: (position: Cartographic) => {
+            if (!viewer.scene.sampleHeightSupported) return undefined;
+            try {
+              return viewer.scene.sampleHeight(position, [], 0.2);
+            } catch {
+              return undefined;
+            }
           }
         }
+      : {
+          key: config.useIon ? "cesium-world-terrain" : `terrain-${config.terrainUrl}`,
+          sampleMostDetailed: (positions: Cartographic[]) =>
+            sampleTerrainMostDetailed(viewer.terrainProvider, positions),
+          getHeight: (position: Cartographic) => globe?.getHeight(position)
+        };
+
+    // ── Imagery stack, built bottom-up ────────────────────────────────────────
+    // Sentinel is already the base (index 0). Everything else is *appended*, so
+    // the stack order is whatever order these blocks run in.
+    //
+    // Deliberately not `add(layer, a fixed index)`: Cesium's absolute index has
+    // to be within the collection's current length, so adding the night layer at
+    // index 2 when only Sentinel exists throws — and because this runs during
+    // viewer construction, that failure took the whole world down and dropped the
+    // player into the procedural fallback. Appending cannot be out of range.
+
+    // Local detail: above Sentinel and Earth at Night. Starts fully transparent and is
+    // blended in by ground resolution — see `detailBlendFor`.
+    let detailLayer: ImageryLayer | undefined;
+    if (planetImageryPlan(worldSource).localDetail && config.useIon) {
+      try {
+        // Hybrid details with Google 2D; standard details with Cesium World
+        // Imagery. Either way this is what carries the ground below Sentinel's
+        // ~19 m/px limit — without it the world is white from about 3,000 ft down.
+        detailLayer = new ImageryLayer(
+          cesiumWorldLoadPlan(worldSource).googleImagery
+            ? await createGoogleBaseImagery(config)
+            : await createWorldImageryAsync()
+        );
+        detailLayer.alpha = 0;
+        detailLayer.show = false;
+        viewer.imageryLayers.add(detailLayer);
+      } catch (error) {
+        // Sentinel carries the world without it.
+        console.warn("Local detail imagery unavailable; global imagery only.", error);
       }
-    : {
-        key: config.useIon ? "cesium-world-terrain" : `terrain-${config.terrainUrl}`,
-        sampleMostDetailed: (positions: Cartographic[]) =>
-          sampleTerrainMostDetailed(viewer.terrainProvider, positions),
-        getHeight: (position: Cartographic) => globe?.getHeight(position)
-      };
+    }
 
-  // ── Imagery stack, built bottom-up ────────────────────────────────────────
-  // Sentinel is already the base (index 0). Everything else is *appended*, so
-  // the stack order is whatever order these blocks run in.
-  //
-  // Deliberately not `add(layer, a fixed index)`: Cesium's absolute index has
-  // to be within the collection's current length, so adding the night layer at
-  // index 2 when only Sentinel exists throws — and because this runs during
-  // viewer construction, that failure took the whole world down and dropped the
-  // player into the procedural fallback. Appending cannot be out of range.
+    // Earth at Night: a far-scale emission tier above Sentinel and below local
+    // detail. It contributes nothing on the
+    // sunlit side (dayAlpha = 0), so one orbital frame can show daylight, the
+    // terminator and city lights at once — Cesium masks it by real illumination
+    // geometry rather than by a global "is it night for the player" flag, which
+    // would be wrong for any camera seeing more than one time zone. Its LOD alpha
+    // reaches zero before local magnification; see `earthAtNightAlphaFor`.
+    let earthAtNight: ImageryLayer | undefined;
+    if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
+      const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
+        // Once, not per frame. Losing city lights costs a flourish; Cesium's globe
+        // lighting still darkens Sentinel, so the night side stays night.
+        console.warn("Earth at Night unavailable; night keeps physical shading only.", error);
+      });
+      if (layer) {
+        earthAtNight = layer;
+        viewer.imageryLayers.add(layer);
+      }
+    }
 
-  // Local detail: above Sentinel and Earth at Night. Starts fully transparent and is
-  // blended in by ground resolution — see `detailBlendFor`.
-  let detailLayer: ImageryLayer | undefined;
-  if (planetImageryPlan(worldSource).localDetail && config.useIon) {
-    try {
-      // Hybrid details with Google 2D; standard details with Cesium World
-      // Imagery. Either way this is what carries the ground below Sentinel's
-      // ~19 m/px limit — without it the world is white from about 3,000 ft down.
-      detailLayer = new ImageryLayer(
-        cesiumWorldLoadPlan(worldSource).googleImagery
-          ? await createGoogleBaseImagery(config)
-          : await createWorldImageryAsync()
+    // Provider promises resolve independently, so insertion order is not
+    // something the code above can guarantee. Force the architectural stack and
+    // keep the operation silent: correction is an expected consequence of async
+    // provider completion, while the final order is asserted by unit tests.
+    {
+      enforceImageryLayerOrder(
+        viewer.imageryLayers,
+        standardSources?.baseLayer,
+        earthAtNight,
+        detailLayer ? [detailLayer] : []
       );
-      detailLayer.alpha = 0;
-      detailLayer.show = false;
-      viewer.imageryLayers.add(detailLayer);
-    } catch (error) {
-      // Sentinel carries the world without it.
-      console.warn("Local detail imagery unavailable; global imagery only.", error);
     }
-  }
 
-  // Earth at Night: a far-scale emission tier above Sentinel and below local
-  // detail. It contributes nothing on the
-  // sunlit side (dayAlpha = 0), so one orbital frame can show daylight, the
-  // terminator and city lights at once — Cesium masks it by real illumination
-  // geometry rather than by a global "is it night for the player" flag, which
-  // would be wrong for any camera seeing more than one time zone. Its LOD alpha
-  // reaches zero before local magnification; see `earthAtNightAlphaFor`.
-  let earthAtNight: ImageryLayer | undefined;
-  if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
-    const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
-      // Once, not per frame. Losing city lights costs a flourish; Cesium's globe
-      // lighting still darkens Sentinel, so the night side stays night.
-      console.warn("Earth at Night unavailable; night keeps physical shading only.", error);
-    });
-    if (layer) {
-      earthAtNight = layer;
-      viewer.imageryLayers.add(layer);
+    // Real OpenStreetMap building footprints. This is what replaces the
+    // procedural grey-box cityscape, and at airports it supplies genuine terminal,
+    // hangar and tower outlines. Coverage is uneven — sparse or absent at small
+    // fields like Lukla — so AirportAssetKit stays as the fallback.
+    let osmBuildings: Cesium3DTileset | undefined;
+    if (cesiumWorldLoadPlan(worldSource).osmBuildings && config.useIon && config.osmBuildings) {
+      try {
+        osmBuildings = await createOsmBuildingsAsync();
+        configureBuildingStreaming(osmBuildings);
+        viewer.scene.primitives.add(osmBuildings);
+      } catch (error) {
+        // A missing OSM Buildings entitlement must not take the globe down with
+        // it; terrain and imagery are the load-bearing part.
+        console.warn("Cesium OSM Buildings unavailable; using procedural fallback.", error);
+      }
     }
-  }
 
-  // Provider promises resolve independently, so insertion order is not
-  // something the code above can guarantee. Force the architectural stack and
-  // keep the operation silent: correction is an expected consequence of async
-  // provider completion, while the final order is asserted by unit tests.
-  {
-    enforceImageryLayerOrder(
-      viewer.imageryLayers,
-      standardSources?.baseLayer,
+    // Photography answers what the ground looks like. Overture-derived semantic
+    // tiles answer where roads and buildings exist; no cartographic raster is
+    // permitted in either globe mode.
+    const semanticCivilization =
+      globe && config.semanticWorld
+        ? await SemanticCivilizationSystem.create({
+            viewer,
+            manifestUrl: config.semanticWorldManifestUrl,
+            osmBuildings
+          })
+        : undefined;
+
+    const airports = new CesiumAirportLayer(viewer);
+    const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
+    const performance = new CesiumFlightPerformanceController(
+      viewer,
+      config,
+      terrainDetails,
+      googlePhotorealistic,
+      osmBuildings,
+      detailLayer,
       earthAtNight,
-      detailLayer ? [detailLayer] : []
+      standardSources?.baseLayer,
+      semanticCivilization
     );
+    performance.start();
+
+    let runtimeDestroyed = false;
+    const runtime: CesiumFlightRuntime = {
+      viewer,
+      worldSource,
+      requestedWorldSource,
+      fallbackReason,
+      performance,
+      airports,
+      terrainDetails,
+      surface,
+      setSkyModel,
+      osmBuildings,
+      googlePhotorealistic,
+      semanticCivilization,
+      isInitialViewReady() {
+        const terrainReady = globe?.tilesLoaded ?? true;
+        const googleReady = googlePhotorealistic?.tilesLoaded ?? true;
+        const buildingsReady = osmBuildings?.tilesLoaded ?? true;
+        return terrainReady && googleReady && buildingsReady;
+      },
+      destroy() {
+        if (runtimeDestroyed) return;
+        runtimeDestroyed = true;
+        performance.destroy();
+        semanticCivilization?.destroy();
+        airports.destroy();
+        terrainDetails?.destroy();
+        if (!viewer.isDestroyed()) viewer.destroy();
+      }
+    };
+    ownedViewer = undefined;
+    return runtime;
+  } catch (error) {
+    if (ownedViewer && !ownedViewer.isDestroyed()) ownedViewer.destroy();
+    throw error;
   }
-
-  // Real OpenStreetMap building footprints. This is what replaces the
-  // procedural grey-box cityscape, and at airports it supplies genuine terminal,
-  // hangar and tower outlines. Coverage is uneven — sparse or absent at small
-  // fields like Lukla — so AirportAssetKit stays as the fallback.
-  let osmBuildings: Cesium3DTileset | undefined;
-  if (cesiumWorldLoadPlan(worldSource).osmBuildings && config.useIon && config.osmBuildings) {
-    try {
-      osmBuildings = await createOsmBuildingsAsync();
-      configureBuildingStreaming(osmBuildings);
-      viewer.scene.primitives.add(osmBuildings);
-    } catch (error) {
-      // A missing OSM Buildings entitlement must not take the globe down with
-      // it; terrain and imagery are the load-bearing part.
-      console.warn("Cesium OSM Buildings unavailable; using procedural fallback.", error);
-    }
-  }
-
-  // Photography answers what the ground looks like. Overture-derived semantic
-  // tiles answer where roads and buildings exist; no cartographic raster is
-  // permitted in either globe mode.
-  const semanticCivilization =
-    globe && config.semanticWorld
-      ? await SemanticCivilizationSystem.create({
-          viewer,
-          manifestUrl: config.semanticWorldManifestUrl,
-          osmBuildings
-        })
-      : undefined;
-
-  const airports = new CesiumAirportLayer(viewer);
-  const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
-  const performance = new CesiumFlightPerformanceController(
-    viewer,
-    config,
-    terrainDetails,
-    googlePhotorealistic,
-    osmBuildings,
-    detailLayer,
-    earthAtNight,
-    standardSources?.baseLayer,
-    semanticCivilization
-  );
-  performance.start();
-
-  return {
-    viewer,
-    worldSource,
-    requestedWorldSource,
-    fallbackReason,
-    performance,
-    airports,
-    terrainDetails,
-    surface,
-    setSkyModel,
-    osmBuildings,
-    googlePhotorealistic,
-    semanticCivilization,
-    isInitialViewReady() {
-      const terrainReady = globe?.tilesLoaded ?? true;
-      const googleReady = googlePhotorealistic?.tilesLoaded ?? true;
-      const buildingsReady = osmBuildings?.tilesLoaded ?? true;
-      return terrainReady && googleReady && buildingsReady;
-    },
-    destroy() {
-      performance.destroy();
-      semanticCivilization?.destroy();
-      airports.destroy();
-      terrainDetails?.destroy();
-      if (!viewer.isDestroyed()) viewer.destroy();
-    }
-  };
 }
 
 /**

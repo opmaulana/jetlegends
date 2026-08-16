@@ -43,6 +43,13 @@ export function App(): JSX.Element {
     setReady(false);
     setFlightReady(false);
     setError(null);
+    const bootParams = new URLSearchParams(window.location.search);
+    const qualityParam = bootParams.get("quality");
+    if (["low", "medium", "high", "ultra"].includes(qualityParam ?? "")) {
+      useGameStore.getState().updateSettings({
+        quality: qualityParam as "low" | "medium" | "high" | "ultra"
+      });
+    }
     const initialWorldSource = useGameStore.getState().settings.worldSource;
     useGameStore.getState().setWorldSourceStatus({
       requested: initialWorldSource,
@@ -94,9 +101,13 @@ export function App(): JSX.Element {
             // Apply visual-regression poses only after boot has installed the
             // final airport. Previously boot's last runway launch silently
             // overwrote high-altitude query poses before they could be inspected.
-            const params = new URLSearchParams(window.location.search);
+            const params = bootParams;
             const teleportPreset = params.get("teleport");
             const altitudeParam = Number(params.get("altitude"));
+            const latitudeValue = params.get("latitude");
+            const longitudeValue = params.get("longitude");
+            const latitudeParam = Number(latitudeValue);
+            const longitudeParam = Number(longitudeValue);
             const captureMode = params.get("capture") === "1";
             const liveQaMode = params.get("liveQa") === "1";
             const freezeLiveQa = liveQaMode && params.get("qaFreeze") !== "0";
@@ -120,7 +131,18 @@ export function App(): JSX.Element {
                 durationSeconds: Number(params.get("perfDuration")) || 10
               });
             }
-            if (teleportPreset) {
+            if (
+              latitudeValue !== null &&
+              longitudeValue !== null &&
+              Number.isFinite(latitudeParam) &&
+              Number.isFinite(longitudeParam)
+            ) {
+              booting.teleportTo(
+                latitudeParam,
+                longitudeParam,
+                Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : 3_000
+              );
+            } else if (teleportPreset) {
               booting.teleportPreset(
                 teleportPreset,
                 Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
@@ -158,11 +180,13 @@ export function App(): JSX.Element {
             if (weatherPreset) booting.setDebugWeather(weatherPreset);
             const cloudProfile = params.get("clouds");
             if (cloudProfile) booting.setDebugCloudProfile(cloudProfile);
+            if (params.get("contrail") === "1") booting.prepareDebugContrailEnvironment();
+            if (params.get("wakeEncounter") === "1") booting.prepareDebugWakeEncounter();
             if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
             const cameraMode = params.get("camera");
             if (cameraMode) booting.setDebugCamera(cameraMode);
-            const cameraYaw = Number(params.get("cameraYaw"));
-            const cameraPitch = Number(params.get("cameraPitch"));
+            const cameraYaw = Number(params.get("cameraYaw") ?? params.get("heading"));
+            const cameraPitch = Number(params.get("cameraPitch") ?? params.get("pitch"));
             if (Number.isFinite(cameraYaw) || Number.isFinite(cameraPitch)) {
               booting.setDebugCameraLook(
                 Number.isFinite(cameraYaw) ? cameraYaw : 0,

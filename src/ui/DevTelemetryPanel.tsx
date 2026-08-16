@@ -336,8 +336,28 @@ export function DevTelemetryPanel(): JSX.Element | null {
               value={`${telemetry.environment.flowVerticalShearPerSecond.toFixed(4)} s⁻¹ / ${telemetry.environment.flowTerrainCorrectionMetersPerSecond.toFixed(2)} / ${telemetry.environment.flowConvectiveCorrectionMetersPerSecond.toFixed(2)} m/s`}
             />
             <Row
+              label="T / p / RH"
+              value={`${telemetry.environment.flowTemperatureKelvin.toFixed(1)} K / ${(telemetry.environment.flowPressurePascals / 100).toFixed(0)} hPa / ${(telemetry.environment.flowRelativeHumidity * 100).toFixed(0)}%`}
+            />
+            <Row
+              label="density / viscosity / sound"
+              value={`${telemetry.environment.flowDensityKilogramsPerCubicMeter.toFixed(3)} kg/m³ / ${telemetry.environment.flowDynamicViscosityPascalSeconds.toExponential(2)} Pa·s / ${telemetry.environment.flowSpeedOfSoundMetersPerSecond.toFixed(1)} m/s`}
+            />
+            <Row
+              label="wind E / N / up"
+              value={`${telemetry.environment.flowWindEastMetersPerSecond.toFixed(1)} / ${telemetry.environment.flowWindNorthMetersPerSecond.toFixed(1)} / ${telemetry.environment.flowWindUpMetersPerSecond.toFixed(1)} m/s`}
+            />
+            <Row
+              label="turbulence / Reynolds"
+              value={`${telemetry.environment.flowTurbulence.toFixed(3)} / ${telemetry.environment.reynoldsNumber.toExponential(2)}`}
+            />
+            <Row
               label="satellite / observation"
               value={`${telemetry.environment.satelliteProvider} / ${telemetry.environment.cloudObservationTimestamp ?? "no assimilated observation"}`}
+            />
+            <Row
+              label="sat products / age"
+              value={`${telemetry.environment.satelliteProducts.join(", ") || "none"} / ${telemetry.environment.cloudObservationAgeHours?.toFixed(2) ?? "n/a"} h`}
             />
             <Row
               label="cloud cells / grid"
@@ -345,11 +365,19 @@ export function DevTelemetryPanel(): JSX.Element | null {
             />
             <Row
               label="cloud source / assimilation"
-              value={`${telemetry.environment.cloudObservationSource} / ${(telemetry.environment.cloudAssimilationWeight * 100).toFixed(1)}%`}
+              value={`${telemetry.environment.cloudObservationSource} / ${(telemetry.environment.cloudAssimilationWeight * 100).toFixed(1)}% / conf ${telemetry.environment.cloudObservationConfidence.toFixed(2)}`}
             />
             <Row
               label="cloud phase / top / optical"
               value={`${telemetry.environment.cloudPhase} / ${telemetry.environment.cloudTopAGL.toFixed(0)} m AGL / ${telemetry.environment.cloudOpticalThickness.toFixed(2)}`}
+            />
+            <Row
+              label="cloud base / source"
+              value={`${telemetry.environment.cloudBaseAGL.toFixed(0)} m AGL / ${telemetry.environment.cloudBaseSource}`}
+            />
+            <Row
+              label="cloud-top T / p"
+              value={`${telemetry.environment.cloudTopTemperatureKelvin?.toFixed(1) ?? "n/a"} K / ${telemetry.environment.cloudTopPressureHectopascals?.toFixed(1) ?? "n/a"} hPa`}
             />
             <Row
               label="bathymetry source / depth"
@@ -367,6 +395,47 @@ export function DevTelemetryPanel(): JSX.Element | null {
               label="ocean data / waves"
               value={`${telemetry.environment.oceanDataSource}${telemetry.environment.oceanDataConfigured ? "" : " · fallback"} / ${telemetry.environment.waveSource}`}
             />
+            <Row
+              label="ocean cache schema / cells"
+              value={`v${telemetry.environment.oceanDataSchemaVersion ?? "-"} / ${telemetry.environment.oceanDataGridCells}`}
+            />
+            <Row
+              label="colour valid / freshness"
+              value={`${telemetry.environment.oceanColourValidTime ?? "unavailable"} / ${telemetry.environment.oceanColourFreshness}`}
+            />
+            <Row
+              label="ocean Rrs 443 / 555 / 670"
+              value={`${telemetry.environment.oceanRrs443.toFixed(5)} / ${telemetry.environment.oceanRrs560.toFixed(5)} / ${telemetry.environment.oceanRrs665.toFixed(5)}`}
+            />
+            <Row
+              label="waves valid / freshness"
+              value={`${telemetry.environment.waveValidTime ?? "unavailable"} / ${telemetry.environment.waveFreshness}`}
+            />
+            <Row
+              label="waves Hs / period / direction"
+              value={`${telemetry.environment.significantWaveHeightMeters.toFixed(2)} m / ${telemetry.environment.meanWavePeriodSeconds.toFixed(1)} s / ${degrees(telemetry.environment.meanWaveDirectionRadians)}`}
+            />
+            <Row
+              label="currents valid / freshness"
+              value={`${telemetry.environment.currentValidTime ?? "unavailable"} / ${telemetry.environment.currentFreshness}`}
+            />
+            <Row
+              label="current E / N"
+              value={`${telemetry.environment.currentEastMetersPerSecond.toFixed(2)} / ${telemetry.environment.currentNorthMetersPerSecond.toFixed(2)} m/s`}
+            />
+            <Row
+              label="wake vertical / strength / count"
+              value={`${telemetry.environment.wakeInducedVerticalMetersPerSecond.toFixed(2)} m/s / ${telemetry.environment.wakeEncounterStrength.toFixed(2)} / ${telemetry.environment.wakeVortexCount}`}
+            />
+            <Row
+              label="contrail nodes / probability"
+              value={`${telemetry.environment.contrailNodes} / ${telemetry.environment.contrailProbability.toFixed(2)}`}
+            />
+            <Row
+              label="inside cloud / icing"
+              value={`${telemetry.environment.insideCloud ? "yes" : "no"} / ${telemetry.environment.icingPhase} ${telemetry.environment.icingPotential.toFixed(2)}`}
+            />
+            <Row label="aero authority" value={telemetry.environment.aeroSource} />
             {telemetry.civilization ? (
               <>
                 <Row

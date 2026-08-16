@@ -313,6 +313,7 @@ export class Game {
   private readonly wakeVortices = new WakeVortexField();
   private readonly aeroWind = new THREE.Vector3();
   private readonly wakeFlow = new THREE.Vector3();
+  private wakeEncounterStrength = 0;
   private readonly trafficWakePosition = new THREE.Vector3();
   private readonly trafficWakeOrientation = new THREE.Quaternion();
   private readonly trafficWakeEuler = new THREE.Euler(0, 0, 0, "YXZ");
@@ -942,6 +943,7 @@ export class Game {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     this.player.exhaust.dispose();
     this.cesium?.destroy();
@@ -2303,6 +2305,53 @@ export class Game {
     this.weather.update(60);
   }
 
+  /** Cold, humid upper air for a deterministic persistent-contrail QA row. */
+  prepareDebugContrailEnvironment(): void {
+    this.debugWeatherLocked = true;
+    this.weather.setObservation({
+      label: "Persistent contrail QA",
+      cloudiness: 0.18,
+      lowCloudiness: 0.02,
+      midCloudiness: 0.04,
+      highCloudiness: 0.18,
+      cloudBaseAGL: 8_500,
+      rainIntensity: 0,
+      fogDensity: 0,
+      turbidity: 2.8,
+      windSpeed: 22,
+      windDirection: 1.1,
+      windGust: 24,
+      humidity: 0.94,
+      lightning: 0,
+      turbulence: 0.05
+    });
+    this.weather.update(60);
+  }
+
+  /** Seed one non-player wake close enough to exercise induced-flow physics. */
+  prepareDebugWakeEncounter(): void {
+    const airframe = airframeFor(this.player.spec);
+    const emitterPosition = this.player.position
+      .clone()
+      .add(new THREE.Vector3(airframe.span * 0.32, 2, 0));
+    this.wakeVortices.emit(
+      {
+        id: "qa-wake",
+        position: emitterPosition,
+        spanMeters: airframe.span,
+        massKilograms: airframe.mass,
+        airspeedMetersPerSecond: Math.max(90, this.player.state.airspeed),
+        densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+        loadFactor: 1,
+        wind: this.atmosphericState.wind,
+        turbulence: this.atmosphericState.turbulence,
+        shearPerSecond: this.atmosphericState.verticalWindShearPerSecond
+      },
+      this.player.orientation,
+      1
+    );
+  }
+
   /** Hold full reheat for deterministic exhaust visual-regression shots. */
   prepareDebugAfterburner(): void {
     this.debugFrozen = true;
@@ -2545,12 +2594,26 @@ export class Game {
     pose.fovYRadians = THREE.MathUtils.degToRad(camera.fov);
     pose.aspect = camera.aspect;
 
+    // Browser hosts can temporarily collapse an inactive canvas to 0×0 while
+    // the game loop is still alive. Cesium's globe-depth framebuffer rejects a
+    // zero-sized texture, so wait for the next drawable frame instead of
+    // turning a normal tab/pane transition into a persistent render failure.
+    const cesiumCanvas = cesium.viewer.canvas;
+    if (cesiumCanvas.clientWidth <= 0 || cesiumCanvas.clientHeight <= 0) return;
+
     // Cesium sizes its drawing buffer from the canvas's CSS box inside
     // `resize()`, which its *default* render loop would normally call. We drive
     // rendering ourselves, so we must call it — without this the buffer stays
     // 0x0 and the globe renders as solid black behind the aircraft. It early-
     // outs when the size is unchanged, so this is cheap per frame.
     cesium.viewer.resize();
+    if (
+      cesiumCanvas.width <= 0 ||
+      cesiumCanvas.height <= 0 ||
+      cesium.viewer.scene.drawingBufferWidth <= 0 ||
+      cesium.viewer.scene.drawingBufferHeight <= 0
+    )
+      return;
 
     // Keep Cesium's sun on the simulation's clock, not the wall clock. Rebuilt
     // only when the minute changes: it allocates a Date, and the sun does not
@@ -2782,6 +2845,7 @@ export class Game {
       airframe.span,
       "player"
     );
+    this.wakeEncounterStrength = wakeEncounter.strength;
     this.wakeFlow.set(0, wakeEncounter.verticalVelocityMetersPerSecond, 0);
     this.aeroWind.copy(this.wind).add(this.wakeFlow);
 
@@ -2955,7 +3019,8 @@ export class Game {
         densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
         loadFactor: this.player.state.gForce,
         wind: this.wind,
-        turbulence: this.atmosphericState.turbulence
+        turbulence: this.atmosphericState.turbulence,
+        shearPerSecond: this.atmosphericState.verticalWindShearPerSecond
       },
       this.player.orientation,
       dt
@@ -2964,7 +3029,7 @@ export class Game {
       dt,
       this.wind,
       this.atmosphericState.turbulence,
-      0,
+      this.atmosphericState.verticalWindShearPerSecond,
       this.frameGovernor.state.budget.wakeVortexCount
     );
     this.contrails.update(dt, this.player, this.altitudeState.altitudeAGL, this.wind, {
@@ -3067,7 +3132,8 @@ export class Game {
           densityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
           loadFactor: 1,
           wind: this.wind,
-          turbulence: this.atmosphericState.turbulence
+          turbulence: this.atmosphericState.turbulence,
+          shearPerSecond: this.atmosphericState.verticalWindShearPerSecond
         },
         this.trafficWakeOrientation,
         dt
@@ -3210,6 +3276,16 @@ export class Game {
     const observer = this.origin.currentObserverGeodetic;
     const cloudObservation = this.cloudObservations.nearest(observer.latitude, observer.longitude);
     const satelliteProvider = this.satelliteProviders.select(observer.latitude, observer.longitude);
+    const cloudMetadata = this.cloudObservations.metadata;
+    const cloudObservedAtMilliseconds = cloudObservation?.observedAt
+      ? Date.parse(cloudObservation.observedAt)
+      : Number.NaN;
+    const telemetryAirframe = airframeFor(this.player.spec);
+    const reynoldsNumber =
+      (this.atmosphericState.densityKilogramsPerCubicMeter *
+        Math.max(0, maneuver.airspeed) *
+        telemetryAirframe.chord) /
+      Math.max(1e-9, this.atmosphericState.dynamicViscosityPascalSeconds);
     store.setTelemetry({
       raw: controls.raw,
       filtered: controls.filtered,
@@ -3330,16 +3406,48 @@ export class Game {
           this.atmosphericState.terrainVerticalCorrectionMetersPerSecond,
         flowConvectiveCorrectionMetersPerSecond:
           this.atmosphericState.convectiveVerticalCorrectionMetersPerSecond,
+        flowTemperatureKelvin: this.atmosphericState.temperatureKelvin,
+        flowPressurePascals: this.atmosphericState.pressurePascals,
+        flowRelativeHumidity: this.atmosphericState.humidity,
+        flowDensityKilogramsPerCubicMeter: this.atmosphericState.densityKilogramsPerCubicMeter,
+        flowDynamicViscosityPascalSeconds: this.atmosphericState.dynamicViscosityPascalSeconds,
+        flowSpeedOfSoundMetersPerSecond: this.atmosphericState.speedOfSoundMetersPerSecond,
+        flowWindEastMetersPerSecond: -this.atmosphericState.wind.x,
+        flowWindNorthMetersPerSecond: this.atmosphericState.wind.z,
+        flowWindUpMetersPerSecond: this.atmosphericState.wind.y,
+        flowTurbulence: this.atmosphericState.turbulence,
         satelliteProvider: satelliteProvider?.id ?? "none",
+        satelliteProducts: cloudMetadata?.products
+          ? Object.values(cloudMetadata.products).flatMap((entry) => {
+              if (!entry || typeof entry !== "object" || !("product" in entry)) return [];
+              return [String(entry.product)];
+            })
+          : [],
         cloudObservationCount: this.cloudObservations.count,
         cloudObservationGridCells: this.cloudObservations.gridCellCount,
         ...(cloudObservation?.observedAt
           ? { cloudObservationTimestamp: cloudObservation.observedAt }
           : {}),
+        cloudObservationAgeHours: Number.isFinite(cloudObservedAtMilliseconds)
+          ? Math.max(0, Date.now() - cloudObservedAtMilliseconds) / 3_600_000
+          : null,
+        cloudObservationConfidence: cloudObservation?.confidence ?? 0,
         cloudObservationSource: this.cloudState.source,
         cloudAssimilationWeight: this.cloudState.assimilationWeight,
         cloudPhase: this.cloudState.phase,
+        cloudBaseAGL: this.cloudState.cloudBaseAGL,
+        cloudBaseSource: cloudObservation
+          ? cloudObservation.cloudBaseHeightMetersMSL !== undefined
+            ? (cloudObservation.cloudBaseSource ?? "observed")
+            : "temperature-lapse-inferred"
+          : "weather-model",
         cloudTopAGL: this.cloudState.cloudTopAGL,
+        ...(this.cloudState.topTemperatureKelvin !== undefined
+          ? { cloudTopTemperatureKelvin: this.cloudState.topTemperatureKelvin }
+          : {}),
+        ...(this.cloudState.topPressureHectopascals !== undefined
+          ? { cloudTopPressureHectopascals: this.cloudState.topPressureHectopascals }
+          : {}),
         cloudOpticalThickness: this.cloudState.opticalThickness,
         bathymetrySource: worldTelemetry.ocean.bathymetrySource,
         bathymetryDepthMeters: worldTelemetry.ocean.bathymetryDepthMeters,
@@ -3351,10 +3459,40 @@ export class Game {
         oceanMaskCoverage: worldTelemetry.ocean.maskCoverage,
         oceanDataSource: worldTelemetry.ocean.oceanDataProvider.source,
         oceanDataConfigured: worldTelemetry.ocean.oceanDataProvider.configured,
+        oceanDataGridCells: worldTelemetry.ocean.oceanDataProvider.gridCells,
+        oceanDataSchemaVersion: worldTelemetry.ocean.oceanDataProvider.schemaVersion,
+        oceanColourSource: worldTelemetry.ocean.oceanColourSource,
+        ...(worldTelemetry.ocean.oceanColourValidTime
+          ? { oceanColourValidTime: worldTelemetry.ocean.oceanColourValidTime }
+          : {}),
+        oceanColourFreshness: worldTelemetry.ocean.oceanColourFreshness,
+        oceanRrs443: worldTelemetry.ocean.oceanReflectance.rrs443,
+        oceanRrs560: worldTelemetry.ocean.oceanReflectance.rrs560,
+        oceanRrs665: worldTelemetry.ocean.oceanReflectance.rrs665,
         waveSource: worldTelemetry.ocean.waveSource,
         ...(worldTelemetry.ocean.waveValidTime
           ? { waveValidTime: worldTelemetry.ocean.waveValidTime }
-          : {})
+          : {}),
+        waveFreshness: worldTelemetry.ocean.waveFreshness,
+        significantWaveHeightMeters: worldTelemetry.ocean.significantWaveHeightMeters,
+        meanWavePeriodSeconds: worldTelemetry.ocean.meanWavePeriodSeconds,
+        meanWaveDirectionRadians: worldTelemetry.ocean.meanWaveDirectionRadians,
+        ...(worldTelemetry.ocean.currentValidTime
+          ? { currentValidTime: worldTelemetry.ocean.currentValidTime }
+          : {}),
+        currentFreshness: worldTelemetry.ocean.currentFreshness,
+        currentEastMetersPerSecond: worldTelemetry.ocean.currentEastMetersPerSecond,
+        currentNorthMetersPerSecond: worldTelemetry.ocean.currentNorthMetersPerSecond,
+        wakeInducedVerticalMetersPerSecond: this.wakeFlow.y,
+        wakeEncounterStrength: this.wakeEncounterStrength,
+        wakeVortexCount: this.wakeVortices.activeCount,
+        contrailNodes: this.contrails.activeNodeCount,
+        contrailProbability: this.atmosphericState.contrailProbability,
+        insideCloud: this.atmosphericState.insideCloud,
+        icingPotential: this.icingEnvironment.icingPotential,
+        icingPhase: this.icingEnvironment.phase,
+        reynoldsNumber,
+        aeroSource: "canonical-atmospheric-flow"
       },
       renderProfile: {
         frameCpuMs: this.frameCpuEmaMs,

@@ -64,26 +64,40 @@ def list_prefix(product: str, time: datetime) -> list[str]:
 def fetch_aligned(target: Path, requested: datetime | None) -> dict[str, Path]:
     target.mkdir(parents=True, exist_ok=True)
     anchor = requested or datetime.now(timezone.utc) - timedelta(minutes=12)
-    mask_name = None
-    scan = None
+    selected_names = None
     scan_hour = None
+    selected_scan = None
     for hours_back in range(4):
         candidate_hour = anchor - timedelta(hours=hours_back)
-        names = list_prefix(PRODUCTS["mask"], candidate_hour)
-        if names:
-            mask_name = names[-1]
-            scan = SCAN_PATTERN.search(mask_name).group(1)
-            scan_hour = candidate_hour
+        listings = {
+            kind: list_prefix(product, candidate_hour) for kind, product in PRODUCTS.items()
+        }
+        # NOAA publishes companion products independently. The newest mask can
+        # briefly lead height/phase/optical files, so select the newest scan
+        # that is complete across every requested product.
+        for mask_name in reversed(listings["mask"]):
+            match = SCAN_PATTERN.search(mask_name)
+            if not match:
+                continue
+            scan = match.group(1)
+            aligned = {
+                kind: next((entry for entry in names if f"_s{scan}_" in entry), None)
+                for kind, names in listings.items()
+            }
+            if all(aligned.values()):
+                selected_names = aligned
+                selected_scan = scan
+                scan_hour = candidate_hour
+                break
+        if selected_names:
             break
-    if not mask_name or not scan or not scan_hour:
-        raise RuntimeError("No recent GOES-19 Full Disk clear-sky mask was found.")
+    if not selected_names or not selected_scan or not scan_hour:
+        raise RuntimeError("No recent complete timestamp-aligned GOES-19 Full Disk scan was found.")
 
     files: dict[str, Path] = {}
     for kind, product in PRODUCTS.items():
-        names = list_prefix(product, scan_hour)
-        name = next((entry for entry in names if f"_s{scan}_" in entry), None)
-        if not name:
-            raise RuntimeError(f"{product} has no file aligned with scan {scan}.")
+        name = selected_names[kind]
+        assert name is not None
         remote = (
             f"s3://noaa-goes19/{product}/{scan_hour.year}/"
             f"{scan_hour.timetuple().tm_yday:03d}/{scan_hour.hour:02d}/{name}"
@@ -100,16 +114,21 @@ def fetch_aligned(target: Path, requested: datetime | None) -> dict[str, Path]:
 
 def discover(source: Path) -> dict[str, Path]:
     files = list(source.glob("*.nc"))
-    selected: dict[str, Path] = {}
+    by_scan: dict[str, dict[str, Path]] = {}
     for kind, product in PRODUCTS.items():
         matches = sorted(path for path in files if f"_{product}-" in path.name)
         if not matches:
             raise RuntimeError(f"Missing {product} below {source}.")
-        selected[kind] = matches[-1]
-    scans = {SCAN_PATTERN.search(path.name).group(1) for path in selected.values()}
-    if len(scans) != 1:
-        raise RuntimeError(f"GOES products are not timestamp-aligned: {sorted(scans)}")
-    return selected
+        for path in matches:
+            match = SCAN_PATTERN.search(path.name)
+            if match:
+                by_scan.setdefault(match.group(1), {})[kind] = path
+    complete_scans = sorted(
+        scan for scan, products in by_scan.items() if len(products) == len(PRODUCTS)
+    )
+    if not complete_scans:
+        raise RuntimeError(f"No complete aligned GOES scan exists below {source}.")
+    return by_scan[complete_scans[-1]]
 
 
 def target_grid(bbox: tuple[float, float, float, float], step: float) -> tuple[np.ndarray, np.ndarray]:
@@ -177,8 +196,14 @@ def windows(dataset: Dataset, variable: str, rows: np.ndarray, columns: np.ndarr
 
 
 def finite_percentile(values: np.ndarray, percentile: float) -> np.ndarray:
-    with np.errstate(all="ignore"):
-        return np.nanpercentile(values, percentile, axis=(1, 2))
+    result = np.full(values.shape[0], np.nan, dtype=float)
+    finite_rows = np.any(np.isfinite(values), axis=(1, 2))
+    if np.any(finite_rows):
+        with np.errstate(all="ignore"):
+            result[finite_rows] = np.nanpercentile(
+                values[finite_rows], percentile, axis=(1, 2)
+            )
+    return result
 
 
 def phase_name(samples: np.ndarray) -> list[str | None]:

@@ -81,22 +81,30 @@ period and direction into five deterministic components.
 
 The ring is composited in a dedicated overlay group above Cesium and samples a bounded 64×64
 geographic mask texture. Overture water or an authoritative Cesium terrain water mask may mark ocean;
-unknown samples fail closed. The fragment shader discards land/unknown cells, so the local curved
-surface never uses an unmasked annulus to cover terrain. Mask updates occur only after meaningful
-movement or a source revision, not per frame.
+unknown samples fail closed. When the optional Cesium water-mask payload is absent but a live depth
+sample proves deep ocean (at least 1,200 m, confidence at least 0.75), a 30 km maximum-radius
+`cesium-bathymetry` mask may fill only that offshore neighbourhood. It is deliberately unavailable on
+shelves and coasts. The fragment shader discards land/unknown cells, so the local curved surface never
+uses an unmasked annulus to cover terrain. Mask updates occur only after meaningful movement or a
+source revision, not per frame.
 
 Cesium World Bathymetry asset `2426648` is sampled asynchronously into a maximum 512-cell depth cache
 when the ion account can access it. The same terrain provider warms a bounded 36-tile water-mask cache.
 Both paths deduplicate in-flight requests and invalidate the settled ocean mask only when new evidence
 arrives; render and physics sampling remain synchronous.
 
-Copernicus Marine ocean colour, wave and current data use `VITE_OCEAN_STATE_CACHE_URL`, a
-deployment-owned spatial subset endpoint such as `/world/live/copernicus/latest.json`. Provider credentials and NetCDF decoding stay on
-the server. `scripts/ocean/fetch-copernicus-ocean.py` calls the official Toolbox for bounded current,
-wave and reflectance subsets, then emits a capped regular grid. Runtime bilinearly interpolates
-spectral `rrs443`, `rrs560`, `rrs665`, current east/north components, significant wave height,
-period and circular direction while retaining the last valid grid through refresh failure. The local
-annular shader consumes the same state for current advection, depth colour, shoaling and foam.
+Copernicus Marine ocean colour, wave and current data use `VITE_OCEAN_STATE_CACHE_URL`, defaulting to
+the deployment-owned `/world/live/copernicus/latest.json`. Provider credentials and NetCDF decoding
+stay on the worker. `scripts/ocean/fetch-copernicus-ocean.py` calls the official Toolbox and lets it
+discover its stored credentials; Jet Legends never reads credential files. The validated worker uses
+the current daily L3 multisensor reflectance product (`RRS443`, `RRS555`, `RRS670`), three-hour wave
+analysis and six-hour surface-current analysis. It emits schema-v2 row-major arrays with per-product
+valid times, source/native resolutions, requested ranges, timings and missing fractions. Runtime
+validates a 25,000-cell residency ceiling, does not expand compact arrays into objects, bilinearly
+renormalizes around missing pixels, circularly interpolates direction, and reports fresh/stale/expired
+state independently for colour, waves and currents. The first cache warm is immediate; the one-minute
+backoff applies only after an actual attempt. The local annular shader consumes the same state for
+spectral colour, macro-wave height/direction/period, current advection, depth, shoaling and foam.
 
 ## Regional character and building grammar
 
@@ -138,7 +146,8 @@ adapters and selects the lowest-latency enabled footprint. The imagery registry 
 clouds from RGB in the browser. `scripts/weather/fetch-goes-cloud.py` instead joins one timestamp-
 aligned GOES-19 ABI Full Disk clear-sky mask, cloud-top height, temperature, pressure, phase and
 optical-depth scan from NOAA's public unsigned AWS bucket. It projects those physical L2 products to
-a bounded geographic grid; raw NetCDF remains offline. `CloudObservationField` bilinearly samples the
+a bounded geographic grid; raw NetCDF remains offline. The worker selects the newest scan common to
+all six products, not the newest mask with mismatched or missing companions. `CloudObservationField` bilinearly samples the
 grid and produces one capped macro texture. `CloudStateField` keeps spatially separate persistent
 cells, confidence/age assimilates the observation, uses observed phase/top directly, and clearly marks
 cloud base as inferred. The existing raymarched `CloudLayer` remains the renderer; its one-draw-call
@@ -186,6 +195,12 @@ Network work occurs only on spatial/cadence changes. Static sources are tiled. N
 ocean data are bounded cache cells. The curved ocean has a fixed triangle count; cloud raymarch steps,
 hydrology geometry, building geometry and wake segments all have hard caps.
 
+Cesium and Three each own exactly one intended runtime WebGL context. Viewer construction retains
+ownership until every asynchronous setup stage succeeds, destroying the viewer on any rejected setup.
+`Game`, the Cesium runtime and the Three renderer have idempotent destruction. Manual Cesium rendering
+also skips transient zero-area CSS, canvas or scene drawing buffers, avoiding invalid globe-depth
+framebuffer allocation while an inactive browser pane is collapsed.
+
 The raw Phase-4 browser capture is in `benchmarks/phase4-reference-raw.json`; the Phase-4.1 capture is
 in `benchmarks/phase41-reference-raw.json`. Its automated NYC
 sample is explicitly marked streaming-contaminated; the later zero-queue frame is a telemetry
@@ -231,8 +246,10 @@ Mississippi pack was materialized and runtime-validated. This proves bounded ful
 one regional runtime, not worldwide runtime coverage. Real NYC and Rotterdam Overture extractions were
 also materialized.
 
-Cesium bathymetry and Open-Meteo GFS were live-validated in the Phase 4.2 NYC browser run. Phase 4.3
-materialized and normalized one real, timestamp-aligned GOES-19 physical analysis scan. Copernicus
-credentials were absent, so only its complete worker/cache/runtime path—not live product content—was
-validated. JRC GSW is deferred and not required. No worldwide coverage or CFD claim is made. See
-`docs/PLANETARY_WORLD_PHASE_4_3_RESULTS.md` for exact evidence and remaining gaps.
+Cesium bathymetry and Open-Meteo GFS were live-validated in browser. Phase 4.3.1 materialized a fresh,
+timestamp-aligned six-product GOES-19 physical analysis and a real 2,745-cell Copernicus Marine North
+Atlantic cache. Browser telemetry proved the real reflectance, wave, current, bathymetry, GOES and GFS
+values reached their shared runtime fields. The Marine cache, raw scientific files and isolated Python
+environment are deployment artifacts and remain ignored. JRC GSW is deferred and not required. No
+worldwide satellite/ocean cache coverage or CFD claim is made. See
+`docs/PLANETARY_WORLD_PHASE_4_3_1_RESULTS.md` for exact evidence and remaining limits.

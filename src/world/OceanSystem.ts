@@ -278,22 +278,34 @@ export class OceanSystem {
   }
 
   get telemetry() {
+    const dataProvider = this.oceanDataProvider.telemetry;
     return {
       localSurfaceTriangles: this.triangleCount,
       bathymetrySource: this.currentState.bathymetry.source,
       bathymetryDepthMeters: this.currentState.bathymetry.depthMeters,
       oceanColourSource: this.currentState.appearance.source,
       oceanColourValidTime: this.currentState.appearance.validTime,
+      oceanColourFreshness: dataProvider.appearanceFreshness,
+      oceanReflectance: {
+        rrs443: this.currentState.appearance.rrs443,
+        rrs560: this.currentState.appearance.rrs560,
+        rrs665: this.currentState.appearance.rrs665
+      },
       waveSource: this.currentState.physics.source,
-      waveValidTime: this.currentState.physics.validTime,
+      waveValidTime: this.currentState.physics.waveValidTime ?? this.currentState.physics.validTime,
+      waveFreshness: dataProvider.waveFreshness,
+      currentValidTime: this.currentState.physics.currentValidTime,
+      currentFreshness: dataProvider.currentFreshness,
       significantWaveHeightMeters: this.currentState.physics.significantWaveHeightMeters,
+      meanWavePeriodSeconds: this.currentState.physics.meanPeriodSeconds,
+      meanWaveDirectionRadians: this.currentState.physics.meanDirectionRadians,
       currentEastMetersPerSecond: this.currentState.physics.currentEastMetersPerSecond,
       currentNorthMetersPerSecond: this.currentState.physics.currentNorthMetersPerSecond,
       bathymetryCachedCells: this.bathymetryProvider.cachedCellCount,
       bathymetryProvider: this.bathymetryProvider.telemetry,
       maskCoverage: this.maskedCoverage,
       maskSource: this.maskSource,
-      oceanDataProvider: this.oceanDataProvider.telemetry
+      oceanDataProvider: dataProvider
     };
   }
 

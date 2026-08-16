@@ -1,4 +1,7 @@
-copernicusmarine>=2,<3
-netCDF4>=1.7,<2
-numpy>=2,<3
-xarray>=2025.1
+# Validated together on Python 3.10.9. Keep these aligned: older binary
+# pandas/numexpr/bottleneck wheels in the base Conda environment are not
+# compatible with NumPy 2 and can fail with `_ARRAY_API not found`.
+copernicusmarine==2.4.1
+netCDF4==1.7.4
+numpy==2.2.6
+xarray==2025.6.1

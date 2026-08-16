@@ -5,7 +5,10 @@ export interface OceanPhysicsObservation extends OceanWaveObservation {
   currentEastMetersPerSecond: number;
   currentNorthMetersPerSecond: number;
   seaSurfaceTemperatureCelsius?: number;
+  /** Legacy combined time; new caches expose wave/current times separately. */
   validTime?: string;
+  waveValidTime?: string;
+  currentValidTime?: string;
   source: "copernicus-marine" | "nwp" | "weather-fallback";
 }
 
@@ -44,7 +47,10 @@ export class OceanPhysicsField {
       currentNorthMetersPerSecond: 0,
       source: "weather-fallback" as const
     };
-    const shoalingFactor = Math.max(1, Math.min(2.2, Math.sqrt(120 / Math.max(25, bathymetry.depthMeters))));
+    const shoalingFactor = Math.max(
+      1,
+      Math.min(2.2, Math.sqrt(120 / Math.max(25, bathymetry.depthMeters)))
+    );
     const adjusted = {
       ...observation,
       significantWaveHeightMeters: observation.significantWaveHeightMeters * shoalingFactor

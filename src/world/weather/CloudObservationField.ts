@@ -170,7 +170,8 @@ export class CloudObservationField {
           observedAt: this.grid.observedAt,
           generatedAt: this.grid.generatedAt,
           coverage: this.grid.coverage,
-          gridStepDegrees: this.grid.gridStepDegrees
+          gridStepDegrees: this.grid.gridStepDegrees,
+          products: this.grid.products ?? null
         }
       : null;
   }
