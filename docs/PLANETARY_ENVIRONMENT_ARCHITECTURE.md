@@ -93,8 +93,9 @@ when the ion account can access it. The same terrain provider warms a bounded 36
 Both paths deduplicate in-flight requests and invalidate the settled ocean mask only when new evidence
 arrives; render and physics sampling remain synchronous.
 
-Copernicus Marine ocean colour, wave and current data use `VITE_OCEAN_STATE_CACHE_URL`, defaulting to
-the deployment-owned `/world/live/copernicus/latest.json`. Provider credentials and NetCDF decoding
+Copernicus Marine ocean colour, wave and current data are discovered through the indexed
+`/world/live/manifest.json`. `VITE_OCEAN_STATE_CACHE_URL` and the legacy
+`/world/live/copernicus/latest.json` remain a compatibility fallback when no manifest region exists. Provider credentials and NetCDF decoding
 stay on the worker. `scripts/ocean/fetch-copernicus-ocean.py` calls the official Toolbox and lets it
 discover its stored credentials; Jet Legends never reads credential files. The validated worker uses
 the current daily L3 multisensor reflectance product (`RRS443`, `RRS555`, `RRS670`), three-hour wave
@@ -134,17 +135,17 @@ refresh rule. The atmosphere can also request seven real GFS pressure levels fro
 endpoint. Both use bounded coordinate-cell caches and in-flight request deduplication. Configured
 deployment caches retain priority:
 
-| Variable                 | Environment setting                | Browser cadence                       |
-| ------------------------ | ---------------------------------- | ------------------------------------- |
-| GFS column               | `VITE_GFS_NWP_CACHE_URL`           | preferred cache, then Open-Meteo GFS  |
-| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`         | preferred when configured             |
-| satellite cloud analysis | `VITE_CLOUD_OBSERVATION_CACHE_URL` | one resident grid; ten-minute refresh |
-| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`      | provider product cadence              |
+| Variable                 | Environment setting                                    | Browser cadence                                   |
+| ------------------------ | ------------------------------------------------------ | ------------------------------------------------- |
+| GFS column               | `VITE_GFS_NWP_CACHE_URL`                               | preferred cache, then Open-Meteo GFS              |
+| ECMWF column             | `VITE_ECMWF_NWP_CACHE_URL`                             | preferred when configured                         |
+| satellite cloud analysis | live manifest, then `VITE_CLOUD_OBSERVATION_CACHE_URL` | current + predicted, maximum three resident grids |
+| EUMETView MTG tiles      | `VITE_EUMETVIEW_MTG_TILE_URL`                          | provider product cadence                          |
 
 `SatelliteProviderRegistry` also declares NASA GIBS GOES-East, GOES-West, Himawari and global VIIRS
 adapters and selects the lowest-latency enabled footprint. The imagery registry does not infer physical
 clouds from RGB in the browser. `scripts/weather/fetch-goes-cloud.py` instead joins one timestamp-
-aligned GOES-19 ABI Full Disk clear-sky mask, cloud-top height, temperature, pressure, phase and
+aligned GOES-18 or GOES-19 ABI Full Disk clear-sky mask, cloud-top height, temperature, pressure, phase and
 optical-depth scan from NOAA's public unsigned AWS bucket. It projects those physical L2 products to
 a bounded geographic grid; raw NetCDF remains offline. The worker selects the newest scan common to
 all six products, not the newest mask with mismatched or missing companions. `CloudObservationField` bilinearly samples the
@@ -152,6 +153,49 @@ grid and produces one capped macro texture. `CloudStateField` keeps spatially se
 cells, confidence/age assimilates the observation, uses observed phase/top directly, and clearly marks
 cloud base as inferred. The existing raymarched `CloudLayer` remains the renderer; its one-draw-call
 broad deck receives the physical macro texture while meso/micro erosion remains procedural.
+
+### Phase 4.4 live manifest and satellite authority
+
+`LiveEnvironmentManifestProvider` owns one immutable manifest revision and retains the last valid
+revision if a request, parse or validation fails. `LiveEnvironmentManifestIndex` assigns regions to
+15° geographic buckets when a revision is installed. Frame-time weather and ocean lookup touches only
+the current bucket; it never scans a planet-wide region array. URLs containing credential-like query
+parameters are rejected. Region count, timestamps, bounds, confidence, field metadata and estimated
+resident bytes are validated before the index becomes visible.
+
+`scripts/environment/update-live-world.py` is the deployment entry point. It stages normalized
+Copernicus Marine and physical satellite products below a private revision directory, validates every
+cache, atomically renames the complete revision, and replaces the small manifest last. Any worker
+failure removes only unpublished staging data and leaves the previous manifest intact. The default
+configuration defines eight representative large Marine regions with overlap at important handoff
+areas. Normalized grids are preflighted against the browser's 25,000-cell cap. Only three ocean
+regions are resident: current, next predicted and the most recently useful overlap/previous region.
+Aircraft motion predicts 5, 15 and, at high speed, 30 minutes ahead. Teleports reset motion rather
+than constructing a request corridor across the planet. Colour, waves and currents retain separate
+valid times, missing masks, compatibility windows and blend weights.
+
+`SatelliteCloudAuthorityRouter` is the only policy layer for physical cloud observations. It scores
+age, confidence, documented field completeness and geographic edge weight, blends compatible overlap
+sources, and hands authority smoothly back to NWP/weather when a physical observation is stale,
+unavailable or removed by a newer manifest. A resident grid can remain as last-valid refresh data,
+but cannot stay authoritative after its manifest footprint disappears. The same routed observation
+feeds `CloudStateField`, macro-patch reconstruction, cloud physics and telemetry; there is no provider
+renderer. Placeholder schema values are not counted as observed fields and therefore cannot suppress
+model optical depth.
+
+The NOAA worker uses public unsigned Level-2 scientific products for GOES-18 and GOES-19. The
+EUMETSAT converter accepts geographically reprojected Data Store/Data Tailor CLM + CTTH and optional
+OCA scientific NetCDF only; it refuses RGB/WMS pixels, undocumented class codes and misaligned
+grids. MTG physical products are conditional on deployment credentials. JMA Himawari HCAI is
+runtime-compatible with the normalized schema, but its real-time distribution requires an
+authorized account; the public build reports NWP fallback rather than pretending imagery is cloud
+physics.
+
+Provider contracts were checked against the official
+[EUMETSAT CLM/CLA guide](https://user.eumetsat.int/resources/user-guides/mtg-fci-l2-clm-and-cla-data-guide),
+[EUMETSAT OCA guide](https://user.eumetsat.int/resources/user-guides/mtg-fci-l2-oca-data-guide),
+[EUMETSAT Data Store guide](https://user.eumetsat.int/resources/user-guides/data-store-detailed-guide),
+and [JMA HCAI product page](https://www.data.jma.go.jp/mscweb/en/product/product_HCAI.html).
 
 ## Atmospheric flow and aircraft environment
 
@@ -192,7 +236,9 @@ budget. Resolution remains a late GPU lever, but reaches its visual floor under 
 balanced overload; CPU-only pressure does not reduce fill resolution.
 
 Network work occurs only on spatial/cadence changes. Static sources are tiled. NWP, satellite and
-ocean data are bounded cache cells. The curved ocean has a fixed triangle count; cloud raymarch steps,
+ocean data are bounded cache cells. The curved ocean has a fixed triangle count; its micro normals
+rotate with observed wave direction, wave period controls scale/speed, steepness and shoaling bound
+foam, and the canonical horizon/day state controls reflection and night luminance. Cloud raymarch steps,
 hydrology geometry, building geometry and wake segments all have hard caps.
 
 Cesium and Three each own exactly one intended runtime WebGL context. Viewer construction retains
@@ -216,13 +262,20 @@ state                 shared PlanetaryState
 debug.mode            active isolation name
 debug.cycle()         next isolation mode
 telemetry()           water/ocean/weather/cloud/flow/icing/wake snapshot
+telemetry().liveRouteQa()  fixed intercontinental cache/fallback audit
 ```
 
-`?planetaryDebug=...` accepts the required Phase-4 isolation labels. Individual renderers opt into
+`?planetaryDebug=...` accepts the required Phase-4 isolation labels, including `SATELLITE AUTHORITY`
+and `LIVE CACHE REGIONS`. Individual renderers opt into
 applicable views; the controller and telemetry provide one development-only authority instead of a
 shipping debug path. World telemetry includes DEM-water regions, river reach/tile counts, ocean
 triangles, bathymetry source/cache size, ocean-colour/wave/current source and timestamps. Semantic
 civilization telemetry adds character cells, river reaches and JRC/river tile counts.
+
+The two Phase 4.4 modes also mount a DEV-only equirectangular map of physical satellite footprints,
+Marine coverage, active/resident/predicted regions, stale sources, uncovered fallback space, the fixed
+certification route and the current observer. `runLongRouteQa()` on the debug bridge sequentially
+teleports that route and records cache/authority/atmosphere/canvas lifecycle snapshots.
 
 ## Licensing and policy
 
@@ -250,6 +303,8 @@ Cesium bathymetry and Open-Meteo GFS were live-validated in browser. Phase 4.3.1
 timestamp-aligned six-product GOES-19 physical analysis and a real 2,745-cell Copernicus Marine North
 Atlantic cache. Browser telemetry proved the real reflectance, wave, current, bathymetry, GOES and GFS
 values reached their shared runtime fields. The Marine cache, raw scientific files and isolated Python
-environment are deployment artifacts and remain ignored. JRC GSW is deferred and not required. No
-worldwide satellite/ocean cache coverage or CFD claim is made. See
-`docs/PLANETARY_WORLD_PHASE_4_3_1_RESULTS.md` for exact evidence and remaining limits.
+environment are deployment artifacts and remain ignored. JRC GSW is deferred and not required.
+Phase 4.4 adds the atomic global manifest, bounded regional prefetch/residency and multiple physical
+satellite authority contract. It does not turn the representative materialized regions into a claim
+of literal worldwide scientific coverage or CFD. See
+`docs/PLANETARY_WORLD_PHASE_4_4_RESULTS.md` for exact evidence and remaining limits.

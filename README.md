@@ -50,6 +50,25 @@ independently observed low, middle, and high cloud decks. See
 public endpoint is intended for non-commercial use; configure the paid or
 self-hosted endpoint variables in `.env.example` for production.
 
+### Live planetary caches
+
+The browser reads one indexed `/world/live/manifest.json` and keeps at most the current, predicted
+next, and previous/overlap ocean or physical-cloud regions resident. Build a complete versioned
+revision with:
+
+```bash
+python3 -m venv .venv-ocean
+.venv-ocean/bin/pip install -r scripts/ocean/requirements.txt -r scripts/weather/requirements.txt
+.venv-ocean/bin/python scripts/environment/update-live-world.py \
+  --python .venv-ocean/bin/python
+```
+
+The worker uses the official Copernicus Marine credential store and NOAA's unsigned public GOES
+buckets; credentials and raw NetCDF never enter browser JSON. EUMETSAT scientific CLM/CTTH/OCA files
+can be supplied with `--eumetsat-source-root`. A failed refresh leaves the previous manifest active.
+See [`docs/PLANETARY_ENVIRONMENT_ARCHITECTURE.md`](docs/PLANETARY_ENVIRONMENT_ARCHITECTURE.md) for
+authority, fallback and coverage limits.
+
 The regional HUD map does not start another globe or download a second imagery
 layer. Every four seconds it sparsely samples the terrain surface already active
 under the aircraft (Google 3D or Cesium), vectorises the local shoreline and
@@ -95,22 +114,22 @@ npm run lint
 
 ## Controls
 
-| Key        | Action                                     |
-| ---------- | ------------------------------------------ |
-| `↑` `↓`    | Pitch nose up / down                       |
-| `←` `→`    | Roll — bank left / right                   |
-| `A` `D`    | Rudder — yaw left / right (`Q` / `E` alias) |
-| `W` `S`    | Throttle up / down — on the runway and in the air |
-| `+` `−`    | Throttle (also `PageUp` / `PageDown`)      |
-| `Space`    | Afterburner on / off (latching) — also drives the throttle to full |
-| `Shift`    | **Direct law**, while held — unlock the flight envelope |
-| `L`        | Cycle control law: Assisted → Realistic → Direct |
-| `C`        | Change camera (chase, cinematic, cockpit, orbit) |
-| `G`        | Landing gear                               |
-| `B`        | Airbrake / wheel brakes                    |
-| `R`        | Restart the flight somewhere new           |
-| `P` / `Esc`| Pause                                      |
-| `F3`       | Framerate                                  |
+| Key         | Action                                                             |
+| ----------- | ------------------------------------------------------------------ |
+| `↑` `↓`     | Pitch nose up / down                                               |
+| `←` `→`     | Roll — bank left / right                                           |
+| `A` `D`     | Rudder — yaw left / right (`Q` / `E` alias)                        |
+| `W` `S`     | Throttle up / down — on the runway and in the air                  |
+| `+` `−`     | Throttle (also `PageUp` / `PageDown`)                              |
+| `Space`     | Afterburner on / off (latching) — also drives the throttle to full |
+| `Shift`     | **Direct law**, while held — unlock the flight envelope            |
+| `L`         | Cycle control law: Assisted → Realistic → Direct                   |
+| `C`         | Change camera (chase, cinematic, cockpit, orbit)                   |
+| `G`         | Landing gear                                                       |
+| `B`         | Airbrake / wheel brakes                                            |
+| `R`         | Restart the flight somewhere new                                   |
+| `P` / `Esc` | Pause                                                              |
+| `F3`        | Framerate                                                          |
 
 Gamepads and touch controls are supported.
 
@@ -143,7 +162,7 @@ Split-S, knife-edge flight and sustained inverted cruise.
 ### Atmosphere (`src/game/Atmosphere.ts`)
 
 One system owns the sky, the sun and moon, fog, stars and the renderer's exposure, all driven from a
-single `timeOfDay` value. It is deliberately the *only* thing allowed to touch `scene.background`,
+single `timeOfDay` value. It is deliberately the _only_ thing allowed to touch `scene.background`,
 `scene.fog` and the light colours — the previous build had a day/night system stamping a flat colour
 over the procedural sky every frame, which is why the world looked like grey card.
 
@@ -169,8 +188,8 @@ can point anywhere — loops and sustained high-alpha attitudes both work.
 Past the stall angle the wing blends to a flat-plate model: lift collapses and drag rises steeply.
 That is exactly the physics that makes a Cobra work, and it is why the maneuver bleeds so much speed.
 
-The fly-by-wire control law commands *rates*, not surface deflections. With the stick centred it
-holds 1 G (a C* law) rather than holding an attitude — without that the nose stays put, alpha decays
+The fly-by-wire control law commands _rates_, not surface deflections. With the stick centred it
+holds 1 G (a C\* law) rather than holding an attitude — without that the nose stays put, alpha decays
 to zero and the aircraft mushes into a sink while looking perfectly level. Direct law removes the
 alpha and G protections and hands the whole envelope to the player.
 
