@@ -46,7 +46,11 @@ export interface CloudMacroPatch {
   radiusMeters: number;
   latitude: number;
   longitude: number;
-  /** Interleaved low/mid/high coverage bytes. */
+  /**
+   * Interleaved low/mid/high coverage bytes plus an opaque alpha. The alpha is
+   * carried only because RGBA is the layout WebGL2 can actually allocate for a
+   * data texture; the shader still reads coverage from `.rgb`.
+   */
   coverage: Uint8Array;
 }
 
@@ -175,7 +179,7 @@ export class CloudObservationField {
     const boundedRadius = Math.max(25_000, Math.min(3_200_000, radiusMeters));
     const key = `${this.revisionValue}:${latitude.toFixed(2)}:${longitude.toFixed(2)}:${Math.round(boundedRadius / 25_000)}:${boundedSize}`;
     if (this.patchCache?.key === key) return this.patchCache.patch;
-    const coverage = new Uint8Array(boundedSize * boundedSize * 3);
+    const coverage = new Uint8Array(boundedSize * boundedSize * 4);
     const latitudeRadius = boundedRadius / 111_132;
     const longitudeRadius =
       boundedRadius / Math.max(20_000, 111_320 * Math.cos((latitude * Math.PI) / 180));
@@ -187,10 +191,11 @@ export class CloudObservationField {
           latitude - (((y + 0.5) / boundedSize) * 2 - 1) * latitudeRadius,
           longitude + (((x + 0.5) / boundedSize) * 2 - 1) * longitudeRadius
         );
-        const offset = (y * boundedSize + x) * 3;
+        const offset = (y * boundedSize + x) * 4;
         coverage[offset] = Math.round((sample?.lowCoverage ?? 0) * 255);
         coverage[offset + 1] = Math.round((sample?.midCoverage ?? 0) * 255);
         coverage[offset + 2] = Math.round((sample?.highCoverage ?? 0) * 255);
+        coverage[offset + 3] = 255;
       }
     }
     const patch = {

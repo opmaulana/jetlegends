@@ -227,8 +227,13 @@ export class OceanSystem {
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      side: THREE.DoubleSide,
-      fog: true
+      side: THREE.DoubleSide
+      // No `fog: true`. The scene always carries a FogExp2, and three responds to
+      // that flag by writing three's own fog uniforms into the program — which
+      // this shader never declares, so `refreshFogUniforms` threw on every frame
+      // the ocean was visible and aborted the whole Three pass. Distance and
+      // daylight response come from `uHorizonColour`, `uDayFactor` and the `rim`
+      // fade in the fragment shader instead.
     });
   }
 

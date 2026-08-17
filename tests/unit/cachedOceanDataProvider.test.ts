@@ -184,6 +184,33 @@ describe("Copernicus ocean cache grid", () => {
     expect(provider.telemetry.activeRegions).toContain("r4");
   });
 
+  it("throttles a failing region instead of refetching it on every residency update", async () => {
+    const manifest = new LiveEnvironmentManifestProvider("");
+    manifest.installDocument(regionalManifest());
+    const fetchMock = vi.fn(async () => {
+      throw new Error("injected region failure");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost/" },
+      setTimeout,
+      clearTimeout
+    });
+    const provider = new CachedOceanDataProvider("", 1_000, 64, manifest, 3);
+
+    provider.warm(0.5, 0.25, 220, 0);
+    await vi.waitFor(() => expect(provider.telemetry.failed).toBeGreaterThan(0));
+    const afterFirstFailure = fetchMock.mock.calls.length;
+
+    // An unreachable region used to be requested again on every single update,
+    // which produced a sustained request storm rather than a bounded retry.
+    for (let update = 0; update < 200; update += 1) provider.warm(0.5, 0.25, 220, 0);
+    await Promise.resolve();
+
+    expect(fetchMock.mock.calls.length).toBe(afterFirstFailure);
+    expect(provider.telemetry.failed).toBeLessThanOrEqual(afterFirstFailure);
+  });
+
   it("blends geographic overlap while preserving independently missing physics fields", async () => {
     const manifest = new LiveEnvironmentManifestProvider("");
     const document = regionalManifest();

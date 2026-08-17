@@ -51,6 +51,9 @@ describe("physical cloud observation grid", () => {
     const first = field.macroPatchAt(40.5, -74.5, 100_000, 16)!;
     const second = field.macroPatchAt(40.501, -74.501, 100_100, 16)!;
     expect(second).toBe(first);
-    expect(first.coverage).toHaveLength(16 * 16 * 3);
+    expect(first.coverage).toHaveLength(16 * 16 * 4);
+    // Alpha must stay opaque: the deck shader reads .rgb, but an RGBA texture
+    // with a zero alpha would still be wrong for anything sampling it later.
+    expect(first.coverage[3]).toBe(255);
   });
 });

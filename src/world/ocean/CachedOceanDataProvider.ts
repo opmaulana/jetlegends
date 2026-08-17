@@ -116,6 +116,8 @@ interface RegionalSample {
 
 const COLOUR_FRESH_HOURS = 72;
 const PHYSICS_FRESH_HOURS = 18;
+/** Matches the direct point cache's existing retry window. */
+const REGION_RETRY_MILLISECONDS = 60_000;
 
 /** Deployment-owned, bounded Copernicus Marine subset/cache adapter. */
 export class CachedOceanDataProvider {
@@ -137,6 +139,13 @@ export class CachedOceanDataProvider {
   private residentBytes = 0;
   private directFailed = false;
   private readonly failedRegionIds = new Set<string>();
+  /**
+   * Earliest `performance.now()` at which a failed region may be requested
+   * again. Without it a region that keeps failing is refetched on every
+   * residency update — an unreachable region produced roughly thirty requests a
+   * second — while the direct point cache above has always been throttled.
+   */
+  private readonly regionRetryAfter = new Map<string, number>();
 
   constructor(
     private readonly endpoint = import.meta.env.VITE_OCEAN_STATE_CACHE_URL?.trim() ||
@@ -430,6 +439,8 @@ export class CachedOceanDataProvider {
       return;
     }
     if (this.regionalPending.has(region.id)) return;
+    const retryAfter = this.regionRetryAfter.get(region.id);
+    if (retryAfter !== undefined && performance.now() < retryAfter) return;
     if (this.failedRegionIds.has(region.id)) this.retries += 1;
     this.requests += 1;
     const controller = new AbortController();
@@ -453,11 +464,13 @@ export class CachedOceanDataProvider {
         });
         this.residentBytes += residentBytes;
         this.failedRegionIds.delete(region.id);
+        this.regionRetryAfter.delete(region.id);
         this.evictRegions(new Set(this.activeRegionIds));
       })
       .catch((error) => {
         this.failures += 1;
         this.failedRegionIds.add(region.id);
+        this.regionRetryAfter.set(region.id, performance.now() + REGION_RETRY_MILLISECONDS);
         console.warn(`Ocean region ${region.id} unavailable; retaining last valid regions.`, error);
       })
       .finally(() => {

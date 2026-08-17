@@ -491,11 +491,15 @@ export class CloudLayer {
   private readonly deckGeometry = new THREE.PlaneGeometry(2, 2, 48, 48);
   private readonly densityTexture = buildDensityTexture();
   private readonly volumes: CloudVolume[] = [];
+  // RGBA, not RGB: three uploads data textures through `texStorage2D`, which
+  // only accepts sized internal formats. The legacy RGB constant resolves to
+  // unsized GL_RGB, so an RGB observation texture fails to allocate on every
+  // context and leaves the macro cloud sampler reading an incomplete texture.
   private observationTexture = new THREE.DataTexture(
-    new Uint8Array([0, 0, 0]),
+    new Uint8Array([0, 0, 0, 255]),
     1,
     1,
-    THREE.RGBFormat
+    THREE.RGBAFormat
   );
   private observationPatchKey = "";
   private readonly cloudDeckMaterial = this.createDeckMaterial();
@@ -957,7 +961,7 @@ export class CloudLayer {
       new Uint8Array(patch.coverage),
       patch.size,
       patch.size,
-      THREE.RGBFormat
+      THREE.RGBAFormat
     );
     replacement.colorSpace = THREE.NoColorSpace;
     replacement.minFilter = THREE.LinearFilter;
