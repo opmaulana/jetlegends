@@ -43,6 +43,35 @@ export interface SemanticTileEndpoint {
   format: "jlst" | "json";
 }
 
+/**
+ * How to interpret the absence of a tile.
+ *
+ * `indexed-static` — the finite regional packs (NYC, Rotterdam). `tileIndex` is
+ * authoritative and a 404 means the tile genuinely holds nothing, so it can be
+ * negative-cached forever.
+ *
+ * `global-addressable` — any valid Earth tile may be compiled on demand. A 404
+ * means "not compiled yet" and must be retried with bounded backoff. There is
+ * deliberately no global tile index: listing every tile on Earth is exactly the
+ * artefact this phase exists to avoid.
+ */
+export type SemanticCoverageMode = "indexed-static" | "global-addressable";
+
+export const SEMANTIC_COVERAGE_MODES = [
+  "indexed-static",
+  "global-addressable"
+] as const satisfies readonly SemanticCoverageMode[];
+
+/** Batch tile-state lookup for lazily compiled coverage. */
+export interface SemanticAvailabilityEndpoint {
+  /** Absolute or manifest-relative URL accepting a batch of addresses. */
+  url: string;
+  /** Hard cap on addresses per request, so one call cannot ask about a continent. */
+  maximumBatch: number;
+  /** Optional warm-request URL; absent means this deployment is read-only. */
+  warmUrl?: string;
+}
+
 export interface SemanticWorldManifest {
   schemaVersion: number;
   tileFormatVersion: number;
@@ -69,6 +98,31 @@ export interface SemanticWorldManifest {
   featureFlags?: Readonly<Record<string, boolean>>;
   /** Exact adaptive leaf addresses emitted for each theme. */
   tileIndex?: Partial<Record<SemanticTileKind, readonly SemanticTileAddress[]>>;
+  /**
+   * Absent means `indexed-static`, so every manifest published before Phase 4.5
+   * keeps its exact previous meaning without being rewritten.
+   */
+  coverageMode?: SemanticCoverageMode;
+  /** Required for `global-addressable`; meaningless for indexed packs. */
+  availability?: SemanticAvailabilityEndpoint;
+  /**
+   * Immutable world identity, e.g. `jl-overture-2026-07-15.0-c3`. Pins the
+   * Overture release, semantic schema, tile format and compiler behaviour
+   * together so tiles from two releases can never be mixed under one revision.
+   */
+  worldRevision?: string;
+  compilerVersion?: string;
+  /** Zoom levels the compiler will accept work for under global coverage. */
+  supportedLevels?: readonly number[];
+}
+
+/** Backward-compatible default: a manifest without the field is a finite pack. */
+export function resolveCoverageMode(manifest: SemanticWorldManifest): SemanticCoverageMode {
+  return manifest.coverageMode ?? "indexed-static";
+}
+
+export function isGlobalAddressable(manifest: SemanticWorldManifest): boolean {
+  return resolveCoverageMode(manifest) === "global-addressable";
 }
 
 export const OPTIONAL_SEMANTIC_TILE_KINDS = [
@@ -150,6 +204,32 @@ export function assertCompatibleManifest(value: unknown): asserts value is Seman
     if (!endpoint) continue;
     if (!endpoint.template || (endpoint.format !== "jlst" && endpoint.format !== "json")) {
       throw new Error(`Semantic manifest has an invalid ${kind} endpoint.`);
+    }
+  }
+  const coverageMode = manifest.coverageMode ?? "indexed-static";
+  if (!(SEMANTIC_COVERAGE_MODES as readonly string[]).includes(coverageMode)) {
+    throw new Error(`Unsupported semantic coverage mode ${String(manifest.coverageMode)}.`);
+  }
+  if (coverageMode === "global-addressable") {
+    // Without a batch availability endpoint the client would have to probe every
+    // wanted address individually and could never distinguish "not compiled yet"
+    // from "empty", which is the whole point of the mode. Fail closed.
+    const availability = manifest.availability;
+    if (!availability || typeof availability.url !== "string" || !availability.url) {
+      throw new Error("A global-addressable semantic manifest requires an availability endpoint.");
+    }
+    if (
+      typeof availability.maximumBatch !== "number" ||
+      !Number.isFinite(availability.maximumBatch) ||
+      availability.maximumBatch < 1
+    ) {
+      throw new Error("Semantic availability endpoint needs a positive maximumBatch.");
+    }
+    if (!manifest.worldRevision) {
+      throw new Error("A global-addressable semantic manifest requires an immutable worldRevision.");
+    }
+    if (!Array.isArray(manifest.supportedLevels) || manifest.supportedLevels.length === 0) {
+      throw new Error("A global-addressable semantic manifest requires supportedLevels.");
     }
   }
 }

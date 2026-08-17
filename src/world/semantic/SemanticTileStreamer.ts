@@ -6,6 +6,7 @@ import {
   semanticTileKey,
   semanticTileUrl,
   webMercatorTileFor,
+  type SemanticCoverageMode,
   type SemanticTileAddress,
   type SemanticTileEndpoint,
   type SemanticTileEnvelope,
@@ -44,6 +45,10 @@ export interface SemanticTileStreamerStats {
   negativeCachedTiles: number;
   targetRadiusMeters: number;
   actualResidentRadiusMeters: number;
+  /** Absent-tile observations under lazy coverage; 0 for indexed packs. */
+  lazyMisses: number;
+  /** Addresses currently in lazy backoff, awaiting server-side compilation. */
+  lazyPending: number;
 }
 
 export interface SemanticTileQueueDepth {
@@ -70,6 +75,17 @@ export interface SemanticTileStreamerOptions<T> {
   validateFeature?: (feature: T) => boolean;
   onActivate?: (tile: SemanticTileEnvelope<T>) => void;
   onDeactivate?: (tile: SemanticTileEnvelope<T>) => void;
+  /**
+   * Absent defaults to `indexed-static`, preserving the exact behaviour every
+   * regional pack relies on: a 404 is permanent absence.
+   */
+  coverageMode?: SemanticCoverageMode;
+  /** First retry delay for a not-yet-compiled tile under global coverage. */
+  lazyRetryBaseMs?: number;
+  /** Ceiling for the exponential backoff, so retries never stop but stay rare. */
+  lazyRetryMaximumMs?: number;
+  /** Notified when a lazily compiled tile is observed absent, to drive warming. */
+  onLazyMiss?: (address: SemanticTileAddress) => void;
 }
 
 /** Shared bounded fetch/decode/LRU engine for RoadGraph and BuildingGraph. */
@@ -78,6 +94,9 @@ export class SemanticTileStreamer<T> {
   private readonly pending = new Map<string, AbortController>();
   private readonly active = new Set<string>();
   private readonly failedUntil = new Map<string, number>();
+  /** Per-address absent-observation count, driving lazy retry backoff. */
+  private readonly lazyAttempts = new Map<string, number>();
+  private lazyMisses = 0;
   private readonly wanted = new Map<string, { address: SemanticTileAddress; priority: number }>();
   private readonly activationQueue = new Map<string, SemanticTileEnvelope<T>>();
   private failed = 0;
@@ -133,7 +152,9 @@ export class SemanticTileStreamer<T> {
       missingTiles: this.missingTiles,
       negativeCachedTiles: this.negativeCachedTiles,
       targetRadiusMeters: this.targetRadiusMeters,
-      actualResidentRadiusMeters: this.actualResidentRadiusMeters
+      actualResidentRadiusMeters: this.actualResidentRadiusMeters,
+      lazyMisses: this.lazyMisses,
+      lazyPending: this.lazyAttempts.size
     };
   }
 
@@ -251,6 +272,7 @@ export class SemanticTileStreamer<T> {
     this.activationQueue.clear();
     this.resident.clear();
     this.failedUntil.clear();
+    this.lazyAttempts.clear();
     this.bytes = 0;
   }
 
@@ -281,7 +303,7 @@ export class SemanticTileStreamer<T> {
       });
       if (!response.ok) {
         if (response.status === 404) {
-          this.failedUntil.set(key, Number.POSITIVE_INFINITY);
+          this.noteAbsent(key, address);
         } else {
           this.failed += 1;
           this.failedUntil.set(key, performance.now() + 10_000);
@@ -293,7 +315,7 @@ export class SemanticTileStreamer<T> {
         // SPA development servers commonly return index.html with status 200 for
         // unknown static paths, including binary `.jlst` requests. Treat that
         // fallback exactly like an absent sparse-region tile.
-        this.failedUntil.set(key, Number.POSITIVE_INFINITY);
+        this.noteAbsent(key, address);
         return;
       }
       const buffer = await response.arrayBuffer();
@@ -328,6 +350,10 @@ export class SemanticTileStreamer<T> {
         lastTouched: performance.now(),
         bytes: buffer.byteLength
       });
+      // A lazily compiled tile that has now arrived must not carry its old
+      // backoff, or a later eviction and re-request would wait needlessly.
+      this.lazyAttempts.delete(key);
+      this.failedUntil.delete(key);
       this.bytes += buffer.byteLength;
       if (this.wanted.has(key)) this.enqueueActivation(key, residentEnvelope);
       this.evict();
@@ -340,6 +366,33 @@ export class SemanticTileStreamer<T> {
     } finally {
       this.pending.delete(key);
     }
+  }
+
+  /**
+   * A tile the origin does not currently serve.
+   *
+   * Under `indexed-static` the manifest is authoritative, so absence is
+   * permanent and negative-cached forever — unchanged from Phase 4.4.
+   *
+   * Under `global-addressable` absence only means "not compiled yet", so the
+   * address is retried with exponential backoff. The backoff is what keeps this
+   * from becoming a per-frame retry storm: it never gives up, but the interval
+   * grows to `lazyRetryMaximumMs`, and a warm request is signalled once so the
+   * server can start compiling.
+   */
+  private noteAbsent(key: string, address: SemanticTileAddress): void {
+    if ((this.options.coverageMode ?? "indexed-static") === "indexed-static") {
+      this.failedUntil.set(key, Number.POSITIVE_INFINITY);
+      return;
+    }
+    const attempts = (this.lazyAttempts.get(key) ?? 0) + 1;
+    this.lazyAttempts.set(key, attempts);
+    const base = Math.max(250, this.options.lazyRetryBaseMs ?? 4_000);
+    const ceiling = Math.max(base, this.options.lazyRetryMaximumMs ?? 60_000);
+    const delay = Math.min(ceiling, base * 2 ** (attempts - 1));
+    this.failedUntil.set(key, performance.now() + delay);
+    this.lazyMisses += 1;
+    if (attempts === 1) this.options.onLazyMiss?.(address);
   }
 
   private enqueueActivation(key: string, envelope: SemanticTileEnvelope<T>): void {
