@@ -4,7 +4,8 @@ import {
   SemanticTileStreamer,
   type SemanticTileStreamerOptions
 } from "../../src/world/semantic/SemanticTileStreamer";
-import type { SemanticTileAddress } from "../../src/world/semantic/SemanticWorld";
+import { semanticTileKey, type SemanticTileAddress } from "../../src/world/semantic/SemanticWorld";
+import type { WorldTileState } from "../../src/world/semantic/WorldTileState";
 
 const RELEASE = "2026-06-17.0";
 
@@ -184,6 +185,104 @@ describe("semantic tile coverage modes", () => {
     }
 
     expect(streamer.stats.loaded).toBeLessThanOrEqual(6);
+    streamer.destroy();
+  });
+});
+
+describe("tile state suppresses object polling", () => {
+  it("does not touch the object endpoint while the registry says not-ready", async () => {
+    const origin = makeOrigin();
+    let state: WorldTileState = "MISSING";
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      lazyRetryBaseMs: 250,
+      lazyRetryMaximumMs: 300,
+      tileState: () => state
+    });
+
+    // Many updates across a span far longer than the lazy backoff.
+    for (const next of ["MISSING", "QUEUED", "BUILDING"] as const) {
+      state = next;
+      for (let tick = 0; tick < 4; tick += 1) {
+        streamer.update(position, 20, 0);
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      }
+    }
+
+    // Status polling is the availability endpoint's job; the CDN is left alone.
+    expect(origin.requests).toHaveLength(0);
+    expect(streamer.stats.stateSuppressed).toBeGreaterThan(0);
+    streamer.destroy();
+  });
+
+  it("fetches as soon as the registry reports READY", async () => {
+    const origin = makeOrigin();
+    let state: WorldTileState = "BUILDING";
+    const activated: string[] = [];
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      tileState: () => state,
+      onActivate: (tile) => activated.push(semanticTileKey(tile.address))
+    });
+
+    streamer.update(position, 20, 0);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(origin.requests).toHaveLength(0);
+
+    // The compiler published it and the registry now advertises it.
+    for (let x = 2040; x < 2060; x += 1) {
+      for (let y = 1360; y < 1380; y += 1) origin.served.add(`12/${x}/${y}`);
+    }
+    state = "READY";
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.stats.loaded).toBeGreaterThan(0));
+    streamer.update(position, 20, 0);
+
+    expect(origin.requests.length).toBeGreaterThan(0);
+    expect(activated.length).toBeGreaterThan(0);
+    streamer.destroy();
+  });
+
+  it("still fetches when state is UNKNOWN, so a failed availability endpoint cannot stall the world", async () => {
+    const origin = makeOrigin();
+    for (let x = 2040; x < 2060; x += 1) {
+      for (let y = 1360; y < 1380; y += 1) origin.served.add(`12/${x}/${y}`);
+    }
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      tileState: () => "UNKNOWN"
+    });
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.stats.loaded).toBeGreaterThan(0));
+
+    expect(origin.requests.length).toBeGreaterThan(0);
+    streamer.destroy();
+  });
+
+  it("never requests a terminally failed or unsupported address", async () => {
+    for (const state of ["FAILED_PERMANENT", "UNSUPPORTED"] as const) {
+      const origin = makeOrigin();
+      const streamer = streamerFor(origin, {
+        coverageMode: "global-addressable",
+        tileState: () => state
+      });
+      streamer.update(position, 20, 0);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(origin.requests, state).toHaveLength(0);
+      streamer.destroy();
+    }
+  });
+
+  it("leaves indexed-static behaviour untouched when no oracle is attached", async () => {
+    const origin = makeOrigin();
+    const streamer = streamerFor(origin);
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+    // Without an oracle the streamer still probes exactly once, as before.
+    expect(origin.requests.length).toBeGreaterThan(0);
+    expect(streamer.stats.stateSuppressed).toBe(0);
     streamer.destroy();
   });
 });

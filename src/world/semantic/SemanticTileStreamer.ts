@@ -1,4 +1,5 @@
 import { SemanticTileCodec } from "./SemanticTileCodec";
+import { isTerminalFailure, type WorldTileState } from "./WorldTileState";
 import {
   neighboringTiles,
   semanticTileCenterDistanceMeters,
@@ -49,6 +50,8 @@ export interface SemanticTileStreamerStats {
   lazyMisses: number;
   /** Addresses currently in lazy backoff, awaiting server-side compilation. */
   lazyPending: number;
+  /** Object fetches suppressed because tile state says not-ready. */
+  stateSuppressed: number;
 }
 
 export interface SemanticTileQueueDepth {
@@ -86,6 +89,16 @@ export interface SemanticTileStreamerOptions<T> {
   lazyRetryMaximumMs?: number;
   /** Notified when a lazily compiled tile is observed absent, to drive warming. */
   onLazyMiss?: (address: SemanticTileAddress) => void;
+  /**
+   * Authoritative tile state, supplied by `WorldTileAvailability`.
+   *
+   * When present this is consulted *before* requesting bytes, and an address the
+   * registry reports as MISSING/QUEUED/BUILDING is not fetched at all — status
+   * polling is the availability endpoint's job, not the object endpoint's. The
+   * exponential 404 backoff remains only as the fallback for when no oracle is
+   * attached.
+   */
+  tileState?: (address: SemanticTileAddress) => WorldTileState;
 }
 
 /** Shared bounded fetch/decode/LRU engine for RoadGraph and BuildingGraph. */
@@ -97,6 +110,8 @@ export class SemanticTileStreamer<T> {
   /** Per-address absent-observation count, driving lazy retry backoff. */
   private readonly lazyAttempts = new Map<string, number>();
   private lazyMisses = 0;
+  /** Wanted addresses skipped this update because the registry says not-ready. */
+  private stateSuppressed = 0;
   private readonly wanted = new Map<string, { address: SemanticTileAddress; priority: number }>();
   private readonly activationQueue = new Map<string, SemanticTileEnvelope<T>>();
   private failed = 0;
@@ -154,7 +169,8 @@ export class SemanticTileStreamer<T> {
       targetRadiusMeters: this.targetRadiusMeters,
       actualResidentRadiusMeters: this.actualResidentRadiusMeters,
       lazyMisses: this.lazyMisses,
-      lazyPending: this.lazyAttempts.size
+      lazyPending: this.lazyAttempts.size,
+      stateSuppressed: this.stateSuppressed
     };
   }
 
@@ -245,12 +261,17 @@ export class SemanticTileStreamer<T> {
     for (const key of [...this.activationQueue.keys()]) {
       if (!this.wanted.has(key)) this.activationQueue.delete(key);
     }
+    this.stateSuppressed = 0;
     for (const [key, wanted] of this.wanted) {
       const tile = this.resident.get(key);
       if (tile) {
         tile.lastTouched = performance.now();
         this.enqueueActivation(key, tile.envelope);
       } else if (!this.pending.has(key) && (this.failedUntil.get(key) ?? 0) <= performance.now()) {
+        if (!this.mayRequestObject(wanted.address)) {
+          this.stateSuppressed += 1;
+          continue;
+        }
         void this.pump(wanted.address, wanted.priority);
       }
     }
@@ -366,6 +387,27 @@ export class SemanticTileStreamer<T> {
     } finally {
       this.pending.delete(key);
     }
+  }
+
+  /**
+   * Whether it is worth asking object storage for these bytes right now.
+   *
+   * With an availability oracle attached, a tile the registry knows is not yet
+   * compiled is never requested: repeatedly probing the CDN for an object that
+   * provably does not exist is pure waste and, at CDN scale, a self-inflicted
+   * request storm. `READY` and `UNKNOWN` both permit a fetch — `UNKNOWN` because
+   * an unasked or expired entry must not block progress, which also keeps this
+   * safe if the availability endpoint is down.
+   */
+  private mayRequestObject(address: SemanticTileAddress): boolean {
+    const read = this.options.tileState;
+    if (!read) return true;
+    const state = read(address);
+    if (state === "READY" || state === "UNKNOWN") return true;
+    if (isTerminalFailure(state)) return false;
+    // MISSING / QUEUED / BUILDING / FAILED_RETRYABLE: the availability endpoint
+    // reports progress, so do not touch the object endpoint.
+    return false;
   }
 
   /**
