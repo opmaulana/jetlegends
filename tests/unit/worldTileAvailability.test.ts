@@ -204,3 +204,63 @@ describe("WorldTileAvailability", () => {
     expect(recorded.bodies[0].tiles).toHaveLength(1);
   });
 });
+
+describe("WorldTileAvailability inconsistency handling", () => {
+  it("invalidates a stale READY and re-resolves authoritatively", async () => {
+    const recorded: Recorded = { bodies: [] };
+    // The registry says READY first, then MISSING once the lost object is noticed.
+    let state = "READY";
+    const availability = new WorldTileAvailability({
+      endpoint: { url: "https://world.test/availability", maximumBatch: 50 },
+      worldRevision: REVISION,
+      readyTtlMs: 600_000,
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        recorded.bodies.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            worldRevision: REVISION,
+            tiles: body.tiles.map((tile: object) => ({ ...tile, state }))
+          })
+        } as unknown as Response;
+      }) as unknown as typeof fetch
+    });
+
+    const q = query("roads", 12, 4, 4);
+    expect((await availability.resolve([q])).get("roads:12/4/4")).toBe("READY");
+    expect(recorded.bodies).toHaveLength(1);
+
+    // Long READY TTL would normally keep serving the cached answer forever.
+    state = "MISSING";
+    expect(availability.peek(q)).toBe("READY");
+
+    const reconciled = await availability.reconcileInconsistency(q);
+
+    expect(reconciled).toBe("MISSING");
+    expect(recorded.bodies).toHaveLength(2);
+    expect(availability.stats.invalidations).toBe(1);
+    expect(availability.stats.readyInconsistencies).toBe(1);
+  });
+
+  it("invalidate alone forces the next resolve to re-ask", async () => {
+    const recorded: Recorded = { bodies: [] };
+    const availability = new WorldTileAvailability({
+      endpoint: { url: "https://world.test/availability", maximumBatch: 50 },
+      worldRevision: REVISION,
+      fetchImpl: stubFetch({ "roads:12/8/8": "READY" }, recorded)
+    });
+
+    const q = query("roads", 12, 8, 8);
+    await availability.resolve([q]);
+    await availability.resolve([q]);
+    expect(recorded.bodies).toHaveLength(1);
+
+    availability.invalidate(q);
+    await availability.resolve([q]);
+
+    expect(recorded.bodies).toHaveLength(2);
+    expect(availability.stats.invalidations).toBe(1);
+  });
+});

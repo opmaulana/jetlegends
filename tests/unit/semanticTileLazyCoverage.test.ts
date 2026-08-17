@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   SemanticTileStreamer,
+  type ReadyInconsistencyReport,
   type SemanticTileStreamerOptions
 } from "../../src/world/semantic/SemanticTileStreamer";
 import { semanticTileKey, type SemanticTileAddress } from "../../src/world/semantic/SemanticWorld";
@@ -283,6 +284,110 @@ describe("tile state suppresses object polling", () => {
     // Without an oracle the streamer still probes exactly once, as before.
     expect(origin.requests.length).toBeGreaterThan(0);
     expect(streamer.stats.stateSuppressed).toBe(0);
+    streamer.destroy();
+  });
+});
+
+describe("READY consistency", () => {
+  it("treats READY plus 404 as an inconsistency, not an ordinary lazy miss", async () => {
+    const origin = makeOrigin(); // serves nothing
+    const reports: ReadyInconsistencyReport[] = [];
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      tileState: () => "READY",
+      onReadyInconsistency: (report) => reports.push(report)
+    });
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].inconsistency).toBe("object-missing");
+    expect(reports[0].observedState).toBe("READY");
+    expect(streamer.stats.readyInconsistencies).toBe(1);
+    // Crucially NOT counted as an ordinary absent tile, which would have queued
+    // a warm request and an exponential retry.
+    expect(streamer.stats.lazyMisses).toBe(0);
+    expect(streamer.stats.lazyPending).toBe(0);
+    streamer.destroy();
+  });
+
+  it("treats a served-but-invalid object as published-object corruption", async () => {
+    const origin = makeOrigin();
+    // Serve a tile whose envelope declares a different release.
+    const badFetch = (async (url: string) => {
+      origin.requests.push(url);
+      const body = JSON.stringify({
+        ...envelope({ z: 12, x: 2047, y: 1362 }),
+        overtureRelease: "1999-01-01.0"
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        arrayBuffer: async () => new TextEncoder().encode(body).buffer
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const reports: ReadyInconsistencyReport[] = [];
+    const streamer = streamerFor(
+      { ...origin, fetchImpl: badFetch },
+      {
+        coverageMode: "global-addressable",
+        tileState: () => "READY",
+        onReadyInconsistency: (report) => reports.push(report)
+      }
+    );
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].inconsistency).toBe("object-corrupt");
+    expect(reports[0].detail).toMatch(/release/i);
+    expect(streamer.stats.corruptObjects).toBe(1);
+    expect(streamer.stats.loaded).toBe(0);
+    streamer.destroy();
+  });
+
+  it("parks an inconsistent address rather than hammering the object endpoint", async () => {
+    const origin = makeOrigin();
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      lazyRetryMaximumMs: 60_000,
+      tileState: () => "READY",
+      onReadyInconsistency: () => {}
+    });
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+    const afterFirst = origin.requests.length;
+
+    for (let tick = 0; tick < 8; tick += 1) {
+      streamer.update(position, 20, 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    expect(origin.requests.length).toBe(afterFirst);
+    streamer.destroy();
+  });
+
+  it("still treats a 404 as an ordinary miss when state was not READY", async () => {
+    const origin = makeOrigin();
+    const reports: ReadyInconsistencyReport[] = [];
+    const streamer = streamerFor(origin, {
+      coverageMode: "global-addressable",
+      tileState: () => "UNKNOWN",
+      onReadyInconsistency: (report) => reports.push(report)
+    });
+
+    streamer.update(position, 20, 0);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+
+    // UNKNOWN permits one opportunistic probe; its 404 is a normal lazy miss.
+    expect(reports).toHaveLength(0);
+    expect(streamer.stats.readyInconsistencies).toBe(0);
+    expect(streamer.stats.lazyMisses).toBeGreaterThan(0);
     streamer.destroy();
   });
 });

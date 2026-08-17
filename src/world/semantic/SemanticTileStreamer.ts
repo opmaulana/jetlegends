@@ -52,6 +52,10 @@ export interface SemanticTileStreamerStats {
   lazyPending: number;
   /** Object fetches suppressed because tile state says not-ready. */
   stateSuppressed: number;
+  /** READY-but-unfetchable observations; must be 0 in a healthy deployment. */
+  readyInconsistencies: number;
+  /** Served objects that were not valid tiles for their address/revision. */
+  corruptObjects: number;
 }
 
 export interface SemanticTileQueueDepth {
@@ -99,6 +103,32 @@ export interface SemanticTileStreamerOptions<T> {
    * attached.
    */
   tileState?: (address: SemanticTileAddress) => WorldTileState;
+  /**
+   * The registry and the object store disagree.
+   *
+   * Availability said READY but the object is absent, or the object was served
+   * and is not a valid tile for this address/revision. Neither is an ordinary
+   * cache miss, and treating them as one produces exactly the sort of confusing
+   * production failure where a tile is permanently advertised and permanently
+   * unusable. The handler is expected to invalidate the cached READY observation
+   * and force an authoritative refresh/reconciliation.
+   */
+  onReadyInconsistency?: (report: ReadyInconsistencyReport) => void;
+}
+
+export type ReadyInconsistencyKind =
+  /** Availability said READY; the immutable object 404ed. */
+  | "object-missing"
+  /** The object was served but is not a usable tile (schema/address/revision). */
+  | "object-corrupt";
+
+export interface ReadyInconsistencyReport {
+  address: SemanticTileAddress;
+  kind: SemanticTileKind;
+  inconsistency: ReadyInconsistencyKind;
+  /** Registry state observed immediately before the request was issued. */
+  observedState: WorldTileState;
+  detail: string;
 }
 
 /** Shared bounded fetch/decode/LRU engine for RoadGraph and BuildingGraph. */
@@ -112,6 +142,9 @@ export class SemanticTileStreamer<T> {
   private lazyMisses = 0;
   /** Wanted addresses skipped this update because the registry says not-ready. */
   private stateSuppressed = 0;
+  /** Registry said READY but the object store disagreed. */
+  private readyInconsistencies = 0;
+  private corruptObjects = 0;
   private readonly wanted = new Map<string, { address: SemanticTileAddress; priority: number }>();
   private readonly activationQueue = new Map<string, SemanticTileEnvelope<T>>();
   private failed = 0;
@@ -170,7 +203,9 @@ export class SemanticTileStreamer<T> {
       actualResidentRadiusMeters: this.actualResidentRadiusMeters,
       lazyMisses: this.lazyMisses,
       lazyPending: this.lazyAttempts.size,
-      stateSuppressed: this.stateSuppressed
+      stateSuppressed: this.stateSuppressed,
+      readyInconsistencies: this.readyInconsistencies,
+      corruptObjects: this.corruptObjects
     };
   }
 
@@ -316,6 +351,10 @@ export class SemanticTileStreamer<T> {
     const key = semanticTileKey(address);
     const controller = new AbortController();
     this.pending.set(key, controller);
+    // Captured before the request so a state change mid-flight cannot make a
+    // genuine inconsistency look like an ordinary miss.
+    const observedState = this.options.tileState?.(address) ?? "UNKNOWN";
+    let served = false;
     try {
       const fetchStarted = performance.now();
       const tileUrl = semanticTileUrl(this.options.endpoint, address);
@@ -324,13 +363,19 @@ export class SemanticTileStreamer<T> {
       });
       if (!response.ok) {
         if (response.status === 404) {
-          this.noteAbsent(key, address);
+          if (observedState === "READY") {
+            // The registry advertises a tile the object store does not have.
+            this.reportInconsistency(key, address, "object-missing", observedState, "404 for a READY tile");
+          } else {
+            this.noteAbsent(key, address);
+          }
         } else {
           this.failed += 1;
           this.failedUntil.set(key, performance.now() + 10_000);
         }
         return;
       }
+      served = true;
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
       if (contentType.includes("text/html")) {
         // SPA development servers commonly return index.html with status 200 for
@@ -381,12 +426,55 @@ export class SemanticTileStreamer<T> {
     } catch (error) {
       if (!controller.signal.aborted) {
         this.failed += 1;
-        this.failedUntil.set(key, performance.now() + 10_000);
+        if (served) {
+          // Bytes were served but are not a usable tile for this address and
+          // revision. The published object is corrupt, which is a repair problem,
+          // not something a longer backoff will resolve.
+          this.reportInconsistency(
+            key,
+            address,
+            "object-corrupt",
+            observedState,
+            error instanceof Error ? error.message : String(error)
+          );
+        } else {
+          this.failedUntil.set(key, performance.now() + 10_000);
+        }
         console.warn(`Unable to load ${this.options.kind} semantic tile ${key}.`, error);
       }
     } finally {
       this.pending.delete(key);
     }
+  }
+
+  /**
+   * Record a registry/object-store disagreement.
+   *
+   * The address is parked on a long backoff rather than a short one, because the
+   * fix is server-side repair: the handler invalidates the cached READY and asks
+   * for authoritative state, and hammering the object endpoint meanwhile would
+   * achieve nothing.
+   */
+  private reportInconsistency(
+    key: string,
+    address: SemanticTileAddress,
+    inconsistency: ReadyInconsistencyKind,
+    observedState: WorldTileState,
+    detail: string
+  ): void {
+    this.readyInconsistencies += 1;
+    if (inconsistency === "object-corrupt") this.corruptObjects += 1;
+    this.failedUntil.set(
+      key,
+      performance.now() + Math.max(this.options.lazyRetryMaximumMs ?? 60_000, 30_000)
+    );
+    this.options.onReadyInconsistency?.({
+      address,
+      kind: this.options.kind,
+      inconsistency,
+      observedState,
+      detail
+    });
   }
 
   /**

@@ -25,6 +25,10 @@ export interface WorldTileAvailabilityStats {
   cacheHits: number;
   cacheMisses: number;
   failures: number;
+  /** Cached observations dropped because the object store contradicted them. */
+  invalidations: number;
+  /** READY observations the object store could not honour. 0 when healthy. */
+  readyInconsistencies: number;
   lastLatencyMs: number;
   maxLatencyMs: number;
   cachedEntries: number;
@@ -76,6 +80,8 @@ export class WorldTileAvailability {
   private failures = 0;
   private lastLatencyMs = 0;
   private maxLatencyMs = 0;
+  private invalidations = 0;
+  private readyInconsistencies = 0;
   private destroyed = false;
 
   constructor(private readonly options: WorldTileAvailabilityOptions) {}
@@ -245,6 +251,31 @@ export class WorldTileAvailability {
     return task;
   }
 
+  /**
+   * Drop a cached observation so the next `resolve` re-asks authoritatively.
+   *
+   * Used when the object store contradicts a cached READY. Without this, the long
+   * READY TTL — correct for an immutable tile — would keep serving the very
+   * observation that just proved wrong.
+   */
+  invalidate(query: WorldTileQuery): void {
+    if (this.cache.delete(this.cacheKey(query))) this.invalidations += 1;
+  }
+
+  /**
+   * Handle a registry/object-store disagreement reported by the streamer.
+   *
+   * Invalidates the stale observation and re-resolves immediately, so the caller
+   * learns the authoritative state (which may legitimately be MISSING again if
+   * the object was lost and needs rebuilding).
+   */
+  async reconcileInconsistency(query: WorldTileQuery): Promise<WorldTileState> {
+    this.readyInconsistencies += 1;
+    this.invalidate(query);
+    const resolved = await this.resolve([query]);
+    return resolved.get(this.cacheKey(query)) ?? "UNKNOWN";
+  }
+
   /** Record a locally observed transition, e.g. a successful tile fetch. */
   note(query: WorldTileQuery, state: WorldTileState): void {
     const now = this.now;
@@ -308,6 +339,8 @@ export class WorldTileAvailability {
       cacheHits: this.cacheHits,
       cacheMisses: this.cacheMisses,
       failures: this.failures,
+      invalidations: this.invalidations,
+      readyInconsistencies: this.readyInconsistencies,
       lastLatencyMs: this.lastLatencyMs,
       maxLatencyMs: this.maxLatencyMs,
       cachedEntries: this.cache.size,
