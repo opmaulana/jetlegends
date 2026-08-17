@@ -65,6 +65,21 @@ function streamerFor(
 
 const position = [{ latitude: 51.5, longitude: -0.12, radiusMeters: 4_000 }];
 
+/**
+ * Backoff is wall-clock driven in production, which made these tests sensitive to
+ * host load. Advancing an injected clock exercises exactly the same logic without
+ * sleeping, so they are deterministic.
+ */
+function makeClock(start = 1_000) {
+  let value = start;
+  return {
+    now: () => value,
+    advance: (ms: number) => {
+      value += ms;
+    }
+  };
+}
+
 describe("semantic tile coverage modes", () => {
   it("negative-caches a 404 forever for an indexed static pack", async () => {
     const origin = makeOrigin();
@@ -88,10 +103,12 @@ describe("semantic tile coverage modes", () => {
     const onLazyMiss = vi.fn();
     // The implementation floors the retry base at 250 ms on purpose, so a
     // configured value below that is deliberately ignored.
+    const clock = makeClock();
     const streamer = streamerFor(origin, {
       coverageMode: "global-addressable",
       lazyRetryBaseMs: 250,
       lazyRetryMaximumMs: 300,
+      now: clock.now,
       onLazyMiss
     });
 
@@ -107,7 +124,7 @@ describe("semantic tile coverage modes", () => {
     const firstCallCount = onLazyMiss.mock.calls.length;
 
     const before = origin.requests.length;
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    clock.advance(320);
     streamer.update(position, 20, 0);
     await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
 
@@ -141,10 +158,12 @@ describe("semantic tile coverage modes", () => {
   it("picks the tile up once the server has compiled it, and clears its backoff", async () => {
     const origin = makeOrigin();
     const activated: string[] = [];
+    const clock = makeClock();
     const streamer = streamerFor(origin, {
       coverageMode: "global-addressable",
       lazyRetryBaseMs: 250,
       lazyRetryMaximumMs: 300,
+      now: clock.now,
       onActivate: (tile) => activated.push(`${tile.address.z}/${tile.address.x}/${tile.address.y}`)
     });
 
@@ -158,7 +177,7 @@ describe("semantic tile coverage modes", () => {
       if (match) origin.served.add(`${match[1]}/${match[2]}/${match[3]}`);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    clock.advance(320);
     streamer.update(position, 20, 0);
     await vi.waitFor(() => expect(streamer.stats.loaded).toBeGreaterThan(0));
     streamer.update(position, 20, 0);

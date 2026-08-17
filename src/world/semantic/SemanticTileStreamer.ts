@@ -104,6 +104,12 @@ export interface SemanticTileStreamerOptions<T> {
    */
   tileState?: (address: SemanticTileAddress) => WorldTileState;
   /**
+   * Clock source. Defaults to `performance.now`. Injectable so tests can exercise
+   * backoff deterministically instead of sleeping, which makes them independent
+   * of host load.
+   */
+  now?: () => number;
+  /**
    * The registry and the object store disagree.
    *
    * Availability said READY but the object is absent, or the object was served
@@ -167,6 +173,10 @@ export class SemanticTileStreamer<T> {
   private lastPrimaryPosition?: SemanticStreamPosition;
 
   constructor(private readonly options: SemanticTileStreamerOptions<T>) {}
+
+  private now(): number {
+    return (this.options.now ?? performance.now.bind(performance))();
+  }
 
   /** Constant-time hot-path counters; unlike `stats`, this does not scan resident features. */
   get queueDepth(): SemanticTileQueueDepth {
@@ -300,9 +310,9 @@ export class SemanticTileStreamer<T> {
     for (const [key, wanted] of this.wanted) {
       const tile = this.resident.get(key);
       if (tile) {
-        tile.lastTouched = performance.now();
+        tile.lastTouched = this.now();
         this.enqueueActivation(key, tile.envelope);
-      } else if (!this.pending.has(key) && (this.failedUntil.get(key) ?? 0) <= performance.now()) {
+      } else if (!this.pending.has(key) && (this.failedUntil.get(key) ?? 0) <= this.now()) {
         if (!this.mayRequestObject(wanted.address)) {
           this.stateSuppressed += 1;
           continue;
@@ -356,7 +366,7 @@ export class SemanticTileStreamer<T> {
     const observedState = this.options.tileState?.(address) ?? "UNKNOWN";
     let served = false;
     try {
-      const fetchStarted = performance.now();
+      const fetchStarted = this.now();
       const tileUrl = semanticTileUrl(this.options.endpoint, address);
       const response = await (this.options.fetchImpl ?? fetch)(tileUrl, {
         signal: controller.signal
@@ -371,7 +381,7 @@ export class SemanticTileStreamer<T> {
           }
         } else {
           this.failed += 1;
-          this.failedUntil.set(key, performance.now() + 10_000);
+          this.failedUntil.set(key, this.now() + 10_000);
         }
         return;
       }
@@ -385,15 +395,15 @@ export class SemanticTileStreamer<T> {
         return;
       }
       const buffer = await response.arrayBuffer();
-      this.fetchLastMs = performance.now() - fetchStarted;
+      this.fetchLastMs = this.now() - fetchStarted;
       this.fetchMaxMs = Math.max(this.fetchMaxMs, this.fetchLastMs);
       this.fetchedBytes += buffer.byteLength;
-      const decodeStarted = performance.now();
+      const decodeStarted = this.now();
       const envelope =
         this.options.endpoint.format === "json"
           ? (JSON.parse(new TextDecoder().decode(buffer)) as SemanticTileEnvelope<T>)
           : SemanticTileCodec.decode<T>(buffer, this.options.kind);
-      this.decodeLastMs = performance.now() - decodeStarted;
+      this.decodeLastMs = this.now() - decodeStarted;
       this.decodeMaxMs = Math.max(this.decodeMaxMs, this.decodeLastMs);
       if (envelope.overtureRelease !== this.options.overtureRelease) {
         throw new Error(
@@ -413,7 +423,7 @@ export class SemanticTileStreamer<T> {
           : { ...envelope, features: validated };
       this.resident.set(key, {
         envelope: residentEnvelope,
-        lastTouched: performance.now(),
+        lastTouched: this.now(),
         bytes: buffer.byteLength
       });
       // A lazily compiled tile that has now arrived must not carry its old
@@ -438,7 +448,7 @@ export class SemanticTileStreamer<T> {
             error instanceof Error ? error.message : String(error)
           );
         } else {
-          this.failedUntil.set(key, performance.now() + 10_000);
+          this.failedUntil.set(key, this.now() + 10_000);
         }
         console.warn(`Unable to load ${this.options.kind} semantic tile ${key}.`, error);
       }
@@ -466,7 +476,7 @@ export class SemanticTileStreamer<T> {
     if (inconsistency === "object-corrupt") this.corruptObjects += 1;
     this.failedUntil.set(
       key,
-      performance.now() + Math.max(this.options.lazyRetryMaximumMs ?? 60_000, 30_000)
+      this.now() + Math.max(this.options.lazyRetryMaximumMs ?? 60_000, 30_000)
     );
     this.options.onReadyInconsistency?.({
       address,
@@ -520,7 +530,7 @@ export class SemanticTileStreamer<T> {
     const base = Math.max(250, this.options.lazyRetryBaseMs ?? 4_000);
     const ceiling = Math.max(base, this.options.lazyRetryMaximumMs ?? 60_000);
     const delay = Math.min(ceiling, base * 2 ** (attempts - 1));
-    this.failedUntil.set(key, performance.now() + delay);
+    this.failedUntil.set(key, this.now() + delay);
     this.lazyMisses += 1;
     if (attempts === 1) this.options.onLazyMiss?.(address);
   }
@@ -559,10 +569,10 @@ export class SemanticTileStreamer<T> {
       if (admitted >= maximum) break;
       this.activationQueue.delete(key);
       if (!this.wanted.has(key) || this.active.has(key)) continue;
-      const started = performance.now();
+      const started = this.now();
       this.active.add(key);
       this.options.onActivate?.(envelope);
-      this.activationLastMs = performance.now() - started;
+      this.activationLastMs = this.now() - started;
       this.activationMaxMs = Math.max(this.activationMaxMs, this.activationLastMs);
       admitted += 1;
     }
