@@ -71,6 +71,7 @@ export class WorldWarmCoordinator {
    */
   constructor({
     worldRevision,
+    revision,
     supportedLevels,
     stateStore,
     objectStore,
@@ -90,6 +91,12 @@ export class WorldWarmCoordinator {
       throw new Error("WorldWarmCoordinator requires a compile function.");
     }
     this.worldRevision = worldRevision;
+    /**
+     * Optional revision lifecycle. When supplied, a CACHE_ONLY or RETIRED
+     * revision refuses to compile: its READY tiles keep serving, but new areas
+     * cannot be materialised because the pinned raw source no longer exists.
+     */
+    this.revision = revision ?? null;
     this.supportedLevels = new Set(supportedLevels);
     this.stateStore = stateStore;
     this.objectStore = objectStore;
@@ -117,7 +124,8 @@ export class WorldWarmCoordinator {
       publishFailures: 0,
       validationFailures: 0,
       quotaRejections: 0,
-      alreadyReady: 0
+      alreadyReady: 0,
+      revisionNotBuildable: 0
     };
   }
 
@@ -212,6 +220,25 @@ export class WorldWarmCoordinator {
 
     const descriptors = [...unique.values()];
     this.#assertBoundedExtent(descriptors);
+
+    // A CACHE_ONLY revision still serves everything already compiled, but a
+    // missing tile must fall back or migrate rather than be built from whatever
+    // Overture publishes today under an old revision's name.
+    if (this.revision && !this.revision.mayCompile) {
+      for (const descriptor of descriptors) {
+        const record = await this.stateStore.get(descriptor);
+        const state = effectiveState(record, this.now());
+        dispositions.push({
+          ...descriptor,
+          disposition: state === "READY" ? "already-ready" : "revision-not-buildable",
+          lifecycle: this.revision.lifecycle,
+          state
+        });
+        if (state === "READY") this.metrics.alreadyReady += 1;
+        else this.metrics.revisionNotBuildable += 1;
+      }
+      return { worldRevision: this.worldRevision, lifecycle: this.revision.lifecycle, tiles: dispositions };
+    }
 
     const outstanding = this.sessionQueued.get(sessionId) ?? 0;
     let budget = Math.max(0, this.quotas.maximumQueuedPerSession - outstanding);
