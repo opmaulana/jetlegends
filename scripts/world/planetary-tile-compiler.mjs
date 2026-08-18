@@ -32,6 +32,16 @@
  * one instance ever enters the identity system. Connector closure follows
  * authority alone, so a coverage copy never drags a neighbour's connectors along.
  *
+ * CLUSTERING PERFORMANCE IS UNDETERMINED
+ *
+ * An earlier commit (baf1f49) recorded clustering as "a 7.5x pessimisation".
+ * That conclusion is WITHDRAWN. It compared a solo build of tile A repeated
+ * against a cluster of tiles A+B — unequal work — and the remote S3 timings it
+ * rested on were later shown to swing 4-5x within a single variant from cache
+ * drift and multi-minute stalls. Clustering is proven CORRECT (byte-identical
+ * output regardless of build shape) but its cost relative to per-tile builds is
+ * not yet established. Stage 2B.1 measures it against a stable local source.
+ *
  * MEMORY
  *
  * Records stream from the source reader and are appended to per-target-tile NDJSON
@@ -226,12 +236,13 @@ function eachLineString(geometry, visit) {
  * bbox covers space outside the polygon. Deciding coverage on bbox alone would
  * both invent presence and, for long features, misplace them.
  */
-export function geometryIntersectsBounds(geometry, bounds) {
+export function geometryIntersectsBounds(geometry, bounds, work) {
   if (!geometry) return false;
   let hit = false;
   eachLineString(geometry, (ring) => {
     if (hit || !Array.isArray(ring)) return;
     for (let index = 0; index + 1 < ring.length; index += 1) {
+      if (work) work.intersectionVertexSteps += 1;
       if (segmentIntersectsBox(ring[index], ring[index + 1], bounds)) {
         hit = true;
         return;
@@ -253,10 +264,13 @@ export function geometryIntersectsBounds(geometry, bounds) {
  * three tiles yields three geometry copies but exactly one authoritative edge —
  * continuity without duplicate RoadGraph identities.
  */
-export function coveredTilesFor(geometry, targets) {
+export function coveredTilesFor(geometry, targets, work) {
   const covered = [];
   for (const target of targets) {
-    if (geometryIntersectsBounds(geometry, semanticTileBoundsFor(target))) {
+    if (work) work.intersectionTests += 1;
+    // `bounds` is recomputed per call today; whether that matters is exactly the
+    // kind of thing 2B.1 measures rather than assumes.
+    if (geometryIntersectsBounds(geometry, semanticTileBoundsFor(target), work)) {
       covered.push(target);
     }
   }
@@ -282,6 +296,7 @@ class TileSpool {
     const line = `${JSON.stringify(record)}\n`;
     await handle.write(line);
     this.bytes += Buffer.byteLength(line);
+    this.writes = (this.writes ?? 0) + 1;
     const countKey = `${kind}:${tileKey}`;
     this.counts.set(countKey, (this.counts.get(countKey) ?? 0) + 1);
   }
@@ -546,6 +561,17 @@ export class PlanetaryTileCompiler {
       malformed: 0,
       connectorRefs: 0,
       missingConnectorRefs: 0,
+      /** Per-phase wall milliseconds. Cost attribution, not decoration. */
+      phases: {},
+      /** Work counters, to test the O(features x tiles) hypothesis directly. */
+      work: {
+        targetTiles: 0,
+        intersectionTests: 0,
+        intersectionVertexSteps: 0,
+        spoolWrites: 0,
+        spoolBytes: 0,
+        finalizeReads: 0
+      },
       connectorWindow: null,
       connectorWindows: 0,
       connectorWindowTruncated: false,
@@ -554,6 +580,7 @@ export class PlanetaryTileCompiler {
     };
 
     try {
+      report.work.targetTiles = targets.length;
       // Segments first, connectors second.
       //
       // Closure cannot be driven by a cluster-wide spatial halo. An owned segment
@@ -618,7 +645,7 @@ export class PlanetaryTileCompiler {
             // actually enters also receives the geometry, flagged
             // non-authoritative, so the network stays continuous when a
             // neighbouring tile is not resident.
-            const covered = coveredTilesFor(geometry, targets);
+            const covered = coveredTilesFor(geometry, targets, report.work);
             const coveredKeys = new Set(covered.map(tileKeyOf));
             // The owner may sit in a tile the geometry never enters (a diagonal
             // road's bbox midpoint can fall off its own centreline), so emit the
@@ -754,7 +781,7 @@ export class PlanetaryTileCompiler {
             // non-authoritative, so exactly one instance ever enters the building
             // identity system: no duplicate mesh, no double-lit footprint. Per-tile
             // replacement ids are deliberately not invented.
-            const covered = coveredTilesFor(geometry, targets);
+            const covered = coveredTilesFor(geometry, targets, report.work);
             const coveredKeys = new Set(covered.map(tileKeyOf));
             if (targetKeys.has(ownerKey)) coveredKeys.add(ownerKey);
 
@@ -839,6 +866,9 @@ export class PlanetaryTileCompiler {
       }
 
       report.finishedAt = new Date().toISOString();
+      report.readerMetrics = this.reader.stats ?? null;
+      report.work.spoolWrites = spool.writes ?? 0;
+      report.work.spoolBytes = spool.bytes ?? 0;
       report.spoolBytes = spool.bytes;
       report.readerStats = this.reader.stats ?? null;
       return { tiles, report };
