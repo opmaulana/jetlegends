@@ -69,19 +69,34 @@ export class OvertureStacCatalog {
     this.metrics = { documentsFetched: 0, cacheHits: 0 };
   }
 
+  #cachePath(name) {
+    return join(this.cacheDir, `${name.replace(/[^\w.-]/g, "_")}.json`);
+  }
+
+  async #readCache(name) {
+    try {
+      return JSON.parse(await readFile(this.#cachePath(name), "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  async #writeCache(name, value) {
+    await mkdir(this.cacheDir, { recursive: true });
+    await writeFile(this.#cachePath(name), JSON.stringify(value), "utf8");
+  }
+
   async #cached(name, loader) {
     await mkdir(this.cacheDir, { recursive: true });
-    const path = join(this.cacheDir, `${name.replace(/[^\w.-]/g, "_")}.json`);
-    try {
-      const raw = await readFile(path, "utf8");
+    const cached = await this.#readCache(name);
+    if (cached) {
       this.metrics.cacheHits += 1;
-      return JSON.parse(raw);
-    } catch {
-      const value = await loader();
-      this.metrics.documentsFetched += 1;
-      await writeFile(path, JSON.stringify(value), "utf8");
-      return value;
+      return cached;
     }
+    const value = await loader();
+    this.metrics.documentsFetched += 1;
+    await this.#writeCache(name, value);
+    return value;
   }
 
   /**
@@ -91,10 +106,31 @@ export class OvertureStacCatalog {
    * `latest: true`; both are checked so a change to either representation is
    * noticed rather than silently mis-resolved.
    */
-  async discoverReleases() {
-    const catalog = await fetchJson(this.root);
+  async discoverReleases({ allowCache = true } = {}) {
+    // The catalog is the authority, but it is not always reachable: it returned
+    // S3 NoSuchKey mid-session once while every parquet asset stayed served.
+    // A discovery outage must not make a pinned revision unbuildable, because a
+    // published release's STAC metadata is immutable — so a cached copy is still
+    // a correct answer for that release. Only genuine absence of the release
+    // data itself should move a revision to CACHE_ONLY.
+    let catalog;
+    let fromCache = false;
+    try {
+      catalog = await fetchJson(this.root);
+      this.metrics.documentsFetched += 1;
+      await this.#writeCache("root-catalog", catalog);
+    } catch (error) {
+      if (!allowCache) throw error;
+      catalog = await this.#readCache("root-catalog");
+      if (!catalog) throw error;
+      fromCache = true;
+      this.metrics.cacheHits += 1;
+      this.logger.warn?.(
+        `STAC catalog unreachable (${error.detail ?? error.message}); using cached discovery.`
+      );
+    }
     this.discoveredAt = new Date().toISOString();
-    this.metrics.documentsFetched += 1;
+    this.fromCache = fromCache;
     const children = (catalog.links ?? []).filter((link) => link.rel === "child");
     const releases = children
       .map((link) => {
@@ -115,6 +151,8 @@ export class OvertureStacCatalog {
     return {
       catalogUrl: this.root,
       discoveredAt: this.discoveredAt,
+      /** True when the catalog was unreachable and cached metadata was used. */
+      fromCache,
       latest: declared ?? flagged,
       releases: releases.map((entry) => entry.release),
       entries: releases

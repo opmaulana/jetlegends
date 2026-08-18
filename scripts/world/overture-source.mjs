@@ -22,6 +22,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { mkdir, rm, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { setTimeout as setNodeTimeout } from "node:timers";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
@@ -294,7 +295,12 @@ export class OvertureSourceReader {
       // Anonymous access to a public bucket. No credentials are read or written.
       "SET s3_access_key_id='';",
       "SET s3_secret_access_key='';",
-      "SET enable_http_metadata_cache=true;"
+      "SET enable_http_metadata_cache=true;",
+      // Remote parquet parts are large and S3 occasionally stalls a range read.
+      // Without these, one slow GET aborts an entire compilation.
+      "SET http_timeout=120000;",
+      "SET http_retries=5;",
+      "SET http_retry_backoff=2;"
     ].join("\n");
   }
 
@@ -339,7 +345,7 @@ export class OvertureSourceReader {
     const started = Date.now();
     this.metrics.queries += 1;
     try {
-      await this.#runDuckDb(sql);
+      await this.#runWithRetry(sql);
       const info = await stat(scratchPath).catch(() => null);
       const scratchBytes = info?.size ?? 0;
       this.metrics.scratchBytesWritten += scratchBytes;
@@ -381,6 +387,30 @@ export class OvertureSourceReader {
     }
   }
 
+  /**
+   * Retry only transient failures, with backoff. A schema error is rethrown
+   * immediately so an incompatible release still fails closed rather than being
+   * retried into the same wall.
+   */
+  async #runWithRetry(sql, attempts = 5) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.#runDuckDb(sql);
+        return;
+      } catch (error) {
+        if (!error?.transient || attempt >= attempts) throw error;
+        this.metrics.transientRetries = (this.metrics.transientRetries ?? 0) + 1;
+        this.logger.warn?.(
+          `Transient source read failure (attempt ${attempt}/${attempts}); retrying.`
+        );
+        // Each attempt re-runs a query that can take minutes, so back off far
+        // enough for a DNS/network blip to clear rather than burning retries.
+        const delayMs = Math.min(30_000, 3000 * 2 ** (attempt - 1));
+        await new Promise((resolveDelay) => setNodeTimeout(resolveDelay, delayMs));
+      }
+    }
+  }
+
   #runDuckDb(sql) {
     return new Promise((resolvePromise, rejectPromise) => {
       const child = spawn("duckdb", ["-c", sql], { stdio: ["ignore", "pipe", "pipe"] });
@@ -396,6 +426,18 @@ export class OvertureSourceReader {
       child.on("close", (code) => {
         if (code === 0) {
           resolvePromise();
+          return;
+        }
+        // Network/IO stalls are transient and worth retrying; a schema mismatch
+        // never is. Distinguishing them keeps fail-closed behaviour intact while
+        // stopping one slow S3 range read from failing a whole compilation.
+        if (/IO Error|Timeout was reached|Connection|HTTP (GET|HEAD)|curl|resolve hostname/i.test(stderr)) {
+          const error = new OvertureSourceError(
+            `Transient source read failure: ${stderr.trim().slice(0, 300)}`,
+            stderr.trim().slice(0, 2000)
+          );
+          error.transient = true;
+          rejectPromise(error);
           return;
         }
         // A missing column is a schema incompatibility, not a transient failure:
