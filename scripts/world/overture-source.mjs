@@ -233,6 +233,8 @@ export class OvertureSourceReader {
     release,
     mode = "aws",
     fixtureRoot,
+    localCacheDir,
+    localCacheManifest,
     bucket = OVERTURE_BUCKET,
     region = OVERTURE_REGION,
     scratchDir,
@@ -244,9 +246,21 @@ export class OvertureSourceReader {
     if (mode === "fixture" && !fixtureRoot) {
       throw new OvertureSourceError("Fixture mode requires fixtureRoot.");
     }
+    // `local-cache` is an explicit BENCHMARK transport, never an implicit
+    // production source. It must be asked for by name and given a path; the
+    // public S3 path stays the default so no deployment can drift onto a local
+    // copy by accident.
+    if (mode === "local-cache" && !localCacheDir) {
+      throw new OvertureSourceError("local-cache mode requires an explicit localCacheDir.");
+    }
     this.release = release;
     this.mode = mode;
     this.fixtureRoot = fixtureRoot ? resolve(fixtureRoot) : undefined;
+    this.localCacheDir = localCacheDir ? resolve(localCacheDir) : undefined;
+    /** sourceUri -> localPath, built from the cache manifest. */
+    this.localCacheMap = new Map(
+      (localCacheManifest?.parts ?? []).map((part) => [part.sourceUri, part.localPath])
+    );
     this.bucket = bucket;
     this.region = region;
     this.scratchDir = resolve(scratchDir ?? join(process.cwd(), "tmp", "world-scratch"));
@@ -277,12 +291,40 @@ export class OvertureSourceReader {
    */
   #readTarget(theme, type, assetUris) {
     if (assetUris && assetUris.length > 0) {
-      return `[${assetUris.map((uri) => `'${uri}'`).join(", ")}]`;
+      const mapped = assetUris.map((uri) => this.#transportFor(uri));
+      return `[${mapped.map((uri) => `'${uri}'`).join(", ")}]`;
+    }
+    if (this.mode === "local-cache") {
+      throw new OvertureSourceError(
+        "local-cache mode requires explicit assetUris; there is no local glob."
+      );
     }
     return `'${this.#sourceGlob(theme, type)}'`;
   }
 
+  /**
+   * Map a selected source key to the bytes that will actually be read.
+   *
+   * Only transport changes. A part that is not cached is a hard error rather
+   * than a silent fall back to S3, because a benchmark that quietly mixed local
+   * and remote reads would measure neither.
+   */
+  #transportFor(uri) {
+    if (this.mode !== "local-cache") return uri;
+    const local = this.localCacheMap.get(uri);
+    if (!local) {
+      throw new OvertureSourceError(
+        `local-cache mode is missing a required source object: ${uri}`,
+        { cached: this.localCacheMap.size }
+      );
+    }
+    return local;
+  }
+
   #preamble() {
+    if (this.mode === "local-cache") {
+      return ["INSTALL spatial;", "LOAD spatial;"].join("\n");
+    }
     if (this.mode === "fixture") {
       return ["INSTALL spatial;", "LOAD spatial;"].join("\n");
     }
@@ -380,6 +422,19 @@ export class OvertureSourceReader {
 
       const durationMs = Date.now() - started;
       this.metrics.queryMsTotal += durationMs;
+      // Per-selection breakdown, so cost can be attributed to a specific theme
+      // rather than to "the compile" as a whole.
+      this.metrics.bySelection ??= {};
+      const bucket = (this.metrics.bySelection[selection] ??= {
+        calls: 0,
+        ms: 0,
+        records: 0,
+        scratchBytes: 0
+      });
+      bucket.calls += 1;
+      bucket.ms += durationMs;
+      bucket.records += records;
+      bucket.scratchBytes += scratchBytes;
       return { records, scratchBytes, durationMs };
     } finally {
       // Temporary source data never persists; only compiled tiles do.

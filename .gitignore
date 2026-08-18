@@ -39,3 +39,7 @@ data/copernicus-marine/
 data/worldcover/
 public/data/hydrology/hydroRivers/
 public/data/hydrology/surfaceWater/
+
+# Stage 2B.1 benchmark worker scratch: exact Overture parts only, never a mirror.
+tmp/world-source-cache/
+tmp/world-scratch/
