@@ -12,10 +12,9 @@
  *   npm run world:acquire-source-plan -- --plan=tmp/world-plans/2d-a.json
  *   npm run world:acquire-source-plan -- --plan=... --dry-run
  */
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { setTimeout } from "node:timers";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { fetchObjectResumable, httpUrlFromS3Uri } from "./resumable-fetch.mjs";
 import { basename, join, resolve } from "node:path";
 import process from "node:process";
 import console from "node:console";
@@ -27,64 +26,7 @@ function option(name, fallback) {
 const flag = (name) => process.argv.includes(`--${name}`);
 
 const BUCKET = "overturemaps-us-west-2";
-
-function run(args) {
-  return new Promise((res, rej) => {
-    const child = spawn("aws", args, { stdio: ["ignore", "pipe", "pipe"] });
-    let err = "";
-    child.stdout.resume();
-    child.stderr.on("data", (d) => { err += d; });
-    child.on("close", (code) => (code === 0 ? res() : rej(new Error(err.trim().slice(0, 300)))));
-  });
-}
-
-/**
- * Resumable, fail-closed fetch.
- *
- * Bytes land in `<dest>.part` and are only adopted into the cache after the
- * exact expected length is present and the SHA-256 is computed. A half-written
- * 600 MB object must never count as cached — but equally, losing 580 MB to a
- * dropped connection near the end is wasteful, so an interrupted `.part` is
- * resumed with an HTTP Range request rather than restarted.
- */
-async function downloadResumable(uri, dest, expectedLength, onProgress) {
-  const partPath = `${dest}.part`;
-  const key = uri.replace(`s3://${BUCKET}/`, "");
-  let have = 0;
-  try { have = (await stat(partPath)).size; } catch { have = 0; }
-  // A partial larger than expected cannot be a prefix of the object.
-  if (expectedLength && have > expectedLength) { await rm(partPath, { force: true }); have = 0; }
-
-  let resumes = 0;
-  let attempts = 0;
-  while (!expectedLength || have < expectedLength) {
-    attempts += 1;
-    const chunkPath = `${partPath}.chunk`;
-    await rm(chunkPath, { force: true });
-    const args = ["s3api", "get-object", "--bucket", BUCKET, "--key", key,
-      "--no-sign-request", "--region", "us-west-2"];
-    if (have > 0) { args.push("--range", `bytes=${have}-`); resumes += 1; }
-    args.push(chunkPath);
-    try {
-      await run(args);
-    } catch (error) {
-      if (attempts >= 6) throw error;
-      onProgress?.(`retry ${attempts} after ${String(error.message).slice(0, 60)}`);
-      await new Promise((r) => setTimeout(r, 3000 * attempts));
-      continue;
-    }
-    // Append the chunk to the part file.
-    const chunk = await readFile(chunkPath);
-    await appendFile(partPath, chunk);
-    await rm(chunkPath, { force: true });
-    const size = (await stat(partPath)).size;
-    if (size === have) throw new Error(`no progress fetching ${uri}`);
-    have = size;
-    if (!expectedLength) break;
-    if (have < expectedLength) onProgress?.(`resumed at ${(have / 1048576).toFixed(0)} MB`);
-  }
-  return { resumes, attempts, partPath };
-}
+void BUCKET;
 
 async function main() {
   const planPath = resolve(option("plan", ""));
@@ -128,7 +70,7 @@ async function main() {
   const bytesBefore = manifest.totalBytes;
   const manifestDigestBefore = createHash("sha256")
     .update(JSON.stringify(manifest.parts.map((p) => [p.sourceUri, p.sha256]))).digest("hex");
-  const evidence = { resumed: 0, retried: 0, downloadedBytes: 0 };
+  const evidence = { resumed: 0, retried: 0, restarted: 0, downloadedBytes: 0 };
   let acquired = 0;
 
   // Low bounded concurrency: two at a time. Given the DNS/STAC instability
@@ -142,21 +84,23 @@ async function main() {
       const name = basename(object.sourceUri);
       const dest = join(cacheDir, `${object.theme}__${object.type}__${name}`);
       const started = Date.now();
-      const { resumes, attempts, partPath } = await downloadResumable(
-        object.sourceUri, dest, object.contentLength,
-        (m) => console.log(`  [w${id}] ${name.slice(0, 34)} ${m}`)
-      );
-      evidence.resumed += resumes;
-      evidence.retried += Math.max(0, attempts - 1);
-
-      const info = await stat(partPath);
-      if (typeof object.contentLength === "number" && info.size !== object.contentLength) {
-        await rm(partPath, { force: true });
-        throw new Error(`size mismatch for ${object.sourceUri}: expected ${object.contentLength}, got ${info.size}`);
-      }
-      const sha256 = createHash("sha256").update(await readFile(partPath)).digest("hex");
-      // Adopt only now: verified length, computed digest, then rename.
-      await rename(partPath, dest);
+      const fetched = await fetchObjectResumable({
+        url: httpUrlFromS3Uri(object.sourceUri),
+        destPath: dest,
+        expectedLength: object.contentLength,
+        expectedEtag: object.etag,
+        onEvent: (event) => {
+          if (event.type === "salvaged") console.log(`  [w${id}] ${name.slice(0, 34)} salvaged ${(event.bytes / 1048576).toFixed(0)} MB`);
+          else if (event.type === "progress") console.log(`  [w${id}] ${name.slice(0, 34)} at ${(event.bytes / 1048576).toFixed(0)} MB, resuming`);
+          else if (event.type === "restart") console.log(`  [w${id}] ${name.slice(0, 34)} restart: ${event.reason}`);
+          else if (event.type === "retry") console.log(`  [w${id}] ${name.slice(0, 34)} retry ${event.attempt}: ${event.reason}`);
+        }
+      });
+      evidence.resumed += fetched.resumes;
+      evidence.retried += Math.max(0, fetched.attempts - 1);
+      evidence.restarted += fetched.restarts;
+      const info = { size: fetched.bytes };
+      const sha256 = fetched.sha256;
       manifest.parts.push({
         selection: object.selection, theme: object.theme, type: object.type,
         sourceUri: object.sourceUri, localPath: dest, bytes: info.size, sha256,
@@ -168,7 +112,7 @@ async function main() {
       evidence.downloadedBytes += info.size;
       acquired += 1;
       const mins = ((Date.now() - started) / 60000).toFixed(1);
-      console.log(`  [w${id}] ${name.slice(0, 34)} ${(info.size / 1048576).toFixed(0)} MB ${sha256.slice(0, 16)} ${mins}m${resumes ? ` resumes=${resumes}` : ""}`);
+      console.log(`  [w${id}] ${name.slice(0, 34)} ${(info.size / 1048576).toFixed(0)} MB ${sha256.slice(0, 16)} ${mins}m${fetched.resumes ? ` resumes=${fetched.resumes}` : ""}${fetched.restarts ? ` restarts=${fetched.restarts}` : ""}`);
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, (_, i) => worker(i + 1)));
@@ -183,6 +127,7 @@ async function main() {
   console.log(`actual objects acquired  ${acquired}`);
   console.log(`actual bytes downloaded  ${evidence.downloadedBytes}`);
   console.log(`resumed segments         ${evidence.resumed}`);
+  console.log(`safe restarts            ${evidence.restarted}`);
   console.log(`retries                  ${evidence.retried}`);
   console.log(`cache bytes before       ${bytesBefore} (${(bytesBefore / 1073741824).toFixed(2)} GB)`);
   console.log(`cache bytes after        ${manifest.totalBytes} (${(manifest.totalBytes / 1073741824).toFixed(2)} GB)`);
