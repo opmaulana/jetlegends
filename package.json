@@ -18,7 +18,8 @@
     "data:hydrology:rivers": "node scripts/hydrology/import-hydrorivers.mjs",
     "data:hydrology:lakes": "node scripts/hydrology/import-hydrolakes.mjs",
     "data:hydrology:surface-water": "node scripts/hydrology/import-jrc-gsw.mjs",
-    "data:live-world": ".venv-ocean/bin/python scripts/environment/update-live-world.py --python .venv-ocean/bin/python"
+    "data:live-world": ".venv-ocean/bin/python scripts/environment/update-live-world.py --python .venv-ocean/bin/python",
+    "world:check-cache-closure": "node scripts/world/check-cache-closure.mjs"
   },
   "overridesComment": "Cesium 1.129 imports '@zip.js/zip.js/lib/zip-no-worker.js', which zip.js 2.8.x deleted from both the package and its exports map. Cesium's own range (^2.7.34) allows that breaking minor, so it must be pinned back — otherwise Vite dep pre-bundling fails and the app does not boot at all.",
   "overrides": {
