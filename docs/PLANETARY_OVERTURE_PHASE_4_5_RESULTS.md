@@ -290,8 +290,14 @@ so all ten take the byte-identity test.
 | `R − FINAL_CANONICAL_TILE_SET`                | **0**                                  |
 | Demanded tiles with READY roads AND buildings | **562 / 562**                          |
 
-Global authority uniqueness was then **measured rather than derived**, by
-enumerating authoritative identities across the largest-overlap pair:
+Cross-unit authority consistency is supported by exhaustive per-unit uniqueness,
+byte-identical overlap outputs across all tested shared addresses, deterministic
+`owningTileFor` ownership, and direct enumeration of 301,223 identities on the
+largest-overlap pair, with zero ownership-address disagreements.
+
+The corridor's authoritative identities were **not** enumerated in full: the
+disposable-output pattern retains digests rather than JLST bytes. The enumeration
+below covers the largest-overlap pair only.
 
 |                                        |  roads | buildings |
 | -------------------------------------- | -----: | --------: |
@@ -299,17 +305,19 @@ enumerating authoritative identities across the largest-overlap pair:
 | of those, owned at different addresses |  **0** |     **0** |
 
 301,223 identities independently assigned by two separately compiled units all
-resolved to the same owning address, confirming empirically that ownership is a
-pure function of the feature and independent of compilation unit.
+resolved to the same owning address, which is direct evidence that ownership
+behaves as a pure function of the feature rather than of the compilation unit.
 
 ### Memory across sequential units
 
-Peak RSS spanned 1,159–1,846 MB across nine sequential units with no upward
-trend, and post-GC RSS oscillated independent of unit order — the 144-tile
-Channel-West finished below the 75-tile Brabant-Approach. That is allocator
-retention moving around, not compiler state accumulating. "RSS returns exactly to
-baseline" is not used as a gate, because allocator and DuckDB page retention make
-it unsound.
+**No monotonic retained-memory growth attributable to sequential corridor
+compilation was observed across the nine measured units.**
+
+Peak RSS spanned 1,159–1,846 MB with no upward trend, and post-GC RSS oscillated
+independent of unit order — the 144-tile Channel-West finished below the 75-tile
+Brabant-Approach. "RSS returns to baseline" is deliberately not used as a gate:
+allocator and DuckDB page retention make that unsound, and these measurements
+show exactly why.
 
 ### Disk
 
@@ -323,9 +331,22 @@ Distinct metrics, not conflated:
 | Free after cleanup             | 27 GB                              |
 | Reserve enforced               | 8 GiB, never approached            |
 
+Free space after cleanup (27 GB) exceeds the ~25 GB starting value because the
+cleanup also removed disposable repeat/solo scratch and pre-existing benchmark
+artifacts left by earlier stages. Compilation did not create free space.
+
 Actual output totalled 3.33 GB against a 6.83 GB dense-metro-rate estimate;
 water-heavy strips cost far less than metro tiles, so the estimate was an upper
 bound as intended.
+
+### Carried into 2D-B: authority evidence sidecars
+
+To make the global authority conclusion fully enumerated rather than
+invariant-backed, future compilation should emit a cheap per-tile sidecar —
+tile, kind, authoritative source ids, owning z/x/y, or a sorted digest of that
+partition. A later corridor can then canonicalize all unit sidecars and run a
+global duplicate-id / different-owner scan without retaining hundreds of MB of
+JLST output. 2D-A was not reopened or rerun for this.
 
 ### Maritime transportation is preserved
 
