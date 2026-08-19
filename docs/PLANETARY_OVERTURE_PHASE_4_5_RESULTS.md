@@ -194,3 +194,166 @@ an identical canonical digest over id-sorted records (24,208 connector records,
 matching digests). Parity deliberately does not require raw NDJSON byte identity,
 because Parquet scans may legally emit identical records in a different order.
 Byte identity is required at the final product instead, and holds.
+
+## Stage 2D-A — London → Channel → Brussels/Rotterdam corridor: PASS
+
+2D-A certifies **composition of bounded units**, not growth of a single
+Strategy-C rectangle. Ten physical compilation units were compiled independently
+and then reconciled; no unit exceeds 144 target tiles.
+
+### Source acquisition
+
+Acquisition is split into an inspection step that decides what to fetch and an
+apply step that fetches exactly that (`world:plan-source-acquisition`,
+`world:acquire-source-plan`).
+
+| Measure                 | Value                          |
+| ----------------------- | ------------------------------ |
+| Planned missing objects | 7                              |
+| Planned missing bytes   | 4,208,228,528                  |
+| Actual objects acquired | 7                              |
+| Actual bytes            | exactly as planned             |
+| Cache before → after    | 4.38 GB → 8.30 GB (16 objects) |
+| Unit-level misses       | 12                             |
+| Distinct downloads      | 7                              |
+
+Per-unit misses summed to 12 while the distinct union was 7: neighbouring units
+share source objects heavily, so summing overstates acquisition by ~70%. Shared
+objects exist once in the verified cache and are reused; no per-unit copy.
+
+Every one of the seven ~600 MB objects suffered at least one mid-transfer
+truncation. **That describes this local network only and is not evidence about
+same-region AWS worker transfer reliability**, which is a different measurement
+not yet taken.
+
+### Route-tile closure decides gaps, not bbox adjacency
+
+An earlier partition derived gaps from unit bounding-box adjacency and labelled
+the Channel-East → Brussels boundary a "sea gap". Computing the actual route
+demand set `R` from route geometry showed a **223-tile hole**, ~200 tiles of
+which were Flanders — Bruges, Ghent, Aalst — dense land, not water. A second
+defect put an invented waypoint on the London→Dover strip, leaving 9 further
+demand tiles uncovered.
+
+Gaps must be derived from route geometry. The corrected partition satisfies
+`R − U == 0` before compilation and `R − FINAL_CANONICAL_TILE_SET == 0` after.
+
+### Physical units
+
+| unit                          | tiles | vs London | ferry segments |
+| ----------------------------- | ----: | --------: | -------------: |
+| Rotterdam-metro               |    48 |     0.49× |             50 |
+| Belgium-North                 |    51 |     0.52× |             32 |
+| Brussels-metro                |    56 |     0.57× |             17 |
+| Flanders-Inland               |    60 |     0.61× |              9 |
+| Channel-East                  |    69 |     0.70× |            104 |
+| Brabant-Approach              |    75 |     0.77× |             16 |
+| Antwerp-Rotterdam             |    90 |     0.92× |             30 |
+| London (certified separately) |    98 |     1.00× |              — |
+| Flanders-Coast                |   132 |     1.35× |             38 |
+| Channel-West                  |   144 |     1.47× |             75 |
+
+2C certified 48 tiles and London 98; 2D-A extends the tested scale to **144
+tiles (1.47× London)** while remaining in the same bounded compilation regime.
+
+### Per-unit results
+
+| unit              |  secs | output MB | spool MB | peak RSS MB | post-GC RSS MB | network |
+| ----------------- | ----: | --------: | -------: | ----------: | -------------: | ------: |
+| Rotterdam-metro   |  55.3 |       407 |      373 |        1420 |           1443 |       0 |
+| Belgium-North     |  60.9 |       417 |      381 |        1356 |           1151 |       0 |
+| Brussels-metro    |  46.1 |       395 |      355 |        1448 |           1294 |       0 |
+| Flanders-Inland   |  41.4 |       264 |      248 |        1371 |           1096 |       0 |
+| Channel-East      |   8.6 |        60 |       55 |        1159 |           1047 |       0 |
+| Brabant-Approach  |  93.8 |       503 |      463 |        1300 |           1521 |       0 |
+| Antwerp-Rotterdam |  74.9 |       389 |      358 |        1646 |           1511 |       0 |
+| Flanders-Coast    |  86.0 |       325 |      302 |        1435 |           1126 |       0 |
+| Channel-West      | 177.1 |       572 |      501 |        1846 |           1369 |       0 |
+
+Every unit passed: CACHE-CLOSED before compile, zero remote source fallback,
+`missingConnectorRefs` 0, `connectorWindowTruncated` false, `malformed` 0,
+`orphanParts` 0, duplicate authority 0, all outputs publishable, repeat build
+byte-identical, and representative solo tiles equal to their cluster bytes.
+
+Each unit checkpointed its digests and metrics on passing, so a later
+large-unit failure cannot invalidate or force reruns of certified smaller units.
+
+### Cross-unit reconciliation
+
+Overlap and touching seams are different tests. All ten adjacent pairs overlap,
+so all ten take the byte-identity test.
+
+| Check                                         | Result                                 |
+| --------------------------------------------- | -------------------------------------- |
+| Overlapping addresses byte-identical          | **270 addresses across 10 unit pairs** |
+| Canonical objects after de-duplication        | 1,396 (230 emitted by >1 unit)         |
+| `R − FINAL_CANONICAL_TILE_SET`                | **0**                                  |
+| Demanded tiles with READY roads AND buildings | **562 / 562**                          |
+
+Global authority uniqueness was then **measured rather than derived**, by
+enumerating authoritative identities across the largest-overlap pair:
+
+|                                        |  roads | buildings |
+| -------------------------------------- | -----: | --------: |
+| identities authoritative in both units | 68,096 |   233,127 |
+| of those, owned at different addresses |  **0** |     **0** |
+
+301,223 identities independently assigned by two separately compiled units all
+resolved to the same owning address, confirming empirically that ownership is a
+pure function of the feature and independent of compilation unit.
+
+### Memory across sequential units
+
+Peak RSS spanned 1,159–1,846 MB across nine sequential units with no upward
+trend, and post-GC RSS oscillated independent of unit order — the 144-tile
+Channel-West finished below the 75-tile Brabant-Approach. That is allocator
+retention moving around, not compiler state accumulating. "RSS returns exactly to
+baseline" is not used as a gate, because allocator and DuckDB page retention make
+it unsound.
+
+### Disk
+
+Distinct metrics, not conflated:
+
+| Measure                        | Value                              |
+| ------------------------------ | ---------------------------------- |
+| Cumulative spool bytes written | 3,036 MB                           |
+| Retained certified output      | 0 (disposable repeat/solo pattern) |
+| Minimum filesystem free        | 24.38 GB                           |
+| Free after cleanup             | 27 GB                              |
+| Reserve enforced               | 8 GiB, never approached            |
+
+Actual output totalled 3.33 GB against a 6.83 GB dense-metro-rate estimate;
+water-heavy strips cost far less than metro tiles, so the estimate was an upper
+bound as intended.
+
+### Maritime transportation is preserved
+
+**371 ferry segments** were carried through the corridor, concentrated in the
+Channel units (104 in Channel-East, 75 in Channel-West). Channel-East produced
+only 60 MB from 69 tiles yet carried the most ferry transportation of any unit:
+route-demand tiles over water are **sparse, not semantically empty**, and the
+pipeline preserves legitimate non-road-surface transportation through maritime
+areas.
+
+### Known-empty route tiles terminate demand
+
+A genuinely feature-empty route tile must reach an authoritative known state and
+must never behave like a cache MISS. Certified on `13/4130/2740` (mid-Channel,
+Dover→Calais leg) for the `buildings` kind, which is truly empty there while
+roads carry ferries:
+
+| Property                                               | Result                                         |
+| ------------------------------------------------------ | ---------------------------------------------- |
+| Valid deterministic empty JLST                         | 197 bytes, 0 features                          |
+| Published through the normal warm/compile/publish path | yes                                            |
+| `WorldTileState`                                       | READY                                          |
+| Availability reports                                   | READY                                          |
+| Distinguishable from MISSING/unbuilt                   | UNKNOWN before; object present vs absent after |
+| Second warm request                                    | **0 builds queued**                            |
+| Source-network requests                                | 0                                              |
+| Decoder                                                | accepts, reports zero features                 |
+| Independently regenerated                              | byte-identical                                 |
+
+No new state was introduced: READY plus a valid empty JLST already provides these
+semantics.
