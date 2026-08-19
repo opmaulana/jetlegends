@@ -117,9 +117,15 @@ export async function fetchObjectResumable({
     }
     attempts += 1;
 
-    const headers = {};
+    // Identity encoding only: a transformed body would make byte offsets
+    // meaningless, so a resumed Range could append re-encoded bytes.
+    const headers = { "Accept-Encoding": "identity" };
     if (have > 0) {
       headers.Range = `bytes=${have}-`;
+      // Guard the source version so a replaced object cannot be spliced onto an
+      // existing partial. Servers that ignore If-Match are still caught by the
+      // ETag comparison below.
+      if (etag) headers["If-Match"] = etag;
       resumes += 1;
     }
 
@@ -138,6 +144,20 @@ export async function fetchObjectResumable({
 
     const status = response.status;
     const responseEtag = response.headers?.get?.("etag") ?? null;
+    const encoding = (response.headers?.get?.("content-encoding") ?? "").trim().toLowerCase();
+    if (encoding && encoding !== "identity") {
+      // Byte offsets do not survive transformation; resuming into a compressed
+      // stream would corrupt the object silently.
+      consecutiveNoProgress += 1;
+      if (consecutiveNoProgress >= bounds.maxConsecutiveNoProgress) {
+        throw new ResumableFetchError(`non-identity content-encoding "${encoding}" for ${url}`, {
+          encoding
+        });
+      }
+      onEvent({ type: "retry", attempt: attempts, reason: `content-encoding:${encoding}` });
+      await delay(bounds.baseBackoffMs * consecutiveNoProgress);
+      continue;
+    }
 
     // The object changed underneath us: the partial is a prefix of nothing.
     if (responseEtag && etag && responseEtag !== etag) {
@@ -170,14 +190,47 @@ export async function fetchObjectResumable({
       continue;
     }
 
-    if (have > 0 && status === 206) {
+    if (status === 206) {
+      // `bytes START-END/TOTAL`, every field checked. A resumed transfer that
+      // trusts only START can still append the wrong bytes if the server is
+      // serving a different object or a re-encoded body.
       const contentRange = response.headers?.get?.("content-range") ?? "";
-      const match = /bytes\s+(\d+)-/.exec(contentRange);
-      if (!match || Number(match[1]) !== have) {
+      const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/.exec(contentRange.trim());
+      const reject = async (reason) => {
         await rm(partPath, { force: true });
         have = 0;
         restarts += 1;
-        onEvent({ type: "restart", reason: `bad-content-range:${contentRange || "absent"}` });
+        onEvent({ type: "restart", reason });
+        };
+      if (!match) {
+        await reject(`bad-content-range:${contentRange || "absent"}`);
+        continue;
+      }
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const total = match[3] === "*" ? null : Number(match[3]);
+      if (start !== have) {
+        await reject(`content-range-start:${start}!=${have}`);
+        continue;
+      }
+      if (!(end >= start)) {
+        await reject(`content-range-end:${end}<${start}`);
+        continue;
+      }
+      if (total !== null) {
+        if (expectedLength && total !== expectedLength) {
+          // The object is not the one the approved plan sized.
+          await reject(`content-range-total:${total}!=${expectedLength}`);
+          continue;
+        }
+        if (end >= total) {
+          await reject(`content-range-end-beyond-total:${end}>=${total}`);
+          continue;
+        }
+      }
+      const declared = response.headers?.get?.("content-length");
+      if (declared != null && Number(declared) !== end - start + 1) {
+        await reject(`content-length:${declared}!=${end - start + 1}`);
         continue;
       }
     }

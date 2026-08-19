@@ -22,6 +22,8 @@ interface Plan {
   status?: number;
   deliver?: number;
   contentRange?: string;
+  contentLength?: string;
+  contentEncoding?: string;
   etag?: string;
   throwTransport?: boolean;
   truncateStream?: boolean;
@@ -29,20 +31,24 @@ interface Plan {
 
 function origin(plans: Plan[]) {
   const calls: { range: string | undefined }[] = [];
+  const headers: Record<string, string>[] = [];
   let index = 0;
-  const httpGet = async (_url: string, headers: Record<string, string>) => {
+  const httpGet = async (_url: string, reqHeaders: Record<string, string>) => {
     const plan = plans[Math.min(index, plans.length - 1)];
     index += 1;
-    calls.push({ range: headers?.Range });
+    calls.push({ range: reqHeaders?.Range });
+    headers.push({ ...(reqHeaders ?? {}) });
     if (plan.throwTransport) throw new Error("socket hang up");
 
-    const start = headers?.Range ? Number(/bytes=(\d+)-/.exec(headers.Range)?.[1] ?? 0) : 0;
-    const status = plan.status ?? (headers?.Range ? 206 : 200);
+    const start = reqHeaders?.Range ? Number(/bytes=(\d+)-/.exec(reqHeaders.Range)?.[1] ?? 0) : 0;
+    const status = plan.status ?? (reqHeaders?.Range ? 206 : 200);
     // A 200 always means "from byte 0", whatever was requested.
     const from = status === 200 ? 0 : start;
     const want = plan.deliver ?? OBJECT.length - from;
     const body = OBJECT.subarray(from, from + want);
     const map = new Map<string, string>([["etag", plan.etag ?? ETAG]]);
+    if (plan.contentEncoding) map.set("content-encoding", plan.contentEncoding);
+    if (plan.contentLength) map.set("content-length", plan.contentLength);
     if (status === 206) {
       map.set("content-range", plan.contentRange ?? `bytes ${from}-${from + body.length - 1}/${OBJECT.length}`);
     }
@@ -57,7 +63,7 @@ function origin(plans: Plan[]) {
         : [body]
     };
   };
-  return { httpGet, calls };
+  return { httpGet, calls, headers };
 }
 
 let dir: string;
@@ -199,18 +205,69 @@ describe("resumable fetch", () => {
     ).rejects.toThrow(/elapsed ceiling/);
   });
 
+  it("rejects a Content-Range whose TOTAL disagrees with the approved plan", async () => {
+    const half = Math.floor(OBJECT.length / 2);
+    const { httpGet } = origin([
+      { deliver: half, truncateStream: true },
+      { status: 206, contentRange: `bytes ${half}-${half + 99}/999999` },
+      {}
+    ]);
+    const result = await run(httpGet);
+    expect(result.restarts).toBeGreaterThanOrEqual(1);
+    expect(result.sha256).toBe(DIGEST);
+  });
+
+  it("rejects a Content-Range whose END precedes START", async () => {
+    const half = Math.floor(OBJECT.length / 2);
+    const { httpGet } = origin([
+      { deliver: half, truncateStream: true },
+      { status: 206, contentRange: `bytes ${half}-${half - 1}/${OBJECT.length}` },
+      {}
+    ]);
+    const result = await run(httpGet);
+    expect(result.restarts).toBeGreaterThanOrEqual(1);
+    expect(result.sha256).toBe(DIGEST);
+  });
+
+  it("rejects a declared Content-Length inconsistent with the range", async () => {
+    const half = Math.floor(OBJECT.length / 2);
+    const { httpGet } = origin([
+      { deliver: half, truncateStream: true },
+      { status: 206, contentLength: "12345" },
+      {}
+    ]);
+    const result = await run(httpGet);
+    expect(result.restarts).toBeGreaterThanOrEqual(1);
+    expect(result.sha256).toBe(DIGEST);
+  });
+
+  it("refuses a non-identity content-encoding", async () => {
+    const { httpGet } = origin([{ contentEncoding: "gzip" }]);
+    await expect(run(httpGet, { maxConsecutiveNoProgress: 2 })).rejects.toThrow(
+      /non-identity content-encoding/
+    );
+  });
+
+  it("requests identity encoding and guards the source version on resume", async () => {
+    const half = Math.floor(OBJECT.length / 2);
+    const { httpGet, headers } = origin([{ deliver: half, truncateStream: true }, {}]);
+    await run(httpGet);
+    expect(headers[0]["Accept-Encoding"]).toBe("identity");
+    expect(headers[1]["If-Match"]).toBe(ETAG);
+  });
+
   it("adopts nothing when a transfer stalls short of the expected length", async () => {
     // Delivers a prefix, then stalls permanently.
     const { httpGet } = origin([
       { deliver: 4096, truncateStream: true },
-      { deliver: 0, truncateStream: true }
+      { deliver: 8 }
     ]);
     await expect(
       run(httpGet, { maxConsecutiveNoProgress: 3, minProgressBytes: 1024 })
     ).rejects.toThrow(/no meaningful progress/);
     // The object is never adopted, though the partial is retained for a later resume.
     await expect(stat(dest())).rejects.toThrow();
-    expect((await stat(`${dest()}.part`)).size).toBe(4096);
+    expect((await stat(`${dest()}.part`)).size).toBeGreaterThanOrEqual(4096);
   });
 
   it("never adopts a corrupted partial left on disk", async () => {
