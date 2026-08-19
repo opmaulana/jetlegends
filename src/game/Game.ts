@@ -199,15 +199,33 @@ function airportEngineeringClass(airport: AirportCatalogEntry): "large" | "mediu
   return "medium";
 }
 
+/** A geodetic point that can safely be measured against the catalogue. */
+export function isSearchableGeodetic(point: { latitude: number; longitude: number }): boolean {
+  return (
+    Number.isFinite(point.latitude) &&
+    Number.isFinite(point.longitude) &&
+    Math.abs(point.latitude) <= 90 &&
+    Math.abs(point.longitude) <= 180
+  );
+}
+
 /**
  * Nearest catalog airport to a point, or null if none is within `maxMeters`.
  * Entries without runway records are skipped — they cannot drive geometry.
+ *
+ * A point that is not a real position returns null rather than a "nearest"
+ * airport. A NaN or out-of-range coordinate compares false against every
+ * distance, so the search would otherwise return whatever entry happened to be
+ * examined first — which is how a wreck with a corrupt transform could relocate
+ * the player to an unrelated airfield on another continent. Callers already
+ * treat null as "stay at the active field".
  */
 function nearestCatalogAirport(
   airports: readonly AirportCatalogEntry[],
   reference: { latitude: number; longitude: number },
   maxMeters: number
 ): AirportCatalogEntry | null {
+  if (!isSearchableGeodetic(reference)) return null;
   let best: AirportCatalogEntry | null = null;
   let bestDistance = maxMeters;
   for (const airport of airports) {
@@ -1476,8 +1494,12 @@ export class Game {
     launchOnRunway = true
   ): void {
     this.activeCatalogAirport = airport;
-    const navAirport = catalogAirportToNav(airport);
-    this.navSystem.setDestination(navAirport);
+    // Installing an airport is a *world* operation: it builds runways, terrain
+    // and facilities. It deliberately does not touch navigation intent, which
+    // only an explicit destination choice (or Zen, where choosing the
+    // destination is the command) may change. While the two were coupled,
+    // picking a departure field silently overwrote the destination the player
+    // had already chosen.
 
     const fieldElevation = elevations?.fieldHeight ?? airport.elevationM;
     // Derive the altimeter correction from the elevation the field is *actually*

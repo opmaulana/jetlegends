@@ -21,8 +21,11 @@ export class NavigationSystem {
   private activeDestination: RealAirportSite | null = null;
 
   constructor() {
-    // Default destination to KJFK
-    this.activeDestination = SEED_AIRPORTS[0];
+    // No destination until something explicitly selects one. `compute` falls
+    // back to the nearest airport, so the NAV readout still reads sensibly at
+    // the departure field — whereas seeding a fixed airport meant a player who
+    // never chose a destination was navigating to JFK from anywhere on Earth.
+    this.activeDestination = null;
   }
 
   setDestination(airport: RealAirportSite | null): void {
