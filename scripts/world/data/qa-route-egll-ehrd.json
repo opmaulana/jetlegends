@@ -1,0 +1,272 @@
+{
+  "formatVersion": 1,
+  "note": "QA route for the Stage-3A vertical slice. Derived from the SPINE OF THE MATERIALIZED CORRIDOR itself, not invented and not a great circle: the certified 2D-A route runs London -> Dover Strait -> Flanders -> Brussels -> north to Rotterdam. This drives the replay harness only; the runtime predictor still derives demand from live aircraft state.",
+  "from": "EGLL",
+  "to": "EHRD",
+  "waypoints": [
+    {
+      "latitude": 51.4677,
+      "longitude": -0.50537
+    },
+    {
+      "latitude": 51.4677,
+      "longitude": 0.2417
+    },
+    {
+      "latitude": 51.44031,
+      "longitude": 0.28564
+    },
+    {
+      "latitude": 51.44031,
+      "longitude": 0.32959
+    },
+    {
+      "latitude": 51.41291,
+      "longitude": 0.37354
+    },
+    {
+      "latitude": 51.41291,
+      "longitude": 0.41748
+    },
+    {
+      "latitude": 51.3855,
+      "longitude": 0.46143
+    },
+    {
+      "latitude": 51.3855,
+      "longitude": 0.54932
+    },
+    {
+      "latitude": 51.35806,
+      "longitude": 0.59326
+    },
+    {
+      "latitude": 51.35806,
+      "longitude": 0.63721
+    },
+    {
+      "latitude": 51.33061,
+      "longitude": 0.68115
+    },
+    {
+      "latitude": 51.33061,
+      "longitude": 0.7251
+    },
+    {
+      "latitude": 51.30315,
+      "longitude": 0.76904
+    },
+    {
+      "latitude": 51.30315,
+      "longitude": 0.85693
+    },
+    {
+      "latitude": 51.27566,
+      "longitude": 0.90088
+    },
+    {
+      "latitude": 51.27566,
+      "longitude": 0.94482
+    },
+    {
+      "latitude": 51.24816,
+      "longitude": 0.98877
+    },
+    {
+      "latitude": 51.24816,
+      "longitude": 1.07666
+    },
+    {
+      "latitude": 51.22065,
+      "longitude": 1.12061
+    },
+    {
+      "latitude": 51.22065,
+      "longitude": 1.16455
+    },
+    {
+      "latitude": 51.19312,
+      "longitude": 1.2085
+    },
+    {
+      "latitude": 51.19312,
+      "longitude": 1.25244
+    },
+    {
+      "latitude": 51.16557,
+      "longitude": 1.29639
+    },
+    {
+      "latitude": 51.16557,
+      "longitude": 1.38428
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 1.42822
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 1.47217
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 1.51611
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 1.56006
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 1.64795
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 1.69189
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 1.73584
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 1.77979
+    },
+    {
+      "latitude": 50.99993,
+      "longitude": 1.82373
+    },
+    {
+      "latitude": 50.99993,
+      "longitude": 2.39502
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 2.43896
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 2.52686
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 2.5708
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 2.65869
+    },
+    {
+      "latitude": 51.08282,
+      "longitude": 2.70264
+    },
+    {
+      "latitude": 51.08282,
+      "longitude": 2.83447
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 2.87842
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 2.96631
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 3.01025
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 3.09814
+    },
+    {
+      "latitude": 51.16557,
+      "longitude": 3.14209
+    },
+    {
+      "latitude": 51.16557,
+      "longitude": 3.5376
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 3.58154
+    },
+    {
+      "latitude": 51.138,
+      "longitude": 3.62549
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 3.66943
+    },
+    {
+      "latitude": 51.11042,
+      "longitude": 3.71338
+    },
+    {
+      "latitude": 51.08282,
+      "longitude": 3.75732
+    },
+    {
+      "latitude": 51.08282,
+      "longitude": 3.80127
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 3.84521
+    },
+    {
+      "latitude": 51.05521,
+      "longitude": 3.88916
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 3.93311
+    },
+    {
+      "latitude": 51.02758,
+      "longitude": 3.97705
+    },
+    {
+      "latitude": 50.99993,
+      "longitude": 4.021
+    },
+    {
+      "latitude": 50.99993,
+      "longitude": 4.06494
+    },
+    {
+      "latitude": 50.97226,
+      "longitude": 4.10889
+    },
+    {
+      "latitude": 50.97226,
+      "longitude": 4.15283
+    },
+    {
+      "latitude": 50.94458,
+      "longitude": 4.19678
+    },
+    {
+      "latitude": 50.94458,
+      "longitude": 4.50439
+    },
+    {
+      "latitude": 51.84935,
+      "longitude": 4.54834
+    },
+    {
+      "latitude": 51.84935,
+      "longitude": 4.63623
+    },
+    {
+      "latitude": 51.84935,
+      "longitude": 4.4165
+    },
+    {
+      "latitude": 51.95781,
+      "longitude": 4.4165
+    }
+  ]
+}

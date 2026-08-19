@@ -5,6 +5,13 @@ import {
   type EarthAtNightSettings
 } from "./PlanetImagery";
 
+/**
+ * The corridor materialized by Stage 3A. Development only: production resolves
+ * a revision through configuration, never a hard-coded one.
+ */
+export const DEVELOPMENT_GLOBAL_SEMANTIC_MANIFEST_URL =
+  "/world/global/jl-overture-2026-07-22.0-c1/manifest.json";
+
 export const DEVELOPMENT_NYC_SEMANTIC_MANIFEST_URL = "/world/v1/2026-06-17.0/nyc/manifest.json";
 
 const DEFAULTS = {
@@ -255,9 +262,11 @@ export function readCesiumFlightConfig(
 }
 
 /**
- * Development builds prefer the checked-out real Manhattan pack when it is
- * present. A query override or configured endpoint remains authoritative, and
- * a checkout without the ignored pack safely falls back to the tiny fixture.
+ * Development builds prefer the Phase-4.5 global-addressable world when the
+ * local world service is serving it, then the checked-out Manhattan pack, then
+ * the tiny fixture. A query override or configured endpoint remains
+ * authoritative throughout, which is how the indexed-static compatibility
+ * control is selected.
  */
 export async function resolveDevelopmentSemanticManifestUrl(
   configuredUrl: string,
@@ -266,6 +275,18 @@ export async function resolveDevelopmentSemanticManifestUrl(
 ): Promise<string> {
   if (queryOverride?.trim()) return queryOverride.trim();
   if (configuredUrl !== DEFAULTS.semanticWorldManifestUrl) return configuredUrl;
+  // Prefer the Phase-4.5 global-addressable world when the local world service
+  // is actually serving it. The indexed-static packs stay reachable through the
+  // `semanticManifest` override, which is how the compatibility control runs.
+  try {
+    const response = await fetchImpl(DEVELOPMENT_GLOBAL_SEMANTIC_MANIFEST_URL, {
+      method: "GET",
+      cache: "no-store"
+    });
+    if (response.ok) return DEVELOPMENT_GLOBAL_SEMANTIC_MANIFEST_URL;
+  } catch {
+    // No local world service; fall through to the regional packs.
+  }
   try {
     const response = await fetchImpl(DEVELOPMENT_NYC_SEMANTIC_MANIFEST_URL, {
       method: "HEAD",

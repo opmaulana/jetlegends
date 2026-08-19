@@ -21,9 +21,11 @@
     "data:live-world": ".venv-ocean/bin/python scripts/environment/update-live-world.py --python .venv-ocean/bin/python",
     "world:check-cache-closure": "node scripts/world/check-cache-closure.mjs",
     "world:plan-source-acquisition": "node scripts/world/plan-source-acquisition.mjs",
-    "world:acquire-source-plan": "node scripts/world/acquire-source-plan.mjs"
+    "world:acquire-source-plan": "node scripts/world/acquire-source-plan.mjs",
+    "world:materialize": "node scripts/world/materialize-runtime-world.mjs",
+    "world:verify-3a": "npx vitest run tests/unit/planetaryRuntimeIntegration.test.ts tests/unit/devWorldService.test.ts tests/unit/routeReplayHarness.test.ts tests/unit/semanticCoverageMode.test.ts tests/unit/semanticTileLazyCoverage.test.ts"
   },
-  "overridesComment": "Cesium 1.129 imports '@zip.js/zip.js/lib/zip-no-worker.js', which zip.js 2.8.x deleted from both the package and its exports map. Cesium's own range (^2.7.34) allows that breaking minor, so it must be pinned back — otherwise Vite dep pre-bundling fails and the app does not boot at all.",
+  "overridesComment": "Cesium 1.129 imports '@zip.js/zip.js/lib/zip-no-worker.js', which zip.js 2.8.x deleted from both the package and its exports map. Cesium's own range (^2.7.34) allows that breaking minor, so it must be pinned back \u2014 otherwise Vite dep pre-bundling fails and the app does not boot at all.",
   "overrides": {
     "@zip.js/zip.js": "~2.7.73"
   },

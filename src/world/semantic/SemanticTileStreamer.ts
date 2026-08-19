@@ -80,6 +80,16 @@ export interface SemanticTileStreamerOptions<T> {
   maximumActivationsPerUpdate?: number;
   fetchImpl?: typeof fetch;
   validateFeature?: (feature: T) => boolean;
+  /**
+   * Translate a decoded envelope's features into the runtime feature shape.
+   *
+   * The planetary compiler and the regional pack builder publish genuinely
+   * different schemas, and the difference is per-tile rather than per-feature,
+   * so it cannot be expressed by `validateFeature`. Applied before validation
+   * so the validator always sees runtime-shaped features. Absent for indexed
+   * packs, which already ship the runtime shape.
+   */
+  adaptEnvelope?: (envelope: SemanticTileEnvelope<unknown>) => readonly T[];
   onActivate?: (tile: SemanticTileEnvelope<T>) => void;
   onDeactivate?: (tile: SemanticTileEnvelope<T>) => void;
   /**
@@ -414,13 +424,16 @@ export class SemanticTileStreamer<T> {
       if (semanticTileKey(envelope.address) !== key) {
         throw new Error(`Semantic tile address mismatch for ${key}.`);
       }
+      const adapted = this.options.adaptEnvelope
+        ? { ...envelope, features: this.options.adaptEnvelope(envelope) }
+        : envelope;
       const validated = this.options.validateFeature
-        ? envelope.features.filter(this.options.validateFeature)
-        : envelope.features;
+        ? adapted.features.filter(this.options.validateFeature)
+        : adapted.features;
       const residentEnvelope =
-        validated.length === envelope.features.length
-          ? envelope
-          : { ...envelope, features: validated };
+        validated.length === adapted.features.length
+          ? adapted
+          : { ...adapted, features: validated };
       this.resident.set(key, {
         envelope: residentEnvelope,
         lastTouched: this.now(),

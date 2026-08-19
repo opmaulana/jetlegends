@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { SpawnWorldResult } from "../world/semantic";
 import { Cartographic } from "cesium";
 import { Aircraft } from "../aircraft/Aircraft";
 import type { FlightConfig, FlightInput } from "../aircraft/FlightDynamics";
@@ -607,6 +608,9 @@ export class Game {
           cloudCache: this.cloudObservationProvider.telemetry,
           cloudAuthority: this.cloudAuthoritySelection,
           observer: { ...this.origin.currentObserverGeodetic },
+          // Spawn-gate evidence: which coordinates were warmed and what the
+          // availability service answered there.
+          spawnWorld: this.spawnWorldResult,
           liveRouteQa: () => {
             const index = this.planetaryState.liveEnvironment.index;
             return index ? auditLiveEnvironmentRoute(index) : null;
@@ -832,9 +836,51 @@ export class Game {
     // Seat the aeroplane on the runway that finally exists.
     this.launchFlight();
     this.cameraController.snapTo(this.player);
+
+    // Only now is there an authoritative answer to "where does this flight
+    // begin", so only now can the semantic near-field be warmed. See
+    // `warmSpawnSemanticWorld` for why the order matters.
+    await this.warmSpawnSemanticWorld();
     const liveState = useGameStore.getState();
     if (liveState.zenFlight.active && liveState.zenCommand) {
       this.beginZenFlight(liveState.zenCommand.target);
+    }
+  }
+
+
+  /**
+   * Bounded semantic near-field warm for the point the aircraft actually spawns
+   * at. Never route-wide.
+   *
+   * Must run *after* the aeroplane has been seated, and that ordering is the
+   * whole subtlety. The floating origin is constructed over JFK and the observer
+   * only converges on the airframe once flight frames are running, so warming
+   * before `launchFlight`/`installAirport` asked the availability service about
+   * New York — which is genuinely outside the compiled corridor — and then
+   * reported the certified London world `degraded`. The seated aircraft
+   * transform is the only authoritative answer to where the flight begins.
+   *
+   * Deliberately airport-agnostic: no departure field is named here, so this
+   * holds for any airport the player picks, not just the certified corridor.
+   */
+  private async warmSpawnSemanticWorld(): Promise<void> {
+    const cesium = this.cesium;
+    if (!cesium) return;
+    const spawn = this.origin.renderLocalToGeodetic(this.player.position);
+    try {
+      const result = await cesium.warmSemanticSpawn(spawn.latitude, spawn.longitude);
+      if (!result) return;
+      this.spawnWorldResult = result;
+      if (import.meta.env.DEV) {
+        console.info(
+          `[world] spawn near-field ${result.outcome} at ` +
+            `${result.latitude.toFixed(4)}, ${result.longitude.toFixed(4)}: ` +
+            `${result.ready}/${result.requested} READY in ${result.elapsedMs}ms` +
+            `${result.reason ? ` (${result.reason})` : ""}`
+        );
+      }
+    } catch {
+      // Spawn must never fail because the world service did.
     }
   }
 
@@ -1351,6 +1397,20 @@ export class Game {
         progress: 0.86
       });
       await this.waitForAirportWorldReady(generation);
+      if (generation !== this.airfieldGeneration) return;
+
+      // The same semantic near-field gate `boot` applies, on the path a chosen
+      // departure actually takes. `installAirport` has already seated the
+      // aeroplane on this field's threshold, so the aircraft transform now
+      // answers for the spawn. Without this the only warm that ever ran was
+      // boot's, against the default origin on another continent, and picking a
+      // departure airport streamed its city in around the player instead.
+      store.updateAirportLoading({
+        stage: "Loading the world around the field",
+        detail: "Holding for the semantic tiles directly beneath the aircraft",
+        progress: 0.93
+      });
+      await this.warmSpawnSemanticWorld();
       if (generation !== this.airfieldGeneration) return;
 
       // Avoid a one-frame flash even when every asset is already cached.
@@ -2507,6 +2567,16 @@ export class Game {
   private readonly scratchCorridorVel = new THREE.Vector3();
   private readonly scratchCorridorUp = new THREE.Vector3();
   /** Reused so corridor prediction allocates nothing per frame. */
+  /** Latest resolved destination/heading, fed to semantic route warming. */
+  /** Most recent spawn near-field warm outcome, surfaced in DEV telemetry. */
+  private spawnWorldResult?: SpawnWorldResult;
+
+  private readonly semanticNavigation: {
+    destinationLatitude?: number;
+    destinationLongitude?: number;
+    headingDegrees?: number;
+  } = {};
+
   private readonly corridorECEF: ECEFCoord[] = Array.from({ length: CORRIDOR_SAMPLES }, () => ({
     x: 0,
     y: 0,
@@ -2744,7 +2814,11 @@ export class Game {
       ),
       quality: this.settings.quality,
       renderBudget: this.frameGovernor.state.budget,
-      predictedPositions: semanticPrefetch
+      predictedPositions: semanticPrefetch,
+      // Route-ahead semantic warming reads the destination the player already
+      // chose. No flight plan is synthesised: when they deviate, the next
+      // evaluation simply re-derives the corridor from where they now are.
+      navigation: this.semanticNavigation
     });
     // Share the example-inspired height/noise fog with Cesium's world pass.
     // Cesium uses a different density scale, hence the bounded conversion.
@@ -4151,6 +4225,11 @@ export class Game {
     const nav = this.navSystem.compute(geo, heading);
     this.updateLocationLabel(geo.latitude, geo.longitude);
     const destination = nav.activeDestination?.geodetic ?? geo;
+    // Captured here rather than re-read from the store in the render loop: this
+    // is the point where destination and heading are already resolved together.
+    this.semanticNavigation.destinationLatitude = destination.latitude;
+    this.semanticNavigation.destinationLongitude = destination.longitude;
+    this.semanticNavigation.headingDegrees = heading;
 
     // Use canonical altitude state: geodetic MSL, not render-local Y.
     const alt = this.altitudeState;

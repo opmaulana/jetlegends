@@ -270,7 +270,14 @@ export class OvertureSourceReader {
       recordsStreamed: 0,
       scratchBytesWritten: 0,
       scratchBytesPeak: 0,
-      queryMsTotal: 0
+      queryMsTotal: 0,
+      /**
+       * Source reads that will leave this host. Under `local-cache` httpfs is
+       * never even loaded, so this staying at 0 is a structural property rather
+       * than an optimistic one — but it is counted explicitly so a caller can
+       * assert it instead of inferring it from the mode.
+       */
+      networkAttempts: 0
     };
   }
 
@@ -310,7 +317,10 @@ export class OvertureSourceReader {
    * and remote reads would measure neither.
    */
   #transportFor(uri) {
-    if (this.mode !== "local-cache") return uri;
+    if (this.mode !== "local-cache") {
+      if (typeof uri === "string" && uri.startsWith("s3://")) this.metrics.networkAttempts += 1;
+      return uri;
+    }
     const local = this.localCacheMap.get(uri);
     if (!local) {
       throw new OvertureSourceError(

@@ -27,6 +27,7 @@ import {
 import type { SkyModelState } from "../game/SkyModel";
 import { civilizationLodWeights, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
+import { warmSpawnWorld, type SpawnWorldResult } from "../world/semantic";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
@@ -99,6 +100,15 @@ export interface FlightFrameState {
   quality?: NightLightingQuality;
   renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly { latitude: number; longitude: number; priority?: number }[];
+  /**
+   * Destination and heading for route-ahead semantic warming. Supplied from the
+   * existing destination model; there is no flight-plan subsystem behind it.
+   */
+  navigation?: {
+    destinationLatitude?: number;
+    destinationLongitude?: number;
+    headingDegrees?: number;
+  };
 }
 
 /**
@@ -183,6 +193,17 @@ export interface CesiumFlightRuntime {
   googlePhotorealistic?: Cesium3DTileset;
   /** Overture-derived semantic roads/buildings and shared night activity. */
   semanticCivilization?: SemanticCivilizationSystem;
+  /**
+   * Hold for the minimum semantic near-field under a spawn point.
+   *
+   * Resolves `undefined` when this world has no availability service, i.e. every
+   * indexed-static regional pack, so the spawn path is unchanged for them.
+   */
+  warmSemanticSpawn(
+    latitude: number,
+    longitude: number,
+    timeoutMs?: number
+  ): Promise<SpawnWorldResult | undefined>;
   /** True once the currently framed terrain/tilesets have no pending tiles. */
   isInitialViewReady(): boolean;
   destroy(): void;
@@ -696,6 +717,9 @@ export async function createCesiumFlightViewer(
       osmBuildings,
       googlePhotorealistic,
       semanticCivilization,
+      warmSemanticSpawn(latitude, longitude, timeoutMs) {
+        return performance.warmSemanticSpawn(latitude, longitude, timeoutMs);
+      },
       isInitialViewReady() {
         const terrainReady = globe?.tilesLoaded ?? true;
         const googleReady = googlePhotorealistic?.tilesLoaded ?? true;
@@ -862,7 +886,8 @@ export class CesiumFlightPerformanceController {
       atmosphericScatter: state.atmosphericScatter,
       quality: state.quality,
       renderBudget: state.renderBudget,
-      predictedPositions: state.predictedPositions
+      predictedPositions: state.predictedPositions,
+      navigation: state.navigation
     };
     this.proceduralOpacity = proceduralWorldOpacityForAltitude(
       this.frameState.altitudeMeters,
@@ -944,9 +969,42 @@ export class CesiumFlightPerformanceController {
         atmosphericScatter: state.atmosphericScatter,
         quality: state.quality,
         renderBudget: state.renderBudget,
-        predictedPositions: state.predictedPositions
+        predictedPositions: state.predictedPositions,
+        navigation: {
+          latitude: CesiumMath.toDegrees(position.latitude),
+          longitude: CesiumMath.toDegrees(position.longitude),
+          groundSpeedMetersPerSecond: this.frameState.speedMetersPerSecond,
+          headingDegrees: state.navigation?.headingDegrees,
+          destinationLatitude: state.navigation?.destinationLatitude,
+          destinationLongitude: state.navigation?.destinationLongitude
+        }
       });
     }
+  }
+
+  /**
+   * Wait for the minimum semantic near-field under a spawn point.
+   *
+   * Bounded by construction: one tile ring, not the route. Returns a degraded
+   * result rather than throwing, because the globe, terrain and airport are all
+   * already live and a slow world service must never hold the player on a
+   * loading screen indefinitely.
+   */
+  async warmSemanticSpawn(
+    latitude: number,
+    longitude: number,
+    timeoutMs?: number
+  ): Promise<SpawnWorldResult | undefined> {
+    const civilization = this.semanticCivilization;
+    const availability = civilization?.tileAvailability;
+    if (!civilization || !availability) return undefined;
+    return warmSpawnWorld({
+      latitude,
+      longitude,
+      zoom: civilization.semanticZoom,
+      availability,
+      ...(timeoutMs === undefined ? {} : { timeoutMs })
+    });
   }
 
   get civilizationTelemetry() {

@@ -4,10 +4,13 @@ import {
   type SemanticStreamPosition,
   type SemanticTileEnvelope,
   type SemanticTileStreamerStats,
-  type SemanticWorldManifest
+  type SemanticWorldManifest,
+  resolveCoverageMode
 } from "../semantic";
 import { BuildingGraph, isSemanticBuilding, type BuildingGraphTile } from "./BuildingGraph";
+import { adaptPlanetaryBuildingTile } from "../semantic/PlanetaryTileAdapter";
 import type { RegionalCharacterField } from "../character/RegionalCharacterField";
+import type { SemanticGlobalCoverage } from "../semantic/SemanticGlobalCoverage";
 
 export class BuildingGraphStreamer {
   readonly graph: BuildingGraph;
@@ -18,7 +21,8 @@ export class BuildingGraphStreamer {
     manifest: SemanticWorldManifest,
     onActivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
     onDeactivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
-    regionalCharacter?: RegionalCharacterField
+    regionalCharacter?: RegionalCharacterField,
+    coverage?: SemanticGlobalCoverage
   ) {
     this.graph = new BuildingGraph(regionalCharacter);
     this.streamer = new SemanticTileStreamer<BuildingGraphTile>({
@@ -27,6 +31,26 @@ export class BuildingGraphStreamer {
       overtureRelease: manifest.overtureRelease,
       availableLevels: manifest.availableLevels,
       indexedAddresses: manifest.tileIndex?.buildings,
+      // Coverage mode comes from the manifest, so a pack published before
+      // Phase 4.5 keeps indexed-static semantics without being rewritten.
+      coverageMode: resolveCoverageMode(manifest),
+      // Planetary tiles are far larger than the Phase-4.2 regional packs: a
+      // dense-London buildings object is ~4.9 MB and costs ~23 ms to decode and
+      // adapt on the main thread. At the default concurrency of 6 those decodes
+      // land back-to-back off a fast local origin and stack into 50 ms+ frames.
+      // Capping in-flight objects under global coverage spreads them across
+      // frames. This bounds the stacking; it does not make a single large tile
+      // cheap, which needs an off-thread or packed-binary decode path.
+      ...(resolveCoverageMode(manifest) === "global-addressable"
+        ? { maximumConcurrentRequests: 2 }
+        : {}),
+      adaptEnvelope:
+        resolveCoverageMode(manifest) === "global-addressable"
+          ? (envelope) => adaptPlanetaryBuildingTile(envelope as never)
+          : undefined,
+      tileState: coverage?.tileState,
+      onLazyMiss: coverage?.onLazyMiss,
+      onReadyInconsistency: coverage?.onReadyInconsistency,
       validateFeature: (tile) =>
         Array.isArray(tile.buildings) &&
         tile.buildings.every(isSemanticBuilding) &&

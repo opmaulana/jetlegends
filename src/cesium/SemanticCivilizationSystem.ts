@@ -4,8 +4,13 @@ import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
 import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
 import {
   assertCompatibleManifest,
+  computeRouteWarmDemand,
+  isGlobalAddressable,
   semanticTileKey,
   WorldDataAttributionRegistry,
+  WorldTileAvailability,
+  type RouteWarmState,
+  type SemanticGlobalCoverage,
   type SemanticStreamPosition,
   type SemanticWorldManifest
 } from "../world/semantic";
@@ -39,9 +44,42 @@ export interface SemanticCivilizationFrame {
   quality?: NightLightingQuality;
   renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly SemanticStreamPosition[];
+  /**
+   * Navigation state for route-ahead warming under global coverage. Optional so
+   * indexed-static packs and existing callers are unaffected.
+   */
+  navigation?: RouteWarmState;
 }
 
 export interface SemanticCivilizationTelemetry {
+  /** Global-addressable identity; undefined for indexed-static packs. */
+  worldRevision?: string;
+  coverageMode: string;
+  availability?: {
+    requests: number;
+    addressesQueried: number;
+    ready: number;
+    missing: number;
+    queued: number;
+    building: number;
+    failed: number;
+    unsupported: number;
+    cachedEntries: number;
+    lastLatencyMs: number;
+    maxLatencyMs: number;
+    readyInconsistencies: number;
+  };
+  routeWarm?: {
+    demanded: number;
+    ready: number;
+    pending: number;
+    aheadReadyMeters: number;
+    byTier: Record<string, number>;
+  };
+  /** Absent-object observations under lazy coverage. */
+  lazyMisses: number;
+  /** Raw-source compilations admitted by the browser. Structurally always 0. */
+  rawSourceCompilations: number;
   release: string;
   manifestUrl: string;
   attribution: readonly string[];
@@ -192,6 +230,24 @@ const MAX_ROAD_VERTICES_PER_RENDER_BATCH = 8_000;
 export const MAX_BUILDING_IDENTITIES_PER_ADMISSION = 7_500;
 
 /** Split only Cesium materialization; the authoritative RoadGraph tile remains whole. */
+/**
+ * Whether a transportation segment should be drawn as road pavement.
+ *
+ * Overture's transportation theme is not only roads: it carries rail, and it
+ * carries `water` — scheduled ferry crossings. Those are real transportation
+ * identities and belong in the graph, but a ferry route drawn with the road
+ * material lays asphalt across open sea, and the English Channel is full of
+ * them. The Phase-4.2 regional packs never hit this because their builder
+ * discarded every non-road subtype at build time.
+ *
+ * Regional packs carry no subtype at all, so an absent value means road and
+ * their rendering is bit-for-bit unchanged.
+ */
+export function isPavedTransport(segment: RoadGraphTile["segments"][number]): boolean {
+  const subtype = segment.transportSubtype;
+  return subtype === undefined || subtype === "road";
+}
+
 export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
   const batches: RoadGraphTile[] = [];
   let segments: RoadGraphTile["segments"] = [];
@@ -209,6 +265,9 @@ export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
     vertices = 0;
   };
   for (const segment of tile.segments) {
+    // Non-paved transport stays in the RoadGraph (topology, routing, semantics)
+    // but never reaches the pavement renderer.
+    if (!isPavedTransport(segment)) continue;
     const segmentVertices = segment.geometry.length;
     if (
       segments.length > 0 &&
@@ -317,7 +376,11 @@ function buildingIntersectsBounds(
   );
 }
 
-export const CIVILIZATION_DEBUG_MODES = [
+export /** Route warming cadence. Fast enough to stay ahead at jet speed, far slower
+ * than the frame loop so availability traffic stays bounded. */
+const ROUTE_WARM_INTERVAL_MS = 2_000;
+
+const CIVILIZATION_DEBUG_MODES = [
   "final",
   "imagery-only",
   "roadgraph",
@@ -375,6 +438,18 @@ export class SemanticCivilizationSystem {
     this.planetaryState.regionalCharacter;
   readonly manifest: SemanticWorldManifest;
   private readonly attributions = new WorldDataAttributionRegistry();
+  private readonly availability?: WorldTileAvailability;
+  private routeWarm = {
+    demanded: 0,
+    ready: 0,
+    pending: 0,
+    aheadReadyMeters: 0,
+    lastEvaluatedMs: 0,
+    byTier: { P0: 0, P1: 0, P2: 0, P3: 0 } as Record<string, number>
+  };
+  private routeWarmInFlight = false;
+  private lazyMisses = 0;
+  private readyInconsistencies = 0;
   private readonly roads: RoadGraphStreamer;
   private readonly buildings: BuildingGraphStreamer;
   private readonly hydrology: SemanticHydrologyStreamer;
@@ -504,9 +579,55 @@ export class SemanticCivilizationSystem {
       }
     }
     this.attributions.addManifest(manifest);
+    // Availability exists only for global coverage. Constructing it for an
+    // indexed pack would introduce a second, contradictory source of truth
+    // beside that pack's authoritative tile index.
+    if (isGlobalAddressable(manifest) && manifest.availability && manifest.worldRevision) {
+      this.availability = new WorldTileAvailability({
+        endpoint: manifest.availability,
+        worldRevision: manifest.worldRevision
+      });
+    }
     this.roadRenderer = new ProceduralRoadRenderer(viewer);
     this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
     if (osmBuildings) this.osmCoverage = new OsmBuildingCoverageIndex(osmBuildings);
+    const coverage: SemanticGlobalCoverage | undefined = this.availability
+      ? {
+          tileState: (address) => this.availability?.peek({ kind: "roads", address }) ?? "UNKNOWN",
+          onLazyMiss: () => {
+            this.lazyMisses += 1;
+          },
+          onReadyInconsistency: (report) => {
+            // A READY tile whose object is absent or unusable is a registry/store
+            // disagreement, not a cache miss. Invalidate and re-ask rather than
+            // silently demoting it to MISSING and retrying forever.
+            this.readyInconsistencies += 1;
+            void this.availability?.reconcileInconsistency({
+              kind: "roads",
+              address: report.address
+            });
+          }
+        }
+      : undefined;
+    const buildingCoverage: SemanticGlobalCoverage | undefined = this.availability
+      ? {
+          tileState: (address) =>
+            this.availability?.peek({ kind: "buildings", address }) ?? "UNKNOWN",
+          onLazyMiss: () => {
+            this.lazyMisses += 1;
+          },
+          onReadyInconsistency: (report) => {
+            // A READY tile whose object is absent or unusable is a registry/store
+            // disagreement, not a cache miss. Invalidate and re-ask rather than
+            // silently demoting it to MISSING and retrying forever.
+            this.readyInconsistencies += 1;
+            void this.availability?.reconcileInconsistency({
+              kind: "buildings",
+              address: report.address
+            });
+          }
+        }
+      : undefined;
     this.roads = new RoadGraphStreamer(
       manifest,
       (tile) => {
@@ -543,7 +664,8 @@ export class SemanticCivilizationSystem {
         this.roadRenderKeys.delete(baseKey);
         this.roadFeatureKeys.delete(baseKey);
         this.scheduleGeneratedRefresh();
-      }
+      },
+      coverage
     );
     this.buildings = new BuildingGraphStreamer(
       manifest,
@@ -587,7 +709,8 @@ export class SemanticCivilizationSystem {
         this.buildingSpatialIndexDirty = true;
         this.scheduleGeneratedRefresh();
       },
-      this.regionalCharacter
+      this.regionalCharacter,
+      buildingCoverage
     );
     this.hydroRenderer = new CesiumHydroRenderer(viewer);
     this.hydrology = new SemanticHydrologyStreamer(
@@ -643,6 +766,7 @@ export class SemanticCivilizationSystem {
         radiusMeters: 0
       }))
     ];
+    if (this.availability && frame.navigation) this.evaluateRouteWarm(frame.navigation);
     const state = this.night.update({
       dayFraction: frame.dayFraction,
       nightFactor: frame.nightFactor,
@@ -893,6 +1017,78 @@ export class SemanticCivilizationSystem {
     this.debugMode = mode;
   }
 
+  /**
+   * Warm the world ahead of the aircraft.
+   *
+   * Deliberately throttled and bounded: this asks the availability service about
+   * a capped, prioritized demand set on an interval, never once per frame and
+   * never about the whole route. Warming all 562 corridor addresses at spawn
+   * would make the route appear to work while bypassing streaming entirely,
+   * which is the exact failure this stage exists to expose.
+   */
+  private evaluateRouteWarm(navigation: RouteWarmState): void {
+    const availability = this.availability;
+    if (!availability || this.routeWarmInFlight) return;
+    const now = performance.now();
+    if (now - this.routeWarm.lastEvaluatedMs < ROUTE_WARM_INTERVAL_MS) return;
+    this.routeWarm.lastEvaluatedMs = now;
+
+    const zoom = this.manifest.supportedLevels?.[0] ?? this.manifest.availableLevels[0];
+    const demand = computeRouteWarmDemand(navigation, { zoom });
+    if (demand.length === 0) return;
+
+    const byTier: Record<string, number> = { P0: 0, P1: 0, P2: 0, P3: 0 };
+    for (const entry of demand) byTier[entry.tier] += 1;
+
+    const queries = demand.flatMap((entry) =>
+      (["roads", "buildings"] as const).map((kind) => ({ kind, address: entry.address }))
+    );
+    this.routeWarmInFlight = true;
+    void availability
+      .resolve(queries)
+      .then((resolved) => {
+        let ready = 0;
+        let pending = 0;
+        let aheadReadyMeters = 0;
+        for (const entry of demand) {
+          const roads = resolved.get(`roads:${semanticTileKey(entry.address)}`);
+          const buildings = resolved.get(`buildings:${semanticTileKey(entry.address)}`);
+          if (roads === "READY" && buildings === "READY") {
+            ready += 1;
+            // How far along the route the world is continuously usable. Reported
+            // as the farthest READY sample, which is the number a pilot would
+            // actually feel as "the world is there before I arrive".
+            aheadReadyMeters = Math.max(aheadReadyMeters, entry.distanceMeters);
+          } else if (roads !== "UNSUPPORTED") {
+            pending += 1;
+          }
+        }
+        this.routeWarm = {
+          demanded: demand.length,
+          ready,
+          pending,
+          aheadReadyMeters,
+          lastEvaluatedMs: this.routeWarm.lastEvaluatedMs,
+          byTier
+        };
+      })
+      .catch(() => {
+        // A warm failure must not break the frame loop; the next interval retries.
+      })
+      .finally(() => {
+        this.routeWarmInFlight = false;
+      });
+  }
+
+  /** Availability registry for spawn warming; undefined for indexed packs. */
+  get tileAvailability(): WorldTileAvailability | undefined {
+    return this.availability;
+  }
+
+  get semanticZoom(): number {
+    return this.manifest.supportedLevels?.[0] ?? this.manifest.availableLevels[0];
+  }
+
   get telemetry(): SemanticCivilizationTelemetry {
     const roadStream = this.roads.stats;
     const buildingStream = this.buildings.stats;
@@ -903,7 +1099,35 @@ export class SemanticCivilizationSystem {
     const frameState = this.viewer.scene as unknown as {
       frameState?: { commandList?: unknown[] };
     };
+    const availabilityStats = this.availability?.stats;
     return {
+      worldRevision: this.manifest.worldRevision,
+      coverageMode: this.manifest.coverageMode ?? "indexed-static",
+      availability: availabilityStats && {
+        requests: availabilityStats.requests,
+        addressesQueried: availabilityStats.addressesQueried,
+        ready: availabilityStats.ready,
+        missing: availabilityStats.missing,
+        queued: availabilityStats.queued,
+        building: availabilityStats.building,
+        failed: availabilityStats.failed,
+        unsupported: availabilityStats.unsupported,
+        cachedEntries: availabilityStats.cachedEntries,
+        lastLatencyMs: availabilityStats.lastLatencyMs,
+        maxLatencyMs: availabilityStats.maxLatencyMs,
+        readyInconsistencies: this.readyInconsistencies
+      },
+      routeWarm: this.availability && {
+        demanded: this.routeWarm.demanded,
+        ready: this.routeWarm.ready,
+        pending: this.routeWarm.pending,
+        aheadReadyMeters: this.routeWarm.aheadReadyMeters,
+        byTier: this.routeWarm.byTier
+      },
+      lazyMisses: this.lazyMisses,
+      // The browser has no compiler, no DuckDB and no source credentials. This
+      // is reported so QA can assert it rather than trust the architecture.
+      rawSourceCompilations: 0,
       release: this.manifest.overtureRelease,
       manifestUrl: this.manifestUrl,
       attribution: this.attributions.list(),

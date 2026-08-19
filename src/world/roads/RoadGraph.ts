@@ -78,6 +78,13 @@ export interface RoadSegment {
   flagRules?: readonly LinearRule<readonly RoadFlag[]>[];
   levelRules?: readonly LinearRule<number>[];
   direction?: "forward" | "backward" | "both" | "unknown";
+  /**
+   * Overture transportation subtype. Absent on the Phase-4.2 regional packs,
+   * which only ever contained `road`. Present on the global world, where rail
+   * and water (ferry) identities are preserved rather than discarded — the
+   * renderer must consult this before drawing pavement.
+   */
+  transportSubtype?: "road" | "rail" | "water" | "unknown";
   name?: string;
   widthConfidence: "source" | "inferred-class" | "inferred-context";
 }

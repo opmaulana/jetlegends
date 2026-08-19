@@ -1,6 +1,8 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { viteStaticCopy } from "vite-plugin-static-copy";
+// @ts-expect-error -- plain ESM tooling module, shared with the CLI materializer.
+import { devWorldServicePlugin } from "./scripts/world/dev-world-service.mjs";
 
 export default defineConfig({
   plugins: [
@@ -10,7 +12,10 @@ export default defineConfig({
         src: `node_modules/cesium/Build/Cesium/${directory}`,
         dest: "cesium"
       }))
-    })
+    }),
+    // Serves the Phase-4.5 global-addressable world from the gitignored runtime
+    // cache. Development only: production points the same contract at a CDN.
+    devWorldServicePlugin()
   ],
   server: {
     host: "127.0.0.1",

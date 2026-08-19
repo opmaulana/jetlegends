@@ -86,6 +86,21 @@ export const SEED_AIRPORTS: RealAirportSite[] = [
     blendRadiusMeters: 4000
   },
   {
+    id: "ehrd",
+    icao: "EHRD",
+    iata: "RTM",
+    name: "Rotterdam The Hague Airport",
+    geodetic: { latitude: 51.9569, longitude: 4.4372, altitude: -4 },
+    headingRad: (57 * Math.PI) / 180,
+    runwayLengthMeters: 2200,
+    runwayWidthMeters: 45,
+    runwayName: "06",
+    ilsFrequencyMHz: 110.3,
+    glideslopeAngleDeg: 3.0,
+    flatRadiusMeters: 1600,
+    blendRadiusMeters: 3200
+  },
+  {
     id: "lfpg",
     icao: "LFPG",
     iata: "CDG",
