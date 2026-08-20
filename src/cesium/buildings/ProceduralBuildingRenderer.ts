@@ -25,6 +25,7 @@ import {
   obstructionLightIntensity,
   type BuildingObstructionProfile
 } from "../../world/buildings/BuildingObstructionLighting";
+import { selectTallest } from "../../world/buildings/BuildingHeightRanking";
 import type { NightLightingState } from "../../world/night";
 
 interface RenderedBuildingTile {
@@ -178,9 +179,6 @@ export class ProceduralBuildingRenderer {
           premiumMatched: premiumMatch?.(building) ?? false
         }) === "procedural"
     );
-    const rank = (left: SemanticBuilding, right: SemanticBuilding) =>
-      inferBuildingDimensions(right).heightMeters - inferBuildingDimensions(left).heightMeters ||
-      left.id.localeCompare(right.id);
     const otherMassing = [...this.tiles.entries()].reduce(
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.massingCount),
       0
@@ -198,12 +196,17 @@ export class ProceduralBuildingRenderer {
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.fullVertexCost),
       0
     );
-    const massingIdentities = [...identities]
-      .sort(rank)
-      .slice(0, Math.max(0, this.maximumMassingInstances - otherMassing));
-    const candidates = [...eligibleCandidates]
-      .sort(rank)
-      .slice(0, Math.max(0, this.maximumStructuralBuildings - otherStructural));
+    // Identical tallest-first selection, but each identity's invariant height is
+    // resolved once instead of twice per comparison. Frozen by
+    // tests/unit/buildingSelectionGolden.test.ts.
+    const massingIdentities = selectTallest(
+      identities,
+      this.maximumMassingInstances - otherMassing
+    );
+    const candidates = selectTallest(
+      eligibleCandidates,
+      this.maximumStructuralBuildings - otherStructural
+    );
     const massingSignature = candidateSignatureFor(massingIdentities);
     const candidateSignature = `${massingSignature}:${candidateSignatureFor(candidates)}`;
     const previous = this.tiles.get(key);
