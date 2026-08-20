@@ -89,12 +89,80 @@ function orientation(a: LocalPoint, b: LocalPoint, c: LocalPoint): number {
   return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-function segmentsIntersect(a: LocalPoint, b: LocalPoint, c: LocalPoint, d: LocalPoint): boolean {
-  const abC = orientation(a, b, c);
-  const abD = orientation(a, b, d);
-  const cdA = orientation(c, d, a);
-  const cdB = orientation(c, d, b);
-  return abC * abD <= 0 && cdA * cdB <= 0;
+interface FootprintBounds {
+  minLatitude: number;
+  maxLatitude: number;
+  minLongitude: number;
+  maxLongitude: number;
+}
+
+function boundsOf(points: readonly GeoPoint[]): FootprintBounds {
+  let minLatitude = Infinity;
+  let maxLatitude = -Infinity;
+  let minLongitude = Infinity;
+  let maxLongitude = -Infinity;
+  for (const point of points) {
+    if (point.latitude < minLatitude) minLatitude = point.latitude;
+    if (point.latitude > maxLatitude) maxLatitude = point.latitude;
+    if (point.longitude < minLongitude) minLongitude = point.longitude;
+    if (point.longitude > maxLongitude) maxLongitude = point.longitude;
+  }
+  return { minLatitude, maxLatitude, minLongitude, maxLongitude };
+}
+
+function boundsIntersect(left: FootprintBounds, right: FootprintBounds): boolean {
+  return (
+    left.minLatitude <= right.maxLatitude &&
+    left.maxLatitude >= right.minLatitude &&
+    left.minLongitude <= right.maxLongitude &&
+    left.maxLongitude >= right.minLongitude
+  );
+}
+
+/** Local coordinates are metres, so this is a sub-micrometre tolerance. */
+const ORIENTATION_EPSILON = 1e-9;
+
+function orientationSign(a: LocalPoint, b: LocalPoint, c: LocalPoint): number {
+  const value = orientation(a, b, c);
+  if (Math.abs(value) <= ORIENTATION_EPSILON) return 0;
+  return value > 0 ? 1 : -1;
+}
+
+/** Whether a collinear point lies within the finite extent of `a`-`b`. */
+function onSegment(a: LocalPoint, point: LocalPoint, b: LocalPoint): boolean {
+  return (
+    point.x >= Math.min(a.x, b.x) - ORIENTATION_EPSILON &&
+    point.x <= Math.max(a.x, b.x) + ORIENTATION_EPSILON &&
+    point.y >= Math.min(a.y, b.y) - ORIENTATION_EPSILON &&
+    point.y <= Math.max(a.y, b.y) + ORIENTATION_EPSILON
+  );
+}
+
+/**
+ * Robust finite-segment intersection.
+ *
+ * The previous form tested `orientation products <= 0`, which reports true for
+ * collinear *disjoint* segments because all four orientations are zero: with
+ * A-B at (0,0)-(10,0) and C-D at (20,0)-(30,0) it claimed an intersection.
+ * Collinearity is now only an intersection when a point actually lies within
+ * the finite extent of the other segment.
+ */
+export function segmentsIntersect(
+  a: LocalPoint,
+  b: LocalPoint,
+  c: LocalPoint,
+  d: LocalPoint
+): boolean {
+  const o1 = orientationSign(a, b, c);
+  const o2 = orientationSign(a, b, d);
+  const o3 = orientationSign(c, d, a);
+  const o4 = orientationSign(c, d, b);
+  if (o1 !== 0 && o2 !== 0 && o3 !== 0 && o4 !== 0 && o1 !== o2 && o3 !== o4) return true;
+  if (o1 === 0 && onSegment(a, c, b)) return true;
+  if (o2 === 0 && onSegment(a, d, b)) return true;
+  if (o3 === 0 && onSegment(c, a, d)) return true;
+  if (o4 === 0 && onSegment(c, b, d)) return true;
+  return false;
 }
 
 function segmentDistance(a: LocalPoint, b: LocalPoint, c: LocalPoint, d: LocalPoint): number {
@@ -172,23 +240,31 @@ export function footprintClearsRoadGraph(
   return true;
 }
 
-function pointInPolygon(point: LocalPoint, polygon: readonly LocalPoint[]): boolean {
+export function pointInPolygon(point: LocalPoint, polygon: readonly LocalPoint[]): boolean {
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
     const a = polygon[i];
     const b = polygon[j];
-    if (
-      a.y > point.y !== b.y > point.y &&
-      point.x < ((b.x - a.x) * (point.y - a.y)) / Math.max(1e-12, b.y - a.y) + a.x
-    ) {
-      inside = !inside;
+    // The crossing guard already excludes a horizontal edge, so the
+    // denominator is non-zero. Clamping it with Math.max replaced any negative
+    // denominator with +1e-12, destroying the sign on descending edges.
+    if (a.y > point.y !== b.y > point.y) {
+      const crossingX = ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x;
+      if (point.x < crossingX) inside = !inside;
     }
   }
   return inside;
 }
 
-function polygonsOverlap(left: readonly GeoPoint[], right: readonly GeoPoint[]): boolean {
+export function polygonsOverlap(
+  left: readonly GeoPoint[],
+  right: readonly GeoPoint[]
+): boolean {
   if (left.length < 4 || right.length < 4) return false;
+  // toLocal is a positive affine axis scaling about a shared origin, so
+  // disjoint geographic bounds imply disjoint projected polygons. Exact for
+  // the non-antimeridian-spanning footprints the semantic tiles supply.
+  if (!boundsIntersect(boundsOf(left), boundsOf(right))) return false;
   const origin = left[0];
   const a = left.map((point) => toLocal(point, origin));
   const b = right.map((point) => toLocal(point, origin));
