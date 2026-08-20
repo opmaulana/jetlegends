@@ -25,7 +25,10 @@ import {
   obstructionLightIntensity,
   type BuildingObstructionProfile
 } from "../../world/buildings/BuildingObstructionLighting";
-import { selectTallest } from "../../world/buildings/BuildingHeightRanking";
+import {
+  rankBuildingsByHeight,
+  selectEligiblePrefix
+} from "../../world/buildings/BuildingHeightRanking";
 import type { NightLightingState } from "../../world/night";
 
 interface RenderedBuildingTile {
@@ -144,6 +147,11 @@ export class ProceduralBuildingRenderer {
   private simpleVisible = true;
   private irregularVisible = true;
   private obstructionDetailRadius = 70_000;
+  /** Immutable per-tile admission data, keyed by the tile object revision. */
+  private readonly admissionCache = new WeakMap<
+    BuildingGraphTile,
+    { identities: SemanticBuilding[]; ranked: SemanticBuilding[] }
+  >();
   private maximumMassingInstances = 40_000;
   private maximumStructuralBuildings = 4_000;
   private maximumFullBuildings = 1_000;
@@ -159,26 +167,31 @@ export class ProceduralBuildingRenderer {
     osmTilesetHealthy: boolean,
     premiumMatch?: (building: SemanticBuilding) => boolean
   ): void {
-    const parts = new Map<string, SemanticBuildingPart[]>();
-    for (const part of tile.parts) {
-      const collection = parts.get(part.buildingId) ?? [];
-      collection.push(part);
-      parts.set(part.buildingId, collection);
+    // The semantic tile object is replaced whenever its contents change, so its
+    // reference is an exact revision key. Camera, time, quality and premium
+    // health never replace it, so none of them invalidate this cache; a WeakMap
+    // also releases the entry when the tile leaves semantic residency.
+    let admissionData = this.admissionCache.get(tile);
+    if (!admissionData) {
+      const parts = new Map<string, SemanticBuildingPart[]>();
+      for (const part of tile.parts) {
+        const collection = parts.get(part.buildingId) ?? [];
+        collection.push(part);
+        parts.set(part.buildingId, collection);
+      }
+      const expanded = tile.buildings.flatMap((building) => {
+        const buildingParts = building.parts ?? parts.get(building.id) ?? [];
+        return buildingParts.length > 0
+          ? buildingParts.map((part) => partAsBuilding(part, building))
+          : [building];
+      });
+      // One canonical order serves both selections; they share a comparator.
+      admissionData = { identities: expanded, ranked: rankBuildingsByHeight(expanded) };
+      this.admissionCache.set(tile, admissionData);
     }
-    const identities = tile.buildings.flatMap((building) => {
-      const buildingParts = building.parts ?? parts.get(building.id) ?? [];
-      return buildingParts.length > 0
-        ? buildingParts.map((part) => partAsBuilding(part, building))
-        : [building];
-    });
-    const eligibleCandidates = identities.filter(
-      (building) =>
-        representationForBuilding(building, {
-          osmTilesetHealthy,
-          proceduralEnabled: true,
-          premiumMatched: premiumMatch?.(building) ?? false
-        }) === "procedural"
-    );
+    const identities = admissionData.identities;
+    const ranked = admissionData.ranked;
+
     const otherMassing = [...this.tiles.entries()].reduce(
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.massingCount),
       0
@@ -196,17 +209,26 @@ export class ProceduralBuildingRenderer {
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.fullVertexCost),
       0
     );
-    // Identical tallest-first selection, but each identity's invariant height is
-    // resolved once instead of twice per comparison. Frozen by
-    // tests/unit/buildingSelectionGolden.test.ts.
-    const massingIdentities = selectTallest(
-      identities,
-      this.maximumMassingInstances - otherMassing
-    );
-    const candidates = selectTallest(
-      eligibleCandidates,
-      this.maximumStructuralBuildings - otherStructural
-    );
+
+    const remainingMassing = Math.max(0, this.maximumMassingInstances - otherMassing);
+    const massingIdentities = remainingMassing === 0 ? [] : ranked.slice(0, remainingMassing);
+
+    // Eligibility stays live: premium coverage has no revision to key a cache
+    // on. Walking the shared order and stopping at the cap is exactly what
+    // filter -> sort -> slice produced, without the second sort or the full
+    // eligibility sweep. Frozen by tests/unit/buildingSelectionGolden.test.ts.
+    const remainingStructural = Math.max(0, this.maximumStructuralBuildings - otherStructural);
+    const candidates =
+      this.massingOnly || remainingStructural === 0
+        ? []
+        : selectEligiblePrefix(ranked, remainingStructural, (building) =>
+            representationForBuilding(building, {
+              osmTilesetHealthy,
+              proceduralEnabled: true,
+              premiumMatched: premiumMatch?.(building) ?? false
+            }) === "procedural"
+          ).selected;
+
     const massingSignature = candidateSignatureFor(massingIdentities);
     const candidateSignature = `${massingSignature}:${candidateSignatureFor(candidates)}`;
     const previous = this.tiles.get(key);

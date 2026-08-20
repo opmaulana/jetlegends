@@ -282,6 +282,32 @@ export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
   return batches;
 }
 
+/**
+ * Split results memoized on the source feature.
+ *
+ * The admission queue and the periodic representation scan both split the same
+ * resident features. Returning the same job objects for an unchanged source
+ * keeps their `feature` identity stable, which is what lets the renderer treat
+ * that identity as a content revision key. A replaced feature is a new object
+ * and so re-splits; entries release with their source.
+ */
+const splitAdmissionCache = new WeakMap<
+  BuildingGraphTile,
+  Array<{ baseKey: string; key: string; feature: BuildingGraphTile }>
+>();
+
+export function splitBuildingAdmissionsCached(
+  baseKey: string,
+  feature: BuildingGraphTile,
+  featureIndex: number
+): Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> {
+  const cached = splitAdmissionCache.get(feature);
+  if (cached && cached[0]?.baseKey === baseKey) return cached;
+  const jobs = splitBuildingAdmissions(baseKey, feature, featureIndex);
+  splitAdmissionCache.set(feature, jobs);
+  return jobs;
+}
+
 export function splitBuildingAdmissions(
   baseKey: string,
   feature: BuildingGraphTile,
@@ -837,7 +863,7 @@ export class SemanticCivilizationSystem {
         const baseKey = semanticTileKey(tile.address);
         for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
           this.representationQueue.push(
-            ...splitBuildingAdmissions(baseKey, tile.features[featureIndex], featureIndex)
+            ...splitBuildingAdmissionsCached(baseKey, tile.features[featureIndex], featureIndex)
           );
         }
       }
