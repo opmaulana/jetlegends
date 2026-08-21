@@ -68,6 +68,7 @@ function createOsmNightShader(): CustomShader {
 /** Shared dynamic night state layered onto the loaded premium OSM geometry. */
 export class OsmBuildingsNightShader {
   private readonly shader: CustomShader;
+  private enabled = true;
 
   constructor(private readonly tileset: Cesium3DTileset) {
     this.shader = createOsmNightShader();
@@ -75,10 +76,18 @@ export class OsmBuildingsNightShader {
   }
 
   get active(): boolean {
-    return true;
+    return this.enabled;
+  }
+
+  /** Fixed-config benchmark control; never called by gameplay settings. */
+  setEnabled(enabled: boolean): void {
+    if (enabled === this.enabled) return;
+    this.enabled = enabled;
+    this.tileset.customShader = enabled ? this.shader : undefined;
   }
 
   update(state: NightLightingState): void {
+    if (!this.enabled) return;
     this.shader.setUniform("u_nightFactor", state.nightFactor);
     this.shader.setUniform("u_localTimeHours", state.localTimeHours);
     this.shader.setUniform("u_proxyWeight", state.buildingProxyWeight);

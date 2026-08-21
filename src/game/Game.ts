@@ -100,6 +100,10 @@ import {
   type PerformanceCpuStage
 } from "./PerformanceBenchmark";
 import type { FrameGovernorDebugOverride, FrameRateTarget } from "./AdaptiveQuality";
+import {
+  getWorldPerfIsolationAtBoot,
+  type WorldPerfBenchmarkConfig
+} from "./WorldPerfBenchmarkConfig";
 import { SceneManager } from "./SceneManager";
 import { HangarPresentation } from "./HangarPresentation";
 import {
@@ -166,6 +170,35 @@ const CESIUM_BOOT_TIMEOUT_MS = 5_000;
 const TERRAIN_BOOT_TIMEOUT_MS = 2_500;
 const AIRPORT_SURVEY_TIMEOUT_MS = 1_800;
 const AIRPORT_DRAWABLE_TIMEOUT_MS = 3_000;
+
+/**
+ * DEV-only certification corridor. The bends are intentional: a single EGLL →
+ * Channel geodesic misses both central/east London and the dense Thames
+ * transition that prompted this benchmark.
+ */
+const PERFORMANCE_FLIGHT_ROUTES = {
+  "egll-channel": [
+    { latitude: 51.4775, longitude: -0.4614 },
+    { latitude: 51.5074, longitude: -0.1278 },
+    { latitude: 51.507, longitude: 0.1 },
+    { latitude: 51.455, longitude: 0.62 },
+    { latitude: 51.23, longitude: 1.08 },
+    { latitude: 51.08, longitude: 1.43 },
+    { latitude: 50.91, longitude: 1.62 }
+  ]
+} as const;
+
+type PerformanceFlightRoute = keyof typeof PERFORMANCE_FLIGHT_ROUTES;
+
+interface DebugPerformanceFlight {
+  route: PerformanceFlightRoute;
+  points: MapPoint[];
+  cumulativeMeters: number[];
+  totalMeters: number;
+  distanceMeters: number;
+  speedMetersPerSecond: number;
+  altitudeMeters: number;
+}
 
 const wait = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => window.setTimeout(resolve, milliseconds));
@@ -304,6 +337,8 @@ export class Game {
   private frameCpuEmaMs = 0;
   private cesiumCpuEmaMs = 0;
   private threeCpuEmaMs = 0;
+  private benchmarkVisibilityListener?: () => void;
+
   private benchmarkCapture?: {
     benchmark: string;
     quality: GameSettings["quality"];
@@ -314,6 +349,22 @@ export class Game {
     civilizationSnapshot?: SemanticCivilizationTelemetry;
     civilizationSnapshotCaptured: boolean;
     settledQueueSeconds: number;
+    requireSettledQueues: boolean;
+    completeAtRouteEnd: boolean;
+    resolvedConfig?: WorldPerfBenchmarkConfig;
+    /** Cumulative counters at the exact warmup/sample boundary. */
+    churnBaseline: Record<string, number>;
+    /** Route stays at its exact requested start until warmup has completed. */
+    routeReleased: boolean;
+    /**
+     * A completed callback whose display interval is supplied by the next rAF.
+     * The first callback after arming and the last callback after completion are
+     * deliberately unmatched and therefore never enter the sample.
+     */
+    pendingFrame?: {
+      frame: PerformanceBenchmarkFrame;
+      routeComplete: boolean;
+    };
   };
   private readonly origin = new FloatingOrigin();
   private readonly navSystem = new NavigationSystem();
@@ -452,6 +503,19 @@ export class Game {
   /** Development visual-capture mode: stream/render without integrating flight. */
   private debugFrozen = false;
   private debugAfterburnerPreview = false;
+  private readonly worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
+  /** Deterministic pose driver used only by config-driven DEV certification. */
+  private debugPerformanceFlight?: DebugPerformanceFlight;
+  /** Drops the first rAF interval after a hidden-page pause. */
+  private benchmarkVisibilityInterrupted = document.visibilityState !== "visible";
+
+  private readonly onBenchmarkVisibilityChange = (): void => {
+    if (document.visibilityState === "visible") return;
+    this.benchmarkVisibilityInterrupted = true;
+    // The next rAF interval straddles hidden time and cannot be attributed to
+    // the completed callback. Keep the callback boundary honest by dropping it.
+    if (this.benchmarkCapture) this.benchmarkCapture.pendingFrame = undefined;
+  };
 
   private settings: GameSettings;
   private unsubscribe: (() => void) | null = null;
@@ -576,6 +640,10 @@ export class Game {
   });
   private readonly rebaseRotation = new THREE.Quaternion();
   private readonly rebasePoint = new THREE.Vector3();
+  private readonly performanceFlightAhead = new THREE.Vector3();
+  private readonly performanceFlightForward = new THREE.Vector3();
+  private readonly performanceFlightOrientation = new THREE.Quaternion();
+  private readonly performanceFlightOrientationDelta = new THREE.Quaternion();
   private readonly cesiumForward = new THREE.Vector3();
   private readonly cesiumUp = new THREE.Vector3();
   private readonly cesiumPose: RenderLocalCameraState = {
@@ -744,6 +812,7 @@ export class Game {
         this.launchPreparation = null;
       } else if (next.phase === "menu" && previous.phase === "flying") {
         this.input.releasePointer();
+        this.audio.enterMenu();
         this.launchPreparing = false;
         this.launchPreparation = null;
         this.hangar.setActive(true);
@@ -790,6 +859,7 @@ export class Game {
     window.addEventListener("jla-civilization-debug", this.onCivilizationDebug as EventListener);
     window.addEventListener("jla-benchmark-start", this.onBenchmarkStart as EventListener);
     window.addEventListener("jla-governor-debug", this.onGovernorDebug as EventListener);
+    document.addEventListener("visibilitychange", this.onBenchmarkVisibilityChange);
     this.onResize();
 
     const bootReady = this.boot(cesiumHost);
@@ -828,12 +898,19 @@ export class Game {
         false
       );
       if (!cesiumSettled) {
-        this.acceptCesiumRuntime = false;
+        // The timeout bounds how long boot *waits*, not whether the globe is
+        // allowed to exist. Rejecting the runtime here stranded the session in
+        // the procedural world: the in-flight initCesium kept running, then
+        // destroyed its own viewer on arrival because acceptCesiumRuntime had
+        // been cleared, and only a manual world-source switch (which sets the
+        // flag back to true) could recover it. A cold viewer routinely needs
+        // longer than this budget, so adopt it whenever it lands; the
+        // generation check still discards genuinely superseded attempts.
         useGameStore.getState().setWorldSourceStatus({
           requested: this.settings.worldSource,
           active: "cesium-standard",
-          state: "fallback",
-          detail: "Online world timed out · procedural flight world is ready"
+          state: "loading",
+          detail: "Online world still preparing · procedural flight world is ready"
         });
       }
     }
@@ -864,7 +941,6 @@ export class Game {
       this.beginZenFlight(liveState.zenCommand.target);
     }
   }
-
 
   /**
    * Bounded semantic near-field warm for the point the aircraft actually spawns
@@ -1043,6 +1119,7 @@ export class Game {
     window.removeEventListener("jla-civilization-debug", this.onCivilizationDebug as EventListener);
     window.removeEventListener("jla-benchmark-start", this.onBenchmarkStart as EventListener);
     window.removeEventListener("jla-governor-debug", this.onGovernorDebug as EventListener);
+    document.removeEventListener("visibilitychange", this.onBenchmarkVisibilityChange);
     this.input.dispose();
     this.audio.dispose();
     this.pipeline.dispose();
@@ -1998,6 +2075,9 @@ export class Game {
       target?: FrameRateTarget;
       warmupSeconds?: number;
       durationSeconds?: number;
+      requireSettledQueues?: boolean;
+      completeAtRouteEnd?: boolean;
+      resolvedConfig?: WorldPerfBenchmarkConfig;
     }>
   ): void => {
     this.startPerformanceBenchmark(event.detail);
@@ -2008,20 +2088,79 @@ export class Game {
     target?: FrameRateTarget;
     warmupSeconds?: number;
     durationSeconds?: number;
+    requireSettledQueues?: boolean;
+    completeAtRouteEnd?: boolean;
+    resolvedConfig?: WorldPerfBenchmarkConfig;
   }): void {
     if (!import.meta.env.DEV) return;
+    // A timed capture is advanced by rendered-frame deltas. A hidden document
+    // suspends rAF, so the run would never terminate and any numbers it did
+    // produce would not describe real rendering. Refuse instead of hanging.
+    if (typeof document !== "undefined" && document.hidden) {
+      this.abortBenchmarkCapture(
+        detail.benchmark,
+        "Benchmark requires a visible, rendering document; the page is hidden so frame capture is suspended.",
+        detail.resolvedConfig
+      );
+      return;
+    }
+    // A world-performance run exists to attribute cost across the Cesium
+    // civilization stack. Without that globe the scene is the procedural
+    // fallback, whose numbers describe an empty world and would be recorded
+    // under a label claiming otherwise.
+    if (detail.resolvedConfig && !this.cesium) {
+      this.abortBenchmarkCapture(
+        detail.benchmark,
+        "Cesium globe is not active (procedural fallback world). World-performance numbers would not describe the world under test.",
+        detail.resolvedConfig
+      );
+      return;
+    }
     const target = detail.target ?? this.settings.frameRateTarget ?? "auto";
+    const completeAtRouteEnd = detail.completeAtRouteEnd ?? false;
+    const requestedSampleSeconds = Math.max(0.25, detail.durationSeconds ?? 10);
+    const route = this.debugPerformanceFlightTelemetry;
+    const routeWatchdogSeconds =
+      completeAtRouteEnd && route
+        ? Math.max(
+            requestedSampleSeconds,
+            ((route.totalMeters - route.distanceMeters) / route.speedMetersPerSecond) * 1.5 + 60
+          )
+        : requestedSampleSeconds;
     useGameStore.getState().updateSettings({ frameRateTarget: target });
+    // Updating the target runs the settings subscriber, which restores the
+    // persisted day-cycle flag. Re-pin benchmark time after that synchronous
+    // update so a labelled DAY/NIGHT run cannot drift during capture.
+    if (detail.resolvedConfig) this.setDebugTime(detail.resolvedConfig.timeOfDay);
     this.benchmarkCapture = {
       benchmark: detail.benchmark,
       quality: this.settings.quality,
       target,
       warmupSecondsRemaining: Math.max(0, detail.warmupSeconds ?? 3),
-      sampleSecondsRemaining: Math.max(0.25, detail.durationSeconds ?? 10),
+      // In route-completion mode this is a watchdog, not the nominal sample
+      // duration. A normal completion is owned exclusively by the route end.
+      sampleSecondsRemaining: routeWatchdogSeconds,
       frames: [],
       civilizationSnapshotCaptured: false,
-      settledQueueSeconds: 0
+      settledQueueSeconds: 0,
+      requireSettledQueues: detail.requireSettledQueues ?? true,
+      completeAtRouteEnd,
+      ...(detail.resolvedConfig ? { resolvedConfig: { ...detail.resolvedConfig } } : {}),
+      churnBaseline: { ...this.benchmarkWorldAttribution().churnCounters },
+      routeReleased: false
     };
+    // Losing visibility mid-capture starves the frame loop and contaminates
+    // any partial sample, so the run is abandoned rather than reported.
+    this.benchmarkVisibilityListener = (): void => {
+      if (!document.hidden || !this.benchmarkCapture) return;
+      const active = this.benchmarkCapture;
+      this.abortBenchmarkCapture(
+        active.benchmark,
+        "Document was hidden during capture; the frame loop stalled and the sample was discarded.",
+        active.resolvedConfig
+      );
+    };
+    document.addEventListener("visibilitychange", this.benchmarkVisibilityListener);
     let status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
     if (!status) {
       status = document.createElement("pre");
@@ -2034,6 +2173,8 @@ export class Game {
       benchmark: detail.benchmark,
       warmupSeconds: this.benchmarkCapture.warmupSecondsRemaining,
       sampleSeconds: this.benchmarkCapture.sampleSecondsRemaining,
+      completionMode: completeAtRouteEnd ? "route-end" : "duration",
+      worldPerfBenchmarkConfig: this.benchmarkCapture.resolvedConfig ?? null,
       capturedFrames: 0
     });
   }
@@ -2050,46 +2191,399 @@ export class Game {
     }
   }
 
-  private captureBenchmarkFrame(
-    frameMs: number,
+  /**
+   * Flatten only cumulative O(1) lifecycle values. Current populations stay
+   * separate because they may legitimately fall and must not be interpreted as
+   * reset monotonic counters by the churn recorder.
+   */
+  private benchmarkWorldAttribution(): {
+    churnCounters: Record<string, number>;
+    stages: Record<string, number>;
+    roadCurrent?: {
+      lampBillboards: number;
+      lampCollections: number;
+      farSurfacePrimitives: number;
+      nearSurfacePrimitives: number;
+      shoulderPrimitives: number;
+      markingPrimitives: number;
+      bridgeCollections: number;
+      glowPrimitives: number;
+      glowSegments: number;
+      glowVertices: number;
+      connectorJunctions: number;
+      trafficStreams: number;
+      trafficCollections: number;
+      trafficBillboards: number;
+    };
+    buildingCurrent?: {
+      activeTiles: number;
+      activeBuildings: number;
+      massing: { chunks: number; buildings: number };
+      structural: { chunks: number; buildings: number };
+      full: { chunks: number; buildings: number };
+    };
+  } {
+    const attribution = this.cesium?.performance.civilizationAttributionTelemetry;
+    const cesiumStreaming = this.cesium?.performance.cesiumStreamingTelemetry;
+    const churnCounters: Record<string, number> = {};
+    const stages: Record<string, number> = {};
+    const addPhase = (
+      prefix: string,
+      phase: { count: number; totalMs: number } | undefined
+    ): void => {
+      if (!phase) return;
+      churnCounters[`${prefix}.count`] = phase.count;
+      churnCounters[`${prefix}.totalMs`] = phase.totalMs;
+    };
+    const addNumbers = (prefix: string, values: Record<string, number> | undefined): void => {
+      for (const [key, value] of Object.entries(values ?? {})) {
+        if (Number.isFinite(value)) churnCounters[`${prefix}.${key}`] = value;
+      }
+    };
+
+    if (attribution) {
+      for (const [kind, stream] of [
+        ["road", attribution.roadStream],
+        ["building", attribution.buildingStream]
+      ] as const) {
+        addPhase(`semantic.${kind}.fetch`, stream.fetch);
+        addPhase(`semantic.${kind}.decode`, stream.decode);
+        addPhase(`semantic.${kind}.adapt`, stream.adapt);
+        addPhase(`semantic.${kind}.activation`, stream.activation);
+        addPhase(`semantic.${kind}.deactivation`, stream.deactivation);
+      }
+
+      const road = attribution.roadRenderer;
+      churnCounters["road.tileAdmissions"] = road.cumulative.tileAdmissions;
+      churnCounters["road.tileRemovals"] = road.cumulative.tileRemovals;
+      churnCounters["road.connectorAdmissions"] = road.cumulative.connectorAdmissions;
+      churnCounters["road.connectorRemovals"] = road.cumulative.connectorRemovals;
+      churnCounters["road.rebuilds"] = road.cumulative.rebuilds;
+      churnCounters["road.trafficSystemUpdates"] = road.cumulative.trafficSystemUpdates;
+      churnCounters["road.trafficVisualUpdates"] = road.cumulative.trafficVisualUpdates;
+      churnCounters["road.connectorReferencesTraversed"] =
+        road.cumulative.connectorReferencesTraversed;
+      addNumbers("road.built", road.cumulative.built);
+      addNumbers("road.removed", road.cumulative.removed);
+      addNumbers("road.traffic", road.cumulative.traffic);
+      churnCounters["road.timing.rebuildMs"] = road.timingTotals.rebuildMs;
+      churnCounters["road.timing.trafficVisualUpdateMs"] = road.timingTotals.trafficVisualUpdateMs;
+      churnCounters["road.timing.trafficSystemUpdateMs"] = road.timingTotals.trafficSystemUpdateMs;
+      churnCounters["road.timing.tileActivationMs"] = road.timingTotals.tileActivationMs;
+      churnCounters["road.timing.tileRemovalMs"] = road.timingTotals.tileRemovalMs;
+      churnCounters["road.timing.roadUpdateMs"] = road.timingTotals.roadUpdateMs;
+      addNumbers("road.timing.rebuild", road.timingTotals.rebuildPhases);
+      for (const [roadClass, built] of Object.entries(road.classes.built)) {
+        addNumbers(`road.class.${roadClass}.built`, built);
+      }
+      for (const [roadClass, removed] of Object.entries(road.classes.removed)) {
+        addNumbers(`road.class.${roadClass}.removed`, removed);
+      }
+
+      stages.roadAttributionUpdate = road.frame.roadUpdateMs;
+      stages.roadTrafficSystem = road.frame.trafficSystemUpdateMs;
+      stages.roadTrafficVisual = road.frame.trafficVisualUpdateMs;
+      stages.roadRebuild = road.frame.rebuildMs;
+      for (const [key, value] of Object.entries(road.frame.rebuildPhases)) {
+        stages[`roadRebuild.${key}`] = value;
+      }
+
+      const building = attribution.buildingRenderer;
+      churnCounters["building.renderer.admissionAttempts"] = building.admissionAttempts;
+      churnCounters["building.renderer.admissions"] = building.admissions;
+      churnCounters["building.renderer.removalAttempts"] = building.removalAttempts;
+      churnCounters["building.renderer.removals"] = building.removals;
+      churnCounters["building.renderer.admissionTotalMs"] = building.admission.totalMs;
+      churnCounters["building.renderer.removalTotalMs"] = building.removal.totalMs;
+      for (const [tier, changes] of Object.entries(building.tierChanges)) {
+        churnCounters[`building.${tier}.admissions`] = changes.admissions;
+        churnCounters[`building.${tier}.removals`] = changes.removals;
+      }
+      // Decision-pipeline decomposition. `identitiesConstructed` is the walked
+      // set and `identitiesClassified` the LOD-evaluated subset, so neither can
+      // be confused with total semantic residency.
+      for (const [phase, timing] of Object.entries(building.phases)) {
+        churnCounters[`building.phase.${phase}.totalMs`] = timing.totalMs;
+        churnCounters[`building.phase.${phase}.count`] = timing.count;
+        churnCounters[`building.phase.${phase}.maxMs`] = timing.maxMs;
+      }
+      churnCounters["building.identitiesConstructed"] = building.identitiesConstructed;
+      churnCounters["building.identitiesClassified"] = building.identitiesClassified;
+      churnCounters["building.ranking.sort1Input"] = building.rankingSort1Input;
+      churnCounters["building.ranking.sort1Retained"] = building.rankingSort1Retained;
+      churnCounters["building.ranking.sort2Input"] = building.rankingSort2Input;
+      churnCounters["building.ranking.sort2Retained"] = building.rankingSort2Retained;
+      churnCounters["building.cache.identityHits"] = building.identityCacheHits;
+      churnCounters["building.cache.identityMisses"] = building.identityCacheMisses;
+      churnCounters["building.cache.rankHits"] = building.rankCacheHits;
+      churnCounters["building.cache.rankMisses"] = building.rankCacheMisses;
+      churnCounters["building.cache.rankBuilds"] = building.rankBuilds;
+      churnCounters["building.structural.available"] = building.structuralAvailable;
+      churnCounters["building.structural.inspected"] = building.structuralInspected;
+      churnCounters["building.structural.representationCalls"] = building.representationCalls;
+      const generatedFill = this.cesium?.performance.generatedFillProfile;
+      if (generatedFill) {
+        for (const [name, value] of Object.entries(generatedFill)) {
+          churnCounters[`generated.${name}`] = value;
+        }
+      }
+
+      const chunks = attribution.buildingChunks;
+      churnCounters["building.chunk.loadRequests"] = chunks.loadRequests;
+      churnCounters["building.chunk.staleResults"] = chunks.staleResults;
+      churnCounters["building.chunk.unloads"] = chunks.unloads;
+      churnCounters["building.chunk.lruEvictions"] = chunks.lruEvictions;
+      for (const [tier, lifecycle] of Object.entries(chunks.tiers)) {
+        churnCounters[`building.chunk.${tier}.loads`] = lifecycle.loads;
+        churnCounters[`building.chunk.${tier}.unloads`] = lifecycle.unloads;
+      }
+      for (const [work, lifecycle] of [
+        ["worker", chunks.worker],
+        ["upload", chunks.upload],
+        ["uploadWait", chunks.uploadWait]
+      ] as const) {
+        churnCounters[`building.chunk.${work}.completions`] = lifecycle.completions;
+        churnCounters[`building.chunk.${work}.failures`] = lifecycle.failures;
+        churnCounters[`building.chunk.${work}.totalMs`] = lifecycle.totalMs;
+      }
+      churnCounters["building.chunk.unloadTotalMs"] = chunks.unload.totalMs;
+    }
+
+    if (cesiumStreaming) {
+      churnCounters["cesium.surface.queued"] = cesiumStreaming.surfaceTilesQueued;
+      churnCounters["cesium.surface.settled"] = cesiumStreaming.surfaceTilesSettled;
+      churnCounters["cesium.surface.progressEvents"] = cesiumStreaming.surfaceProgressEvents;
+      churnCounters["cesium.google.loaded"] = cesiumStreaming.googleTilesLoaded;
+      churnCounters["cesium.google.unloaded"] = cesiumStreaming.googleTilesUnloaded;
+      churnCounters["cesium.osm.loaded"] = cesiumStreaming.osmTilesLoaded;
+      churnCounters["cesium.osm.unloaded"] = cesiumStreaming.osmTilesUnloaded;
+    }
+
+    return {
+      churnCounters,
+      stages,
+      roadCurrent: attribution?.roadRenderer.current,
+      buildingCurrent: attribution?.buildingRenderer.current
+    };
+  }
+
+  /**
+   * Snapshot work performed by the callback that just completed. Its display
+   * interval is not known until the next rAF timestamp, so the record remains
+   * pending until `finalizePendingBenchmarkFrame` runs.
+   */
+  private queueBenchmarkFrame(
     cpuMs: number,
     cpuStages?: Partial<Record<PerformanceCpuStage, number>>,
     heapAtFrameStart: number | null = null
   ): void {
     const capture = this.benchmarkCapture;
     if (!capture) return;
-    // Query options are seconds, not target-frame counts. Using target frames
-    // made a requested five-second capture last 37.5 seconds at 8 FPS and made
-    // low-performing scenes disproportionately hard to compare. Cap a single
-    // delta so a background-tab pause cannot consume the whole interval.
-    const frameSeconds = Math.min(0.25, Math.max(0, frameMs / 1000));
+    const civilization = capture.civilizationSnapshot;
+    const civilizationQueue = this.cesium?.performance.civilizationQueueTelemetry;
+    const civilizationStages = this.cesium?.performance.civilizationFrameProfile;
+    const worldAttribution = this.benchmarkWorldAttribution();
+    const route = this.debugPerformanceFlightTelemetry;
+    const capturedCivilizationStages = {
+      ...(civilizationStages ?? {}),
+      ...worldAttribution.stages
+    };
+    const cesiumBudget = this.cesium?.performance.adaptiveRenderTelemetry;
+    const cesiumScene = this.cesium?.viewer.scene;
+    const liveCesiumCommands =
+      (
+        cesiumScene as unknown as {
+          frameState?: { commandList?: unknown[] };
+        }
+      )?.frameState?.commandList?.length ??
+      civilization?.cesiumCommands ??
+      0;
+    const liveCesiumPrimitives = cesiumScene
+      ? cesiumScene.primitives.length + cesiumScene.groundPrimitives.length
+      : (civilization?.cesiumPrimitives ?? 0);
+    const heapAtFrameEnd = this.currentJsHeapBytes();
+    capture.pendingFrame = {
+      routeComplete:
+        capture.completeAtRouteEnd &&
+        route !== undefined &&
+        route.distanceMeters >= route.totalMeters - 1,
+      frame: {
+        // Replaced with the following rAF interval when this pending record is finalized.
+        frameMs: 0,
+        frameIndex: capture.frames.length,
+        ...(route ? { routeDistanceMeters: route.distanceMeters, routeRegion: route.region } : {}),
+        churnCounters: worldAttribution.churnCounters,
+        cpuMs,
+        ...(cpuStages ? { cpuStages: { ...cpuStages } } : {}),
+        ...(Object.keys(capturedCivilizationStages).length > 0
+          ? { civilizationStages: capturedCivilizationStages }
+          : {}),
+        cesiumGpuMs: this.cesiumGpuTimer?.milliseconds ?? null,
+        threeGpuMs: this.threeGpuTimer?.milliseconds ?? null,
+        gpuMs: concurrentGpuPressureMs(
+          this.cesiumGpuTimer?.milliseconds,
+          this.threeGpuTimer?.milliseconds
+        ),
+        drawCalls: this.renderer.renderer.info.render.calls + liveCesiumCommands,
+        triangles:
+          this.renderer.renderer.info.render.triangles + (civilization?.cesiumTriangles ?? 0),
+        roadVertices: civilization?.roadRenderedVertices ?? 0,
+        roadTriangles: civilization?.roadTriangles ?? 0,
+        roadLightInstances:
+          worldAttribution.roadCurrent?.lampBillboards ?? civilization?.roadLightInstances ?? 0,
+        cesiumCommands: liveCesiumCommands,
+        cesiumPrimitives: liveCesiumPrimitives,
+        candidateLampFixtures: civilization?.candidateLampFixtures ?? 0,
+        selectedLampFixtures: civilization?.selectedLampFixtures ?? 0,
+        materializedLampBillboards:
+          worldAttribution.roadCurrent?.lampBillboards ??
+          civilization?.materializedLampBillboards ??
+          0,
+        visibleLampBillboards: civilization?.visibleLampBillboards ?? 0,
+        connectorLampCandidates: civilization?.connectorLampCandidates ?? 0,
+        connectorLampSelected: civilization?.connectorLampSelected ?? 0,
+        connectorLampMaterialized: civilization?.connectorLampMaterialized ?? 0,
+        lampCollections:
+          worldAttribution.roadCurrent?.lampCollections ?? civilization?.lampCollections ?? 0,
+        destroyedLampCollections: civilization?.destroyedLampCollections ?? 0,
+        sceneLampPrimitiveOwners: civilization?.sceneLampPrimitiveOwners ?? 0,
+        materializedLampTiles: civilization?.lampMaterializedTiles ?? 0,
+        visibleRoadGlowSegments:
+          worldAttribution.roadCurrent?.glowSegments ?? civilization?.visibleRoadGlowSegments ?? 0,
+        roadGlowVertices:
+          worldAttribution.roadCurrent?.glowVertices ?? civilization?.roadGlowVertices ?? 0,
+        roadGlowPrimitives: worldAttribution.roadCurrent?.glowPrimitives ?? 0,
+        roadSurfacePrimitives:
+          (worldAttribution.roadCurrent?.farSurfacePrimitives ?? 0) +
+          (worldAttribution.roadCurrent?.nearSurfacePrimitives ?? 0),
+        roadShoulderPrimitives: worldAttribution.roadCurrent?.shoulderPrimitives ?? 0,
+        roadMarkingPrimitives: worldAttribution.roadCurrent?.markingPrimitives ?? 0,
+        roadBridgeCollections: worldAttribution.roadCurrent?.bridgeCollections ?? 0,
+        roadConnectorJunctions: worldAttribution.roadCurrent?.connectorJunctions ?? 0,
+        trafficStreams: worldAttribution.roadCurrent?.trafficStreams ?? 0,
+        trafficCollections: worldAttribution.roadCurrent?.trafficCollections ?? 0,
+        trafficInstances:
+          worldAttribution.roadCurrent?.trafficBillboards ?? civilization?.trafficInstances ?? 0,
+        buildingActiveTiles: worldAttribution.buildingCurrent?.activeTiles ?? 0,
+        buildingActiveBuildings: worldAttribution.buildingCurrent?.activeBuildings ?? 0,
+        buildingMassingChunks: worldAttribution.buildingCurrent?.massing.chunks ?? 0,
+        buildingMassingBuildings: worldAttribution.buildingCurrent?.massing.buildings ?? 0,
+        buildingStructuralChunks: worldAttribution.buildingCurrent?.structural.chunks ?? 0,
+        buildingStructuralBuildings: worldAttribution.buildingCurrent?.structural.buildings ?? 0,
+        buildingFullChunks: worldAttribution.buildingCurrent?.full.chunks ?? 0,
+        buildingFullBuildings: worldAttribution.buildingCurrent?.full.buildings ?? 0,
+        obstructionLights: civilization?.obstructionLights ?? 0,
+        roadFetchMaxMs: civilization?.roadFetchMaxMs ?? 0,
+        roadDecodeMaxMs: civilization?.roadDecodeMaxMs ?? 0,
+        roadActivationMaxMs: civilization?.roadActivationMaxMs ?? 0,
+        buildingFetchMaxMs: civilization?.buildingFetchMaxMs ?? 0,
+        buildingDecodeMaxMs: civilization?.buildingDecodeMaxMs ?? 0,
+        buildingActivationMaxMs: civilization?.buildingActivationMaxMs ?? 0,
+        buildingWorkerMaxMs: civilization?.buildingWorkerMaxMs ?? 0,
+        buildingUploadMaxMs: civilization?.buildingUploadMaxMs ?? 0,
+        buildingVertices: civilization?.buildingVertices ?? 0,
+        streamingQueue:
+          (civilizationQueue?.roadTilesPending ?? 0) +
+          (civilizationQueue?.roadActivationsPending ?? 0) +
+          (civilizationQueue?.roadRenderBatchesPending ?? 0) +
+          (civilizationQueue?.buildingTilesPending ?? 0) +
+          (civilizationQueue?.buildingActivationsPending ?? 0) +
+          (civilizationQueue?.buildingAdmissionsPending ?? 0) +
+          (civilizationQueue?.buildingRepresentationsPending ?? 0) +
+          (civilizationQueue?.buildingChunksPending ?? 0),
+        roadRebuildQueue: civilizationQueue?.roadRenderBatchesPending ?? 0,
+        lampPhysicalPlanChanges: civilizationQueue?.lampPhysicalPlanChanges ?? 0,
+        lampDensityChanges: civilizationQueue?.lampDensityChanges ?? 0,
+        lampTileAdmissions: civilizationQueue?.lampTileAdmissions ?? 0,
+        lampTileRemovals: civilizationQueue?.lampTileRemovals ?? 0,
+        lampEmergencyTierChanges: civilizationQueue?.lampEmergencyTierChanges ?? 0,
+        lampGuardTier: civilizationQueue?.lampGuardTier ?? 0,
+        jsHeapBytes: heapAtFrameEnd,
+        jsHeapDeltaBytes:
+          heapAtFrameStart != null && heapAtFrameEnd != null
+            ? heapAtFrameEnd - heapAtFrameStart
+            : null,
+        terrainSse: cesiumBudget?.terrainSse ?? 0,
+        osmBuildingSse: cesiumBudget?.osmBuildingSse ?? 0,
+        proceduralBuildings: civilization?.proceduralBuildings ?? 0,
+        irregularBuildings: civilization?.irregularBuildings ?? 0,
+        premiumMatchedIdentities: civilization?.premiumMatchedIdentities ?? 0,
+        premiumPendingRepresentations: civilization?.premiumPendingRepresentations ?? 0,
+        proceduralRecoveryRepresentations: civilization?.proceduralRecoveryRepresentations ?? 0,
+        frameBudget: {
+          ...this.frameGovernor.state,
+          budget: { ...this.frameGovernor.state.budget }
+        }
+      }
+    };
+  }
+
+  /** Pair the previous completed callback with the interval reported by this rAF. */
+  private finalizePendingBenchmarkFrame(frameMs: number): void {
+    const capture = this.benchmarkCapture;
+    if (!capture) return;
+    const pending = capture.pendingFrame;
+    capture.pendingFrame = undefined;
+    // The interval on the first callback after arming began before the benchmark.
+    if (!pending) return;
+    // Query options are wall-clock seconds, not target-frame counts. Hidden
+    // intervals are discarded at the rAF boundary, so a visible 1 s hitch must
+    // remain a real 1 s sample and advance the route by the same wall time.
+    const frameSeconds = Math.max(0, frameMs / 1000);
     if (capture.warmupSecondsRemaining > 0) {
       capture.warmupSecondsRemaining = Math.max(0, capture.warmupSecondsRemaining - frameSeconds);
       const warmupQueue = this.cesium?.performance.civilizationQueueTelemetry;
+      const warmupCesium = this.cesium?.performance.cesiumStreamingTelemetry;
       const warmupQueueDepth =
         (warmupQueue?.roadTilesPending ?? 0) +
+        (warmupQueue?.roadActivationsPending ?? 0) +
         (warmupQueue?.roadRenderBatchesPending ?? 0) +
         (warmupQueue?.buildingTilesPending ?? 0) +
-        (warmupQueue?.buildingChunksPending ?? 0);
-      if (capture.warmupSecondsRemaining === 0 && warmupQueueDepth > 0) {
+        (warmupQueue?.buildingActivationsPending ?? 0) +
+        (warmupQueue?.buildingAdmissionsPending ?? 0) +
+        (warmupQueue?.buildingRepresentationsPending ?? 0) +
+        (warmupQueue?.buildingChunksPending ?? 0) +
+        (warmupCesium?.surfaceTilesPending ?? 0);
+      if (
+        capture.requireSettledQueues &&
+        capture.warmupSecondsRemaining === 0 &&
+        warmupQueueDepth > 0
+      ) {
         // A benchmark labelled "settled" must not sample a half-materialized
         // world. The requested warm-up is a minimum; bounded queues own the
         // actual readiness gate.
         capture.settledQueueSeconds = 0;
         capture.warmupSecondsRemaining = Math.max(frameSeconds, 0.001);
-      } else if (capture.warmupSecondsRemaining === 0 && capture.settledQueueSeconds < 2) {
+      } else if (
+        capture.requireSettledQueues &&
+        capture.warmupSecondsRemaining === 0 &&
+        capture.settledQueueSeconds < 2
+      ) {
         // Avoid a transient zero between async batches. Require two continuous
         // seconds with every queue empty before taking the deep snapshot.
         capture.settledQueueSeconds += frameSeconds;
         capture.warmupSecondsRemaining = Math.max(frameSeconds, 0.001);
       }
       if (capture.warmupSecondsRemaining === 0 && !capture.civilizationSnapshotCaptured) {
-        // Take the expensive deep snapshot outside the measured interval, then
-        // leave a short settling window so its allocation/GC cost cannot leak
-        // into the first captured frame.
-        capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
         capture.civilizationSnapshotCaptured = true;
-        capture.warmupSecondsRemaining = 0.5;
+        // Warmup streamed and refined normally; the timed window measures those
+        // settled representations with every lifecycle mutation switched off.
+        if (
+          capture.resolvedConfig?.isolationMode === "building-residency-frozen" ||
+          capture.resolvedConfig?.isolationMode === "massing-only-frozen"
+        ) {
+          this.cesium?.performance.freezeBuildingLifecycle(true);
+        }
+        if (capture.requireSettledQueues) {
+          // Stationary captures retain the deep resident snapshot. Moving
+          // captures use only O(1) lifecycle telemetry: scanning every resident
+          // map here both freezes the counts and injects allocation into motion.
+          capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
+          capture.warmupSecondsRemaining = 0.5;
+        }
+      }
+      if (capture.warmupSecondsRemaining === 0) {
+        capture.churnBaseline = { ...(pending.frame.churnCounters ?? {}) };
       }
       const status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
       if (status) {
@@ -2098,73 +2592,21 @@ export class Game {
           benchmark: capture.benchmark,
           warmupSecondsRemaining: capture.warmupSecondsRemaining,
           sampleSecondsRemaining: capture.sampleSecondsRemaining,
+          worldPerfBenchmarkConfig: capture.resolvedConfig ?? null,
           capturedFrames: 0
         });
       }
       return;
     }
     if (!capture.civilizationSnapshotCaptured) {
-      capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
       capture.civilizationSnapshotCaptured = true;
-      capture.warmupSecondsRemaining = 0.5;
-      return;
-    }
-    const civilization = capture.civilizationSnapshot;
-    const civilizationQueue = this.cesium?.performance.civilizationQueueTelemetry;
-    const civilizationStages = this.cesium?.performance.civilizationFrameProfile;
-    const cesiumBudget = this.cesium?.performance.adaptiveRenderTelemetry;
-    const heapAtFrameEnd = this.currentJsHeapBytes();
-    capture.frames.push({
-      frameMs,
-      cpuMs,
-      ...(cpuStages ? { cpuStages: { ...cpuStages } } : {}),
-      ...(civilizationStages ? { civilizationStages: { ...civilizationStages } } : {}),
-      cesiumGpuMs: this.cesiumGpuTimer?.milliseconds ?? null,
-      threeGpuMs: this.threeGpuTimer?.milliseconds ?? null,
-      gpuMs: concurrentGpuPressureMs(
-        this.cesiumGpuTimer?.milliseconds,
-        this.threeGpuTimer?.milliseconds
-      ),
-      drawCalls: this.renderer.renderer.info.render.calls + (civilization?.cesiumCommands ?? 0),
-      triangles:
-        this.renderer.renderer.info.render.triangles + (civilization?.cesiumTriangles ?? 0),
-      roadVertices: civilization?.roadRenderedVertices ?? 0,
-      roadTriangles: civilization?.roadTriangles ?? 0,
-      roadLightInstances: civilization?.roadLightInstances ?? 0,
-      roadGlowVertices: civilization?.roadGlowVertices ?? 0,
-      trafficInstances: civilization?.trafficInstances ?? 0,
-      obstructionLights: civilization?.obstructionLights ?? 0,
-      roadFetchMaxMs: civilization?.roadFetchMaxMs ?? 0,
-      roadDecodeMaxMs: civilization?.roadDecodeMaxMs ?? 0,
-      roadActivationMaxMs: civilization?.roadActivationMaxMs ?? 0,
-      buildingFetchMaxMs: civilization?.buildingFetchMaxMs ?? 0,
-      buildingDecodeMaxMs: civilization?.buildingDecodeMaxMs ?? 0,
-      buildingActivationMaxMs: civilization?.buildingActivationMaxMs ?? 0,
-      buildingWorkerMaxMs: civilization?.buildingWorkerMaxMs ?? 0,
-      buildingUploadMaxMs: civilization?.buildingUploadMaxMs ?? 0,
-      buildingVertices: civilization?.buildingVertices ?? 0,
-      streamingQueue:
-        (civilizationQueue?.roadTilesPending ?? 0) +
-        (civilizationQueue?.roadRenderBatchesPending ?? 0) +
-        (civilizationQueue?.buildingTilesPending ?? 0) +
-        (civilizationQueue?.buildingChunksPending ?? 0),
-      jsHeapBytes: heapAtFrameEnd,
-      jsHeapDeltaBytes:
-        heapAtFrameStart != null && heapAtFrameEnd != null
-          ? heapAtFrameEnd - heapAtFrameStart
-          : null,
-      terrainSse: cesiumBudget?.terrainSse ?? 0,
-      osmBuildingSse: cesiumBudget?.osmBuildingSse ?? 0,
-      proceduralBuildings: civilization?.proceduralBuildings ?? 0,
-      irregularBuildings: civilization?.irregularBuildings ?? 0,
-      premiumMatchedIdentities: civilization?.premiumMatchedIdentities ?? 0,
-      premiumPendingRepresentations: civilization?.premiumPendingRepresentations ?? 0,
-      proceduralRecoveryRepresentations: civilization?.proceduralRecoveryRepresentations ?? 0,
-      frameBudget: {
-        ...this.frameGovernor.state,
-        budget: { ...this.frameGovernor.state.budget }
+      if (capture.requireSettledQueues) {
+        capture.civilizationSnapshot = this.cesium?.performance.civilizationTelemetry;
+        capture.warmupSecondsRemaining = 0.5;
+        return;
       }
-    });
+    }
+    capture.frames.push({ ...pending.frame, frameMs });
     capture.sampleSecondsRemaining = Math.max(0, capture.sampleSecondsRemaining - frameSeconds);
     if (capture.frames.length % 30 === 0) {
       const status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
@@ -2174,18 +2616,50 @@ export class Game {
           benchmark: capture.benchmark,
           warmupSecondsRemaining: 0,
           sampleSecondsRemaining: capture.sampleSecondsRemaining,
+          worldPerfBenchmarkConfig: capture.resolvedConfig ?? null,
           capturedFrames: capture.frames.length
         });
       }
     }
-    if (capture.sampleSecondsRemaining > 0) return;
-    const result = summarizePerformanceBenchmark(
+    const watchdogExpired = capture.sampleSecondsRemaining === 0;
+    if (capture.completeAtRouteEnd) {
+      if (!pending.routeComplete && !watchdogExpired) return;
+    } else if (!watchdogExpired) {
+      return;
+    }
+    const completionReason = pending.routeComplete
+      ? "route-end"
+      : capture.completeAtRouteEnd
+        ? "route-watchdog"
+        : "duration";
+    const summary = summarizePerformanceBenchmark(
       capture.benchmark,
       capture.quality,
       capture.target,
-      capture.frames
+      capture.frames,
+      capture.churnBaseline
     );
+    // Deep resident counts and bounded rebuild samples are useful context, but
+    // collecting them during motion would perturb the benchmark. Snapshot them
+    // once only after the timed interval has ended.
+    const result = {
+      ...summary,
+      completionReason,
+      routeCompleted: pending.routeComplete,
+      route: this.debugPerformanceFlightTelemetry ?? null,
+      worldPerfBenchmarkConfig: capture.resolvedConfig ?? null,
+      actualTimeOfDay: this.atmosphere.timeOfDay,
+      actualDayCycleEnabled: this.atmosphere.cycleEnabled,
+      worldPerformanceIsolation: this.worldPerformanceIsolation,
+      finalCivilization: this.cesium?.performance.civilizationTelemetry ?? null,
+      finalWorldAttribution: this.cesium?.performance.civilizationAttributionTelemetry ?? null,
+      finalCesiumStreaming: this.cesium?.performance.cesiumStreamingTelemetry ?? null
+    };
     this.benchmarkCapture = undefined;
+    if (this.benchmarkVisibilityListener) {
+      document.removeEventListener("visibilitychange", this.benchmarkVisibilityListener);
+      this.benchmarkVisibilityListener = undefined;
+    }
     if (import.meta.env.DEV) {
       let output = document.querySelector<HTMLPreElement>("[data-jl-benchmark-result]");
       if (!output) {
@@ -2201,8 +2675,49 @@ export class Game {
           status: "complete",
           benchmark: result.benchmark,
           sampleFrames: result.sampleFrames,
+          worldPerfBenchmarkConfig: result.worldPerfBenchmarkConfig,
           capturedFrames: result.sampleFrames
         });
+      }
+    }
+    window.dispatchEvent(new CustomEvent("jla-benchmark-complete", { detail: result }));
+  }
+
+  /**
+   * Publish a terminal failure for the active (or refused) capture.
+   *
+   * A timed run is advanced by frame deltas, so a document that never renders
+   * would otherwise leave the benchmark pending forever. Callers get the same
+   * `jla-benchmark-complete` contract as a successful run.
+   */
+  private abortBenchmarkCapture(
+    benchmark: string,
+    reason: string,
+    resolvedConfig?: WorldPerfBenchmarkConfig
+  ): void {
+    this.benchmarkCapture = undefined;
+    if (this.benchmarkVisibilityListener) {
+      document.removeEventListener("visibilitychange", this.benchmarkVisibilityListener);
+      this.benchmarkVisibilityListener = undefined;
+    }
+    const result = {
+      status: "error" as const,
+      benchmark,
+      error: reason,
+      ...(resolvedConfig ? { worldPerfBenchmarkConfig: resolvedConfig } : {})
+    };
+    if (import.meta.env.DEV) {
+      for (const attribute of ["status", "result"] as const) {
+        const selector = `[data-jl-benchmark-${attribute}]`;
+        let output = document.querySelector<HTMLPreElement>(selector);
+        if (!output) {
+          output = document.createElement("pre");
+          if (attribute === "status") output.dataset.jlBenchmarkStatus = "true";
+          else output.dataset.jlBenchmarkResult = "true";
+          output.hidden = true;
+          document.body.appendChild(output);
+        }
+        output.textContent = JSON.stringify(result);
       }
     }
     window.dispatchEvent(new CustomEvent("jla-benchmark-complete", { detail: result }));
@@ -2358,6 +2873,219 @@ export class Game {
       altitudeOverride ?? preset.coord.altitude
     );
     return true;
+  }
+
+  /** DEV/QA entry point that uses the full airport-installation path by code. */
+  async teleportToAirportCode(code: string, altitudeMeters?: number): Promise<boolean> {
+    if (!import.meta.env.DEV) return false;
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return false;
+    const airports = this.catalogAirports.length
+      ? this.catalogAirports
+      : (await loadAirportCatalog()).airports;
+    const airport = airports.find(
+      (candidate) =>
+        candidate.icao.toUpperCase() === normalized ||
+        candidate.iata.toUpperCase() === normalized ||
+        candidate.id.toUpperCase() === normalized
+    );
+    if (!airport) return false;
+    await this.teleportToAirport(airport);
+    if (altitudeMeters != null && Number.isFinite(altitudeMeters) && altitudeMeters > 0) {
+      this.teleportTo(airport.latitude, airport.longitude, altitudeMeters);
+    }
+    return true;
+  }
+
+  /**
+   * Start a reproducible DEV pose flight without changing the production flight
+   * model. Each call rebuilds and rewinds the same Earth-fixed corridor, which
+   * lets independent URL configurations compare identical motion.
+   */
+  startDebugPerformanceFlight(input: {
+    route?: string;
+    speedKnots: number;
+    altitudeMeters: number;
+    startDistanceKm?: number;
+  }): boolean {
+    if (!import.meta.env.DEV) return false;
+    const route = (input.route ?? "egll-channel") as PerformanceFlightRoute;
+    const waypoints = PERFORMANCE_FLIGHT_ROUTES[route];
+    if (
+      !waypoints ||
+      !Number.isFinite(input.speedKnots) ||
+      !Number.isFinite(input.altitudeMeters)
+    ) {
+      return false;
+    }
+
+    const points: MapPoint[] = [];
+    for (let index = 0; index < waypoints.length - 1; index += 1) {
+      const segment = greatCircleRoute(waypoints[index], waypoints[index + 1], 24).flat();
+      points.push(...(index === 0 ? segment : segment.slice(1)));
+    }
+    if (points.length < 2) return false;
+
+    const cumulativeMeters = [0];
+    for (let index = 1; index < points.length; index += 1) {
+      cumulativeMeters.push(
+        cumulativeMeters[index - 1] +
+          haversineDistance(
+            { ...points[index - 1], altitude: 0 },
+            { ...points[index], altitude: 0 }
+          )
+      );
+    }
+    const totalMeters = cumulativeMeters[cumulativeMeters.length - 1];
+    const altitudeMeters = THREE.MathUtils.clamp(input.altitudeMeters, 150, 20_000);
+    const debugFlight: DebugPerformanceFlight = {
+      route,
+      points,
+      cumulativeMeters,
+      totalMeters,
+      distanceMeters: THREE.MathUtils.clamp((input.startDistanceKm ?? 0) * 1_000, 0, totalMeters),
+      speedMetersPerSecond: THREE.MathUtils.clamp(input.speedKnots * 0.514444, 0, 800),
+      altitudeMeters
+    };
+    this.debugPerformanceFlight = debugFlight;
+    const start = this.performanceFlightPointAt(debugFlight.distanceMeters);
+    this.teleportTo(start.latitude, start.longitude, altitudeMeters);
+    this.debugFrozen = false;
+    this.updateDebugPerformanceFlight(0);
+    return true;
+  }
+
+  stopDebugPerformanceFlight(): void {
+    this.debugPerformanceFlight = undefined;
+  }
+
+  /** Constant-time route state captured alongside each moving benchmark frame. */
+  get debugPerformanceFlightTelemetry():
+    | {
+        route: PerformanceFlightRoute;
+        distanceMeters: number;
+        totalMeters: number;
+        speedMetersPerSecond: number;
+        altitudeMeters: number;
+        region: "heathrow" | "london" | "east-london" | "coast" | "channel";
+      }
+    | undefined {
+    const flight = this.debugPerformanceFlight;
+    if (!flight) return undefined;
+    const point = this.performanceFlightPointAt(flight.distanceMeters);
+    const region =
+      point.longitude >= 1.4 || point.latitude < 51.04
+        ? "channel"
+        : point.longitude >= 1.02
+          ? "coast"
+          : point.longitude >= 0.05
+            ? "east-london"
+            : point.longitude >= -0.2
+              ? "london"
+              : "heathrow";
+    return {
+      route: flight.route,
+      distanceMeters: flight.distanceMeters,
+      totalMeters: flight.totalMeters,
+      speedMetersPerSecond: flight.speedMetersPerSecond,
+      altitudeMeters: flight.altitudeMeters,
+      region
+    };
+  }
+
+  private performanceFlightPointAt(distanceMeters: number): MapPoint {
+    const flight = this.debugPerformanceFlight;
+    if (!flight) return { latitude: 51.4775, longitude: -0.4614 };
+    const distance = THREE.MathUtils.clamp(distanceMeters, 0, flight.totalMeters);
+    let low = 1;
+    let high = flight.cumulativeMeters.length - 1;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (flight.cumulativeMeters[middle] < distance) low = middle + 1;
+      else high = middle;
+    }
+    const right = Math.max(1, low);
+    const left = right - 1;
+    const span = Math.max(1e-6, flight.cumulativeMeters[right] - flight.cumulativeMeters[left]);
+    const blend = (distance - flight.cumulativeMeters[left]) / span;
+    return {
+      latitude: THREE.MathUtils.lerp(
+        flight.points[left].latitude,
+        flight.points[right].latitude,
+        blend
+      ),
+      longitude: THREE.MathUtils.lerp(
+        flight.points[left].longitude,
+        flight.points[right].longitude,
+        blend
+      )
+    };
+  }
+
+  private updateDebugPerformanceFlight(dt: number): void {
+    const flight = this.debugPerformanceFlight;
+    if (!flight) return;
+    flight.distanceMeters = Math.min(
+      flight.totalMeters,
+      flight.distanceMeters + Math.max(0, dt) * flight.speedMetersPerSecond
+    );
+    const point = this.performanceFlightPointAt(flight.distanceMeters);
+    const ahead = this.performanceFlightPointAt(
+      Math.min(
+        flight.totalMeters,
+        flight.distanceMeters + Math.max(80, flight.speedMetersPerSecond)
+      )
+    );
+    const position = this.origin.geodeticToRenderLocal(
+      {
+        ...point,
+        altitude: flight.altitudeMeters
+      },
+      this.rebasePoint
+    );
+    this.origin.geodeticToRenderLocal(
+      { ...ahead, altitude: flight.altitudeMeters },
+      this.performanceFlightAhead
+    );
+    this.performanceFlightForward.subVectors(this.performanceFlightAhead, position);
+    if (this.performanceFlightForward.lengthSq() < 1) {
+      this.performanceFlightForward.copy(this.player.forwardVector);
+    } else {
+      this.performanceFlightForward.normalize();
+    }
+    const yaw = Math.atan2(this.performanceFlightForward.x, this.performanceFlightForward.z);
+    this.performanceFlightOrientation.setFromAxisAngle(
+      this.performanceFlightAhead.set(0, 1, 0),
+      yaw
+    );
+    this.performanceFlightOrientationDelta
+      .copy(this.performanceFlightOrientation)
+      .multiply(this.rebaseRotation.copy(this.player.orientation).invert());
+    this.player.rebaseFrame(position, this.performanceFlightOrientationDelta);
+
+    const state = this.player.state;
+    state.velocity.copy(this.performanceFlightForward).multiplyScalar(flight.speedMetersPerSecond);
+    state.angularVelocity.set(0, 0, 0);
+    state.airspeed = flight.speedMetersPerSecond;
+    state.mach =
+      flight.speedMetersPerSecond / Math.max(1, this.atmosphericState.speedOfSoundMetersPerSecond);
+    state.verticalSpeed = 0;
+    state.alpha = 0;
+    state.beta = 0;
+    state.gForce = 1;
+    state.stalled = false;
+    state.landed = false;
+    state.gearDown = false;
+    state.crashed = false;
+
+    this.origin.setObserverRenderLocal(this.player.position);
+    const groundMsl = this.groundElevationMSLAt(point.latitude, point.longitude);
+    this.altitudeState = computeAltitudeState(
+      flight.altitudeMeters + this.geoidSeparation,
+      groundMsl + this.geoidSeparation
+    );
+    this.cameraController.setVelocityDirection(this.performanceFlightForward);
+    this.cameraController.update(this.player, dt, this.groundElevationBelowAircraft());
   }
 
   /** Freeze the aircraft while terrain, imagery, weather and rendering continue. */
@@ -2628,6 +3356,16 @@ export class Game {
       // a deterministic turn; production never exposes the instance.
       (window as unknown as Record<string, unknown>).__JL = this;
     }
+    // rAF supplies the display interval for the callback that completed just
+    // before this one. A hidden-page interval has no usable display cadence;
+    // drop that boundary and hold the deterministic route until the next one.
+    const benchmarkIntervalVisible = document.visibilityState === "visible";
+    const validBenchmarkInterval = benchmarkIntervalVisible && !this.benchmarkVisibilityInterrupted;
+    if (validBenchmarkInterval) this.finalizePendingBenchmarkFrame(rawDt * 1000);
+    else if (this.benchmarkCapture) this.benchmarkCapture.pendingFrame = undefined;
+    if (benchmarkIntervalVisible && this.benchmarkVisibilityInterrupted) {
+      this.benchmarkVisibilityInterrupted = false;
+    }
     const frameStartedAt = performance.now();
     const cpuStages: Partial<Record<PerformanceCpuStage, number>> | undefined = this
       .benchmarkCapture
@@ -2655,6 +3393,11 @@ export class Game {
       // terrain, clouds and flight post-processing are neither advanced nor
       // drawn behind this opaque scene.
       this.hangar.update(elapsed);
+      // The menu is where the theme is stated in full, and the score is
+      // scheduled a bar ahead from whichever loop is running — so it needs
+      // pumping here too, not only in flight. Skipping it left the sustained
+      // layers droning under a hangar with no melody over them.
+      this.audio.updateMenu();
       this.performance.update(dt);
       this.renderer.scheduleShadowUpdate(dt, true);
       this.renderer.renderer.render(this.hangar.scene, this.hangar.camera);
@@ -2667,7 +3410,25 @@ export class Game {
 
     stageStartedAt = performance.now();
     if (active && !this.debugFrozen && !this.airportTransitioning) {
-      this.updateFlight(dt, controls, store);
+      // The certification pose must cover wall-clock distance even on the long
+      // frames it is measuring. Production physics keeps the loop's clamped
+      // `dt`; only this DEV driver uses raw visible display time.
+      if (this.debugPerformanceFlight) {
+        const capture = this.benchmarkCapture;
+        let routeDt = 0;
+        if (validBenchmarkInterval) {
+          if (!capture) routeDt = Math.max(0, rawDt);
+          else if (capture.warmupSecondsRemaining <= 0) {
+            // The first sampled callback is rendered at the exact requested
+            // route start. Its own display interval advances the next pose.
+            if (capture.routeReleased) routeDt = Math.max(0, rawDt);
+            else capture.routeReleased = true;
+          }
+        }
+        this.updateDebugPerformanceFlight(routeDt);
+      } else {
+        this.updateFlight(dt, controls, store);
+      }
     } else {
       if (this.debugAfterburnerPreview) this.player.previewAfterburner(1);
       const geo = this.origin.renderLocalToGeodetic(this.player.position);
@@ -2697,8 +3458,12 @@ export class Game {
           ),
           streamingQueue:
             (civilizationQueue?.roadTilesPending ?? 0) +
+            (civilizationQueue?.roadActivationsPending ?? 0) +
             (civilizationQueue?.roadRenderBatchesPending ?? 0) +
             (civilizationQueue?.buildingTilesPending ?? 0) +
+            (civilizationQueue?.buildingActivationsPending ?? 0) +
+            (civilizationQueue?.buildingAdmissionsPending ?? 0) +
+            (civilizationQueue?.buildingRepresentationsPending ?? 0) +
             (civilizationQueue?.buildingChunksPending ?? 0),
           memoryPressure: (() => {
             const memory = (
@@ -2756,7 +3521,7 @@ export class Game {
     if (cpuStages) cpuStages.telemetry = performance.now() - stageStartedAt;
     const frameCpuMs = performance.now() - frameStartedAt;
     this.frameCpuEmaMs = this.ema(this.frameCpuEmaMs, frameCpuMs);
-    this.captureBenchmarkFrame(rawDt * 1000, frameCpuMs, cpuStages, heapAtFrameStart);
+    this.queueBenchmarkFrame(frameCpuMs, cpuStages, heapAtFrameStart);
   };
 
   /** Point the Cesium camera at the Three.js camera's pose, then draw the globe. */
@@ -2824,6 +3589,14 @@ export class Game {
       const point = ecefToGeodetic(this.corridorECEF[index]);
       return { latitude: point.latitude, longitude: point.longitude, priority: priority + 1 };
     });
+    const performanceRouteEnd = this.debugPerformanceFlight?.points.at(-1);
+    const semanticNavigation = performanceRouteEnd
+      ? {
+          destinationLatitude: performanceRouteEnd.latitude,
+          destinationLongitude: performanceRouteEnd.longitude,
+          headingDegrees: ((this.player.heading * 180) / Math.PI + 360) % 360
+        }
+      : this.semanticNavigation;
     cesium.performance.updateFlightState({
       altitudeMeters: this.altitudeState.altitudeAGL,
       speedMetersPerSecond: this.player.state.velocity.length(),
@@ -2840,7 +3613,7 @@ export class Game {
       // Route-ahead semantic warming reads the destination the player already
       // chose. No flight plan is synthesised: when they deviate, the next
       // evaluation simply re-derives the corridor from where they now are.
-      navigation: this.semanticNavigation
+      navigation: semanticNavigation
     });
     // Share the example-inspired height/noise fog with Cesium's world pass.
     // Cesium uses a different density scale, hence the bounded conversion.
@@ -2864,7 +3637,8 @@ export class Game {
       cesium.performance.imageryTelemetry.groundMetresPerPixel
     );
     cesium.airports.setLightVisibility(
-      ["final", "airport-lights-only"].includes(cesium.performance.civilizationDebug)
+      ["final", "airport-lights-only"].includes(cesium.performance.civilizationDebug) &&
+        !["base", "roads-basic", "no-airport-lights"].includes(this.worldPerformanceIsolation)
     );
     if (!this.cesiumGpuTimer) {
       const context = cesium.viewer.scene.canvas.getContext("webgl2");
@@ -2961,6 +3735,11 @@ export class Game {
       this.zenMessage = command.message;
       if (command.phase !== this.zenLastPhase) {
         this.zenLastPhase = command.phase;
+        // Zen's opener is a low, fast pass on the burner, watched from outside
+        // the aeroplane. That is the one moment in the game where the player
+        // hears their own aircraft go past rather than sitting inside it, so
+        // it gets the recorded pass instead of the cockpit engine alone.
+        if (command.phase === "flyby") this.audio.playFlyby(true);
         store.updateZenFlight({
           phase: command.phase,
           progress: command.progress,
@@ -3246,7 +4025,32 @@ export class Game {
     // Camera clearance needs render-local ground Y, not MSL. In Zen the camera
     // also goes cinematic — a slow moving arc rather than a static chase.
     this.cameraController.update(this.player, dt, ground, zenActive, zenActive);
-    this.audio.setEngine(this.player.throttle, this.player.speed);
+    this.updateAudio();
+  }
+
+  /**
+   * Hand the mixer one snapshot of the flight.
+   *
+   * Deliberately a single call rather than the engine, the score and the cues
+   * being driven from wherever in the frame each of them happens to be
+   * convenient: they all have to agree about the same aeroplane, and the
+   * cheapest way to guarantee that is to read the state once.
+   */
+  private updateAudio(): void {
+    const state = this.player.state;
+    this.audio.updateFlight({
+      inFlight: true,
+      crashed: state.crashed,
+      stalled: state.stalled,
+      landed: state.landed,
+      gearDown: state.gearDown,
+      speed: this.player.speed,
+      mach: state.mach,
+      throttle: this.player.throttle,
+      afterburner: state.afterburnerLevel,
+      radarAltitude: this.altitudeState.altitudeAGL,
+      verticalSpeed: state.verticalSpeed
+    });
   }
 
   /**
@@ -3303,6 +4107,14 @@ export class Game {
           altitude: entity.altitudeMeters
         },
         this.trafficWakePosition
+      );
+      // The same projection the wake needs answers "did that one go past us",
+      // so the pass-overhead cue rides along on it rather than repeating the
+      // geodetic transform for every aircraft in the sky. The mixer applies
+      // its own distance, speed and cooldown rules.
+      this.audio.notifyTrafficProximity(
+        this.trafficWakePosition.distanceTo(this.player.position),
+        entity.groundSpeedMps
       );
       const category = this.trafficMetadata.resolve(entity.id).category;
       const dimensions =

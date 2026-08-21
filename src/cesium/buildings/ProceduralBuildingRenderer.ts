@@ -8,7 +8,7 @@ import {
   Math as CesiumMath,
   type Viewer
 } from "cesium";
-import { BuildingChunkManager } from "./BuildingChunkManager";
+import { BuildingChunkManager, type BuildingChunkLifecycleTelemetry } from "./BuildingChunkManager";
 import type { BuildingInstance, IrregularBuildingInstance } from "./BuildingTypes";
 import {
   fitSimpleBuilding,
@@ -25,11 +25,12 @@ import {
   obstructionLightIntensity,
   type BuildingObstructionProfile
 } from "../../world/buildings/BuildingObstructionLighting";
+import type { NightLightingState } from "../../world/night";
+import { getWorldPerfIsolationAtBoot } from "../../game/WorldPerfBenchmarkConfig";
 import {
   rankBuildingsByHeight,
   selectEligiblePrefix
 } from "../../world/buildings/BuildingHeightRanking";
-import type { NightLightingState } from "../../world/night";
 
 interface RenderedBuildingTile {
   irregularChunks: number;
@@ -70,6 +71,94 @@ export interface ProceduralBuildingStats {
   workerMaxMs: number;
   uploadMaxMs: number;
   transferredBytes: number;
+  uploadsInFlight: number;
+}
+
+export interface ProceduralBuildingTimingTelemetry {
+  count: number;
+  lastMs: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+export interface ProceduralBuildingTierChangeTelemetry {
+  /** Chunk load requests issued for this representation tier. */
+  admissions: number;
+  /** Chunk unload requests issued for known rendered tiles. */
+  removals: number;
+}
+
+export interface ProceduralBuildingCurrentTierTelemetry {
+  /** Logical representation chunks currently admitted by the renderer. */
+  chunks: number;
+  /** Building identities currently assigned to this representation tier. */
+  buildings: number;
+}
+
+/** Constant-time snapshot of the representations currently admitted for rendering. */
+export interface ProceduralBuildingCurrentTelemetry {
+  activeTiles: number;
+  activeBuildings: number;
+  massing: ProceduralBuildingCurrentTierTelemetry;
+  structural: ProceduralBuildingCurrentTierTelemetry;
+  full: ProceduralBuildingCurrentTierTelemetry;
+}
+
+/** Constant-time cumulative tile admission/removal attribution. */
+export interface ProceduralBuildingLifecycleTelemetry {
+  admissionAttempts: number;
+  admissions: number;
+  unchangedAdmissions: number;
+  removalAttempts: number;
+  removals: number;
+  admission: ProceduralBuildingTimingTelemetry;
+  removal: ProceduralBuildingTimingTelemetry;
+  tierChanges: {
+    massing: ProceduralBuildingTierChangeTelemetry;
+    structural: ProceduralBuildingTierChangeTelemetry;
+    full: ProceduralBuildingTierChangeTelemetry;
+  };
+  /** Per-admission decomposition of the decision pipeline above geometry. */
+  phases: {
+    identities: ProceduralBuildingTimingTelemetry;
+    classification: ProceduralBuildingTimingTelemetry;
+    tileTotals: ProceduralBuildingTimingTelemetry;
+    ranking: ProceduralBuildingTimingTelemetry;
+    signature: ProceduralBuildingTimingTelemetry;
+    geometry: ProceduralBuildingTimingTelemetry;
+  };
+  /**
+   * Resident identities versus the subset actually walked and LOD-classified.
+   * Separated so "177k resident" can never be misread as "177k classified".
+   */
+  identitiesConstructed: number;
+  identitiesClassified: number;
+  /** Cumulative sort input/retained volume, to expose retention ratio. */
+  rankingSort1Input: number;
+  rankingSort1Retained: number;
+  rankingSort2Input: number;
+  rankingSort2Retained: number;
+  identityCacheHits: number;
+  identityCacheMisses: number;
+  rankCacheHits: number;
+  rankCacheMisses: number;
+  rankBuilds: number;
+  structuralAvailable: number;
+  structuralInspected: number;
+  representationCalls: number;
+  current: ProceduralBuildingCurrentTelemetry;
+}
+
+function createTimingTelemetry(): ProceduralBuildingTimingTelemetry {
+  return { count: 0, lastMs: 0, totalMs: 0, maxMs: 0 };
+}
+
+function createTierChangeTelemetry(): ProceduralBuildingTierChangeTelemetry {
+  return { admissions: 0, removals: 0 };
+}
+
+function createCurrentTierTelemetry(): ProceduralBuildingCurrentTierTelemetry {
+  return { chunks: 0, buildings: 0 };
 }
 
 let obstructionSpriteCanvas: HTMLCanvasElement | undefined;
@@ -147,15 +236,69 @@ export class ProceduralBuildingRenderer {
   private simpleVisible = true;
   private irregularVisible = true;
   private obstructionDetailRadius = 70_000;
+  private maximumMassingInstances = 40_000;
+  private maximumStructuralBuildings = 4_000;
+  private maximumFullBuildings = 1_000;
+  private maximumBuildingVertices = 3_000_000;
+  private readonly massingOnly = ["massing-only", "massing-only-frozen"].includes(
+    getWorldPerfIsolationAtBoot()
+  );
+  // Diagnostic split: every identity/classification/ranking decision above the
+  // geometry step still runs; only the geometry and primitive ownership below
+  // it are skipped. Never a visual mode.
+  /** Set when geometry work begins; closed in `activateTile`'s finally so
+   *  every early return out of the geometry stage is still attributed. */
   /** Immutable per-tile admission data, keyed by the tile object revision. */
   private readonly admissionCache = new WeakMap<
     BuildingGraphTile,
     { identities: SemanticBuilding[]; ranked: SemanticBuilding[] }
   >();
-  private maximumMassingInstances = 40_000;
-  private maximumStructuralBuildings = 4_000;
-  private maximumFullBuildings = 1_000;
-  private maximumBuildingVertices = 3_000_000;
+  private pendingGeometryStartedAt: number | null = null;
+  private readonly drawSuppressed =
+    getWorldPerfIsolationAtBoot() === "building-render-off-pipeline-on";
+  private readonly lifecycle: ProceduralBuildingLifecycleTelemetry = {
+    admissionAttempts: 0,
+    admissions: 0,
+    unchangedAdmissions: 0,
+    removalAttempts: 0,
+    removals: 0,
+    admission: createTimingTelemetry(),
+    removal: createTimingTelemetry(),
+    tierChanges: {
+      massing: createTierChangeTelemetry(),
+      structural: createTierChangeTelemetry(),
+      full: createTierChangeTelemetry()
+    },
+    phases: {
+      identities: createTimingTelemetry(),
+      classification: createTimingTelemetry(),
+      tileTotals: createTimingTelemetry(),
+      ranking: createTimingTelemetry(),
+      signature: createTimingTelemetry(),
+      geometry: createTimingTelemetry()
+    },
+    identitiesConstructed: 0,
+    identitiesClassified: 0,
+    rankingSort1Input: 0,
+    rankingSort1Retained: 0,
+    rankingSort2Input: 0,
+    rankingSort2Retained: 0,
+    identityCacheHits: 0,
+    identityCacheMisses: 0,
+    rankCacheHits: 0,
+    rankCacheMisses: 0,
+    rankBuilds: 0,
+    structuralAvailable: 0,
+    structuralInspected: 0,
+    representationCalls: 0,
+    current: {
+      activeTiles: 0,
+      activeBuildings: 0,
+      massing: createCurrentTierTelemetry(),
+      structural: createCurrentTierTelemetry(),
+      full: createCurrentTierTelemetry()
+    }
+  };
 
   constructor(private readonly viewer: Viewer) {
     this.simple = new BuildingChunkManager(viewer);
@@ -167,12 +310,37 @@ export class ProceduralBuildingRenderer {
     osmTilesetHealthy: boolean,
     premiumMatch?: (building: SemanticBuilding) => boolean
   ): void {
+    const admissionStarted = performance.now();
+    this.lifecycle.admissionAttempts += 1;
+    try {
+      this.activateTileUnmeasured(key, tile, osmTilesetHealthy, premiumMatch);
+    } finally {
+      if (this.pendingGeometryStartedAt !== null) {
+        this.recordTiming(this.lifecycle.phases.geometry, this.pendingGeometryStartedAt);
+        this.pendingGeometryStartedAt = null;
+      }
+      this.recordTiming(this.lifecycle.admission, admissionStarted);
+    }
+  }
+
+  private activateTileUnmeasured(
+    key: string,
+    tile: BuildingGraphTile,
+    osmTilesetHealthy: boolean,
+    premiumMatch?: (building: SemanticBuilding) => boolean
+  ): void {
+    const identitiesStartedAt = performance.now();
     // The semantic tile object is replaced whenever its contents change, so its
     // reference is an exact revision key. Camera, time, quality and premium
     // health never replace it, so none of them invalidate this cache; a WeakMap
     // also releases the entry when the tile leaves semantic residency.
     let admissionData = this.admissionCache.get(tile);
-    if (!admissionData) {
+    if (admissionData) {
+      this.lifecycle.identityCacheHits += 1;
+      this.lifecycle.rankCacheHits += 1;
+    } else {
+      this.lifecycle.identityCacheMisses += 1;
+      this.lifecycle.rankCacheMisses += 1;
       const parts = new Map<string, SemanticBuildingPart[]>();
       for (const part of tile.parts) {
         const collection = parts.get(part.buildingId) ?? [];
@@ -187,11 +355,15 @@ export class ProceduralBuildingRenderer {
       });
       // One canonical order serves both selections; they share a comparator.
       admissionData = { identities: expanded, ranked: rankBuildingsByHeight(expanded) };
+      this.lifecycle.rankBuilds += 1;
       this.admissionCache.set(tile, admissionData);
     }
     const identities = admissionData.identities;
     const ranked = admissionData.ranked;
+    this.recordTiming(this.lifecycle.phases.identities, identitiesStartedAt);
+    this.lifecycle.identitiesConstructed += identities.length;
 
+    const tileTotalsStartedAt = performance.now();
     const otherMassing = [...this.tiles.entries()].reduce(
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.massingCount),
       0
@@ -209,30 +381,53 @@ export class ProceduralBuildingRenderer {
       (sum, [tileKey, rendered]) => sum + (tileKey === key ? 0 : rendered.fullVertexCost),
       0
     );
+    this.recordTiming(this.lifecycle.phases.tileTotals, tileTotalsStartedAt);
 
+    const rankingStartedAt = performance.now();
     const remainingMassing = Math.max(0, this.maximumMassingInstances - otherMassing);
     const massingIdentities = remainingMassing === 0 ? [] : ranked.slice(0, remainingMassing);
+    this.lifecycle.rankingSort1Input += identities.length;
+    this.lifecycle.rankingSort1Retained += massingIdentities.length;
+    this.recordTiming(this.lifecycle.phases.ranking, rankingStartedAt);
 
     // Eligibility stays live: premium coverage has no revision to key a cache
     // on. Walking the shared order and stopping at the cap is exactly what
     // filter -> sort -> slice produced, without the second sort or the full
     // eligibility sweep. Frozen by tests/unit/buildingSelectionGolden.test.ts.
-    const remainingStructural = Math.max(0, this.maximumStructuralBuildings - otherStructural);
-    const candidates =
+    const classificationStartedAt = performance.now();
+    const remainingStructural = Math.max(
+      0,
+      this.maximumStructuralBuildings - otherStructural
+    );
+    const structural =
       this.massingOnly || remainingStructural === 0
-        ? []
+        ? { selected: [] as SemanticBuilding[], inspected: 0 }
         : selectEligiblePrefix(ranked, remainingStructural, (building) =>
             representationForBuilding(building, {
               osmTilesetHealthy,
               proceduralEnabled: true,
               premiumMatched: premiumMatch?.(building) ?? false
             }) === "procedural"
-          ).selected;
+          );
+    const candidates = structural.selected;
+    this.recordTiming(this.lifecycle.phases.classification, classificationStartedAt);
+    this.lifecycle.identitiesClassified += structural.inspected;
+    this.lifecycle.structuralAvailable += this.massingOnly ? 0 : identities.length;
+    this.lifecycle.structuralInspected += structural.inspected;
+    this.lifecycle.representationCalls += structural.inspected;
+    this.lifecycle.rankingSort2Retained += candidates.length;
 
+    const signatureStartedAt = performance.now();
     const massingSignature = candidateSignatureFor(massingIdentities);
     const candidateSignature = `${massingSignature}:${candidateSignatureFor(candidates)}`;
+    this.recordTiming(this.lifecycle.phases.signature, signatureStartedAt);
     const previous = this.tiles.get(key);
-    if (previous?.candidateSignature === candidateSignature) return;
+    if (previous?.candidateSignature === candidateSignature) {
+      this.lifecycle.unchangedAdmissions += 1;
+      return;
+    }
+    if (this.drawSuppressed) return;
+    this.pendingGeometryStartedAt = performance.now();
     // Premium coverage only owns the close representation. Its tile refinement
     // may alter `candidates`, but the semantic massing identities are unchanged.
     // Preserve that already-uploaded GLB so a detail handoff cannot churn the
@@ -244,7 +439,7 @@ export class ProceduralBuildingRenderer {
       building.footprint.polygons.flatMap((polygon) => polygon.outer)
     );
     if (allPoints.length === 0) {
-      this.tiles.set(key, {
+      this.setRenderedTile(key, {
         irregularChunks: 0,
         buildingCount: 0,
         simpleCount: 0,
@@ -257,6 +452,7 @@ export class ProceduralBuildingRenderer {
         candidateSignature,
         obstructionProfiles: []
       });
+      this.lifecycle.admissions += 1;
       return;
     }
     const originLongitude =
@@ -374,6 +570,7 @@ export class ProceduralBuildingRenderer {
     }
 
     if (massingBuildings.length > 0 && !preserveMassing) {
+      this.lifecycle.tierChanges.massing.admissions += 1;
       void this.simple
         .loadChunk({
           id: `${key}:massing`,
@@ -389,6 +586,7 @@ export class ProceduralBuildingRenderer {
         .catch((error) => reportChunkError(`Unable to build massing tile ${key}.`, error));
     }
     if (structuralBuildings.length > 0) {
+      this.lifecycle.tierChanges.structural.admissions += 1;
       void this.simple
         .loadChunk({
           id: `${key}:structural`,
@@ -411,6 +609,7 @@ export class ProceduralBuildingRenderer {
     );
     remainingFullVertices -= admittedSimple.length * 24;
     if (admittedSimple.length > 0) {
+      this.lifecycle.tierChanges.full.admissions += 1;
       void this.simple
         .loadChunk({
           id: `${key}:full:simple`,
@@ -449,6 +648,7 @@ export class ProceduralBuildingRenderer {
         chunkIndex * MAX_IRREGULAR_BUILDINGS_PER_CHUNK,
         (chunkIndex + 1) * MAX_IRREGULAR_BUILDINGS_PER_CHUNK
       );
+      this.lifecycle.tierChanges.full.admissions += 1;
       void this.simple
         .loadChunk({
           id: `${key}:full:irregular:${chunkIndex}`,
@@ -468,7 +668,7 @@ export class ProceduralBuildingRenderer {
     const hasObstruction = obstruction.length > 0;
     if (hasObstruction) this.viewer.scene.primitives.add(obstruction);
     else obstruction.destroy();
-    this.tiles.set(key, {
+    this.setRenderedTile(key, {
       irregularChunks,
       buildingCount: identities.length,
       simpleCount: admittedSimple.length,
@@ -484,18 +684,37 @@ export class ProceduralBuildingRenderer {
       obstruction: hasObstruction ? obstruction : undefined,
       obstructionProfiles
     });
+    this.lifecycle.admissions += 1;
   }
 
   deactivateTile(key: string, preserveMassing = false): void {
+    const removalStarted = performance.now();
+    this.lifecycle.removalAttempts += 1;
     const tile = this.tiles.get(key);
-    if (!preserveMassing) this.simple.unloadChunk(`${key}:massing`);
-    this.simple.unloadChunk(`${key}:structural`);
-    this.simple.unloadChunk(`${key}:full:simple`);
-    if (tile?.obstruction) this.viewer.scene.primitives.remove(tile.obstruction);
-    for (let chunkIndex = 0; chunkIndex < (tile?.irregularChunks ?? 0); chunkIndex += 1) {
-      this.simple.unloadChunk(`${key}:full:irregular:${chunkIndex}`);
+    try {
+      if (!preserveMassing) {
+        this.simple.unloadChunk(`${key}:massing`);
+        if ((tile?.massingCount ?? 0) > 0) this.lifecycle.tierChanges.massing.removals += 1;
+      }
+      this.simple.unloadChunk(`${key}:structural`);
+      if ((tile?.structuralCount ?? 0) > 0) {
+        this.lifecycle.tierChanges.structural.removals += 1;
+      }
+      this.simple.unloadChunk(`${key}:full:simple`);
+      if ((tile?.simpleCount ?? 0) > 0) this.lifecycle.tierChanges.full.removals += 1;
+      if (tile?.obstruction) this.viewer.scene.primitives.remove(tile.obstruction);
+      for (let chunkIndex = 0; chunkIndex < (tile?.irregularChunks ?? 0); chunkIndex += 1) {
+        this.simple.unloadChunk(`${key}:full:irregular:${chunkIndex}`);
+        this.lifecycle.tierChanges.full.removals += 1;
+      }
+      if (tile) this.lifecycle.removals += 1;
+      if (tile) {
+        this.trackCurrentTile(tile, -1);
+        this.tiles.delete(key);
+      }
+    } finally {
+      this.recordTiming(this.lifecycle.removal, removalStarted);
     }
-    this.tiles.delete(key);
   }
 
   updateNight(state: NightLightingState): void {
@@ -630,7 +849,8 @@ export class ProceduralBuildingRenderer {
       obstructionLights,
       workerMaxMs: chunks.workerMaxMs,
       uploadMaxMs: chunks.uploadMaxMs,
-      transferredBytes: chunks.transferredBytes
+      transferredBytes: chunks.transferredBytes,
+      uploadsInFlight: chunks.uploadsInFlight
     };
   }
 
@@ -638,8 +858,58 @@ export class ProceduralBuildingRenderer {
     return this.simple.queueDepth;
   }
 
+  /** Constant-time cumulative renderer admission/removal attribution. */
+  get lifecycleTelemetry(): ProceduralBuildingLifecycleTelemetry {
+    return {
+      ...this.lifecycle,
+      admission: { ...this.lifecycle.admission },
+      removal: { ...this.lifecycle.removal },
+      tierChanges: {
+        massing: { ...this.lifecycle.tierChanges.massing },
+        structural: { ...this.lifecycle.tierChanges.structural },
+        full: { ...this.lifecycle.tierChanges.full }
+      },
+      current: {
+        ...this.lifecycle.current,
+        massing: { ...this.lifecycle.current.massing },
+        structural: { ...this.lifecycle.current.structural },
+        full: { ...this.lifecycle.current.full }
+      }
+    };
+  }
+
+  /** Constant-time worker/upload/chunk attribution from the backing manager. */
+  get chunkLifecycleTelemetry(): BuildingChunkLifecycleTelemetry {
+    return this.simple.lifecycleTelemetry;
+  }
+
   destroy(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
     this.simple.destroy();
+  }
+
+  private recordTiming(telemetry: ProceduralBuildingTimingTelemetry, startedAt: number): void {
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    telemetry.count += 1;
+    telemetry.lastMs = elapsed;
+    telemetry.totalMs += elapsed;
+    telemetry.maxMs = Math.max(telemetry.maxMs, elapsed);
+  }
+
+  private setRenderedTile(key: string, tile: RenderedBuildingTile): void {
+    this.tiles.set(key, tile);
+    this.trackCurrentTile(tile, 1);
+  }
+
+  private trackCurrentTile(tile: RenderedBuildingTile, direction: 1 | -1): void {
+    const current = this.lifecycle.current;
+    current.activeTiles += direction;
+    current.activeBuildings += direction * tile.buildingCount;
+    current.massing.buildings += direction * tile.massingCount;
+    current.massing.chunks += direction * Number(tile.massingCount > 0);
+    current.structural.buildings += direction * tile.structuralCount;
+    current.structural.chunks += direction * Number(tile.structuralCount > 0);
+    current.full.buildings += direction * (tile.simpleCount + tile.irregularCount);
+    current.full.chunks += direction * (Number(tile.simpleCount > 0) + tile.irregularChunks);
   }
 }

@@ -3,6 +3,7 @@ import {
   SemanticTileStreamer,
   type SemanticStreamPosition,
   type SemanticTileEnvelope,
+  type SemanticTileStreamerLifecycleTelemetry,
   type SemanticTileStreamerStats,
   type SemanticWorldManifest,
   resolveCoverageMode
@@ -79,6 +80,9 @@ export class RoadGraphStreamer {
   }
   get queueDepth() {
     return this.streamer.queueDepth;
+  }
+  get lifecycleTelemetry(): SemanticTileStreamerLifecycleTelemetry {
+    return this.streamer.lifecycleTelemetry;
   }
   get activeTileUrls(): readonly string[] {
     return this.streamer.activeTileUrls;

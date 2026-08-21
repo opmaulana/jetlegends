@@ -14,6 +14,7 @@ import {
   type Viewer
 } from "cesium";
 import type { AirportCatalogEntry, CatalogRunway } from "../data/AirportCatalog";
+import { getWorldPerfIsolationAtBoot } from "../game/WorldPerfBenchmarkConfig";
 import type { AirportElevationFix, RunwayElevationFix } from "./CesiumRunwayElevations";
 
 export const RUNWAY_SURFACE_LIGHT_OFFSET_METERS = 0.08;
@@ -164,12 +165,27 @@ export class CesiumAirportLayer {
   private maximumSurfaceFixtureDelta = 0;
   private readonly forceLightVisibility =
     import.meta.env.DEV &&
+    typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).get("forceAirportLightsVisible") === "1";
+  /**
+   * Immutable DEV benchmark gate. Disabled lights are never allocated, so the
+   * isolation removes both rendering and airport-streaming lifecycle work.
+   */
+  private readonly performanceLightsSuppressed = [
+    "base",
+    "roads-basic",
+    "no-airport-lights"
+  ].includes(getWorldPerfIsolationAtBoot());
+  /** Base/road-only captures exclude the whole procedural airport layer. */
+  private readonly performanceLayerSuppressed = ["base", "roads-basic"].includes(
+    getWorldPerfIsolationAtBoot()
+  );
 
   constructor(private readonly viewer: Viewer) {}
 
   setCatalog(airports: readonly AirportCatalogEntry[]): void {
     this.catalog = airports;
+    if (this.performanceLayerSuppressed) return;
     if (this.focusAirport) {
       this.updateNearby(this.focusAirport.latitude, this.focusAirport.longitude, true);
     }
@@ -183,6 +199,7 @@ export class CesiumAirportLayer {
   showAirport(airport: AirportCatalogEntry, elevations: AirportElevationFix | null = null): void {
     this.focusAirport = airport;
     this.elevations = elevations;
+    if (this.performanceLayerSuppressed) return;
     // Entities built before the survey landed still carry draped centrelines,
     // so drop this field's geometry and rebuild it against the new heights.
     this.removeAirport(airport.id);
@@ -201,6 +218,7 @@ export class CesiumAirportLayer {
    * of lead at Mach 1, far longer than an airport takes to build.
    */
   updateNearby(latitude: number, longitude: number, force = false): void {
+    if (this.performanceLayerSuppressed) return;
     if (!force && Number.isFinite(this.lastLatitude)) {
       const moved = approximateDistanceMeters(
         latitude,
@@ -245,9 +263,11 @@ export class CesiumAirportLayer {
     const bucket = new Set<string>();
     this.airportEntities.set(airport.id, bucket);
     this.buildingBucket = bucket;
-    const lights = new PointPrimitiveCollection();
-    this.viewer.scene.primitives.add(lights);
-    this.lightCollections.set(airport.id, lights);
+    const lights = this.performanceLightsSuppressed ? null : new PointPrimitiveCollection();
+    if (lights) {
+      this.viewer.scene.primitives.add(lights);
+      this.lightCollections.set(airport.id, lights);
+    }
     this.buildingLights = lights;
 
     for (let index = 0; index < airport.runways.length; index += 1) {
@@ -260,7 +280,7 @@ export class CesiumAirportLayer {
     }
     this.buildingBucket = null;
     this.buildingLights = null;
-    this.updateLightCollection(lights);
+    if (lights) this.updateLightCollection(lights);
   }
 
   clear(): void {

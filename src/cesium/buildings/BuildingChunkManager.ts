@@ -12,6 +12,7 @@ import { createBuildingFacadeShader } from "./BuildingFacadeShader";
 import { createBuildingMassingShader } from "./BuildingMassingShader";
 import { createIrregularBuildingFacadeShader } from "./IrregularBuildingFacadeShader";
 import { buildBuildingChunkGlb } from "./buildBuildingChunkGlb";
+import { getWorldPerfIsolationAtBoot } from "../../game/WorldPerfBenchmarkConfig";
 import type {
   BuildingChunkDescriptor,
   BuildingChunkMetrics,
@@ -28,6 +29,8 @@ interface PendingRequest {
   reject: (error: Error) => void;
   startedAt: number;
 }
+
+type BuildingRepresentationTier = NonNullable<BuildingChunkDescriptor["representationTier"]>;
 
 interface LoadedChunk {
   descriptor: BuildingChunkDescriptor;
@@ -54,17 +57,71 @@ export interface BuildingChunkManagerStats {
   uploadLastMs: number;
   uploadMaxMs: number;
   transferredBytes: number;
+  uploadsInFlight: number;
 }
 
 export interface BuildingChunkQueueDepth {
   pendingChunks: number;
   workerQueue: number;
   gpuUploadQueue: number;
+  uploadsInFlight: number;
+}
+
+export interface BuildingChunkTimingTelemetry {
+  count: number;
+  lastMs: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+export interface BuildingChunkTierLifecycleTelemetry {
+  loadRequests: number;
+  residentHits: number;
+  loads: number;
+  unloads: number;
+}
+
+export interface BuildingChunkWorkTelemetry {
+  requests: number;
+  completions: number;
+  failures: number;
+  lastMs: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+/** Constant-time cumulative lifecycle attribution for procedural building chunks. */
+export interface BuildingChunkLifecycleTelemetry {
+  loadRequests: number;
+  residentHits: number;
+  emptyRequests: number;
+  staleResults: number;
+  unloads: number;
+  lruEvictions: number;
+  uploadsInFlight: number;
+  tiers: Record<BuildingRepresentationTier, BuildingChunkTierLifecycleTelemetry>;
+  massingGeneration: BuildingChunkTimingTelemetry;
+  worker: BuildingChunkWorkTelemetry;
+  uploadWait: BuildingChunkWorkTelemetry;
+  upload: BuildingChunkWorkTelemetry;
+  unload: BuildingChunkTimingTelemetry;
 }
 
 interface UploadWaiter {
   resolve: () => void;
   reject: (error: Error) => void;
+}
+
+function createTimingTelemetry(): BuildingChunkTimingTelemetry {
+  return { count: 0, lastMs: 0, totalMs: 0, maxMs: 0 };
+}
+
+function createWorkTelemetry(): BuildingChunkWorkTelemetry {
+  return { requests: 0, completions: 0, failures: 0, lastMs: 0, totalMs: 0, maxMs: 0 };
+}
+
+function createTierTelemetry(): BuildingChunkTierLifecycleTelemetry {
+  return { loadRequests: 0, residentHits: 0, loads: 0, unloads: 0 };
 }
 
 /**
@@ -99,6 +156,26 @@ export class BuildingChunkManager {
   private uploadLastMs = 0;
   private uploadMaxMs = 0;
   private transferredBytes = 0;
+  private uploadsInFlight = 0;
+  private readonly lifecycle: BuildingChunkLifecycleTelemetry = {
+    loadRequests: 0,
+    residentHits: 0,
+    emptyRequests: 0,
+    staleResults: 0,
+    unloads: 0,
+    lruEvictions: 0,
+    uploadsInFlight: 0,
+    tiers: {
+      massing: createTierTelemetry(),
+      structural: createTierTelemetry(),
+      full: createTierTelemetry()
+    },
+    massingGeneration: createTimingTelemetry(),
+    worker: createWorkTelemetry(),
+    uploadWait: createWorkTelemetry(),
+    upload: createWorkTelemetry(),
+    unload: createTimingTelemetry()
+  };
   private simpleVisible = true;
   private irregularVisible = true;
   private tierVisibility = { massing: true, structural: true, full: true };
@@ -111,6 +188,11 @@ export class BuildingChunkManager {
     this.shader = createBuildingFacadeShader();
     this.massingShader = createBuildingMassingShader();
     this.irregularShader = createIrregularBuildingFacadeShader();
+    const emissionEnabled = getWorldPerfIsolationAtBoot() !== "no-building-emission";
+    const emissionValue = emissionEnabled ? 1 : 0;
+    this.shader.setUniform("u_emissionEnabled", emissionValue);
+    this.massingShader.setUniform("u_emissionEnabled", emissionValue);
+    this.irregularShader.setUniform("u_emissionEnabled", emissionValue);
     // Starting no more than one GPU upload per rendered frame prevents a fast
     // network/worker burst from turning into a single long main-thread hitch.
     this.removeUploadPump = this.viewer.scene.postRender.addEventListener(() => {
@@ -137,81 +219,118 @@ export class BuildingChunkManager {
   }
 
   async loadChunk(descriptor: BuildingChunkDescriptor): Promise<Model | undefined> {
+    const tier = this.representationTier(descriptor);
+    this.lifecycle.loadRequests += 1;
+    this.lifecycle.tiers[tier].loadRequests += 1;
     const existing = this.loaded.get(descriptor.id);
     if (existing) {
+      this.lifecycle.residentHits += 1;
+      this.lifecycle.tiers[tier].residentHits += 1;
       existing.lastTouched = performance.now();
       return existing.model;
     }
     if (descriptor.buildings.length === 0 && !descriptor.irregularBuildings?.length) {
+      this.lifecycle.emptyRequests += 1;
       return undefined;
     }
 
     const generation = (this.generations.get(descriptor.id) ?? 0) + 1;
     this.generations.set(descriptor.id, generation);
     const immediateMassing = descriptor.representationTier === "massing";
-    const generated = immediateMassing
-      ? this.generateImmediateMassingChunk(descriptor)
-      : await this.generateChunk(descriptor);
-    if (this.destroyed || this.generations.get(descriptor.id) !== generation) return undefined;
+    let generated: GeneratedChunk;
+    if (immediateMassing) {
+      const massingStarted = performance.now();
+      try {
+        generated = this.generateImmediateMassingChunk(descriptor);
+      } finally {
+        this.recordTiming(this.lifecycle.massingGeneration, massingStarted);
+      }
+    } else {
+      generated = await this.generateChunk(descriptor);
+    }
+    if (this.destroyed || this.generations.get(descriptor.id) !== generation) {
+      this.lifecycle.staleResults += 1;
+      return undefined;
+    }
     if (!immediateMassing) await this.acquireUploadSlot();
-    if (this.destroyed || this.generations.get(descriptor.id) !== generation) return undefined;
+    if (this.destroyed || this.generations.get(descriptor.id) !== generation) {
+      this.lifecycle.staleResults += 1;
+      return undefined;
+    }
 
     const uploadStarted = performance.now();
-    const objectUrl = URL.createObjectURL(new Blob([generated.glb], { type: "model/gltf-binary" }));
-    let model: Model;
+    this.uploadsInFlight += 1;
+    this.lifecycle.uploadsInFlight = this.uploadsInFlight;
+    this.lifecycle.upload.requests += 1;
+    let model: Model | undefined;
     try {
+      const objectUrl = URL.createObjectURL(
+        new Blob([generated.glb], { type: "model/gltf-binary" })
+      );
       const origin = Cartesian3.fromDegrees(
         descriptor.longitudeDegrees,
         descriptor.latitudeDegrees,
         descriptor.originHeightMeters
       );
-      model = await Model.fromGltfAsync({
-        url: objectUrl,
-        modelMatrix: Transforms.eastNorthUpToFixedFrame(origin),
-        upAxis: Axis.Z,
-        forwardAxis: Axis.X,
-        customShader:
-          descriptor.representationTier === "massing"
-            ? this.massingShader
-            : descriptor.irregularBuildings?.length
-              ? this.irregularShader
-              : this.shader,
-        allowPicking: false,
-        asynchronous: true,
-        incrementallyLoadTextures: false,
-        releaseGltfJson: true,
-        cull: true,
-        backFaceCulling: true,
-        // The mass tier is a distant/aggregate existence layer. Shadow lookup
-        // over every proxy fragment costs more than the visual information it
-        // can carry; structural/full and premium buildings retain shadows.
-        shadows:
-          descriptor.representationTier === "massing"
-            ? ShadowMode.DISABLED
-            : ShadowMode.RECEIVE_ONLY,
-        enableVerticalExaggeration: false,
-        distanceDisplayCondition: this.distanceDisplayCondition(descriptor)
+      try {
+        model = await Model.fromGltfAsync({
+          url: objectUrl,
+          modelMatrix: Transforms.eastNorthUpToFixedFrame(origin),
+          upAxis: Axis.Z,
+          forwardAxis: Axis.X,
+          customShader:
+            descriptor.representationTier === "massing"
+              ? this.massingShader
+              : descriptor.irregularBuildings?.length
+                ? this.irregularShader
+                : this.shader,
+          allowPicking: false,
+          asynchronous: true,
+          incrementallyLoadTextures: false,
+          releaseGltfJson: true,
+          cull: true,
+          backFaceCulling: true,
+          // The mass tier is a distant/aggregate existence layer. Shadow lookup
+          // over every proxy fragment costs more than the visual information it
+          // can carry; structural/full and premium buildings retain shadows.
+          shadows:
+            descriptor.representationTier === "massing"
+              ? ShadowMode.DISABLED
+              : ShadowMode.RECEIVE_ONLY,
+          enableVerticalExaggeration: false,
+          distanceDisplayCondition: this.distanceDisplayCondition(descriptor)
+        });
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+
+      if (this.destroyed || this.generations.get(descriptor.id) !== generation) {
+        this.lifecycle.staleResults += 1;
+        if (!model.isDestroyed()) model.destroy();
+        return undefined;
+      }
+
+      this.viewer.scene.primitives.add(model);
+      this.loaded.set(descriptor.id, {
+        descriptor,
+        model,
+        lastTouched: performance.now(),
+        metrics: generated.metrics
       });
+      this.lifecycle.tiers[tier].loads += 1;
+      this.lifecycle.upload.completions += 1;
+      this.evictLeastRecentlyUsed();
+      return model;
+    } catch (error) {
+      this.lifecycle.upload.failures += 1;
+      throw error;
     } finally {
-      URL.revokeObjectURL(objectUrl);
+      this.uploadsInFlight -= 1;
+      this.lifecycle.uploadsInFlight = this.uploadsInFlight;
+      this.recordWorkTiming(this.lifecycle.upload, uploadStarted);
+      this.uploadLastMs = this.lifecycle.upload.lastMs;
+      this.uploadMaxMs = this.lifecycle.upload.maxMs;
     }
-
-    if (this.destroyed || this.generations.get(descriptor.id) !== generation) {
-      if (!model.isDestroyed()) model.destroy();
-      return undefined;
-    }
-
-    this.viewer.scene.primitives.add(model);
-    this.loaded.set(descriptor.id, {
-      descriptor,
-      model,
-      lastTouched: performance.now(),
-      metrics: generated.metrics
-    });
-    this.uploadLastMs = performance.now() - uploadStarted;
-    this.uploadMaxMs = Math.max(this.uploadMaxMs, this.uploadLastMs);
-    this.evictLeastRecentlyUsed();
-    return model;
   }
 
   setUploadBudget(uploadsPerFrame: number): void {
@@ -312,8 +431,15 @@ export class BuildingChunkManager {
     this.generations.set(chunkId, (this.generations.get(chunkId) ?? 0) + 1);
     const chunk = this.loaded.get(chunkId);
     if (!chunk) return;
-    this.loaded.delete(chunkId);
-    this.viewer.scene.primitives.remove(chunk.model);
+    const started = performance.now();
+    try {
+      this.loaded.delete(chunkId);
+      this.viewer.scene.primitives.remove(chunk.model);
+      this.lifecycle.unloads += 1;
+      this.lifecycle.tiers[this.representationTier(chunk.descriptor)].unloads += 1;
+    } finally {
+      this.recordTiming(this.lifecycle.unload, started);
+    }
   }
 
   setNightFactor(factor: number): void {
@@ -367,7 +493,7 @@ export class BuildingChunkManager {
     }
     return {
       residentChunks: this.loaded.size,
-      pendingChunks: this.pending.size + this.uploadWaiters.length,
+      pendingChunks: this.pending.size + this.uploadWaiters.length + this.uploadsInFlight,
       workerQueue: this.pending.size,
       gpuUploadQueue: this.uploadWaiters.length,
       vertices,
@@ -377,16 +503,35 @@ export class BuildingChunkManager {
       workerMaxMs: this.workerMaxMs,
       uploadLastMs: this.uploadLastMs,
       uploadMaxMs: this.uploadMaxMs,
-      transferredBytes: this.transferredBytes
+      transferredBytes: this.transferredBytes,
+      uploadsInFlight: this.uploadsInFlight
     };
   }
 
   /** Constant-time queue counters for the per-frame governor and benchmark sampler. */
   get queueDepth(): BuildingChunkQueueDepth {
     return {
-      pendingChunks: this.pending.size + this.uploadWaiters.length,
+      pendingChunks: this.pending.size + this.uploadWaiters.length + this.uploadsInFlight,
       workerQueue: this.pending.size,
-      gpuUploadQueue: this.uploadWaiters.length
+      gpuUploadQueue: this.uploadWaiters.length,
+      uploadsInFlight: this.uploadsInFlight
+    };
+  }
+
+  /** Constant-time cumulative attribution; callers receive a snapshot copy. */
+  get lifecycleTelemetry(): BuildingChunkLifecycleTelemetry {
+    return {
+      ...this.lifecycle,
+      tiers: {
+        massing: { ...this.lifecycle.tiers.massing },
+        structural: { ...this.lifecycle.tiers.structural },
+        full: { ...this.lifecycle.tiers.full }
+      },
+      massingGeneration: { ...this.lifecycle.massingGeneration },
+      worker: { ...this.lifecycle.worker },
+      uploadWait: { ...this.lifecycle.uploadWait },
+      upload: { ...this.lifecycle.upload },
+      unload: { ...this.lifecycle.unload }
     };
   }
 
@@ -398,6 +543,8 @@ export class BuildingChunkManager {
     for (const worker of this.workers) worker.terminate();
     this.workers.length = 0;
     for (const request of this.pending.values()) {
+      this.lifecycle.worker.failures += 1;
+      this.recordWorkTiming(this.lifecycle.worker, request.startedAt);
       request.reject(new Error("BuildingChunkManager was destroyed."));
     }
     this.pending.clear();
@@ -412,8 +559,21 @@ export class BuildingChunkManager {
 
   private acquireUploadSlot(): Promise<void> {
     if (this.destroyed) return Promise.reject(new Error("BuildingChunkManager was destroyed."));
+    const started = performance.now();
+    this.lifecycle.uploadWait.requests += 1;
     return new Promise<void>((resolve, reject) => {
-      this.uploadWaiters.push({ resolve, reject });
+      this.uploadWaiters.push({
+        resolve: () => {
+          this.lifecycle.uploadWait.completions += 1;
+          this.recordWorkTiming(this.lifecycle.uploadWait, started);
+          resolve();
+        },
+        reject: (error) => {
+          this.lifecycle.uploadWait.failures += 1;
+          this.recordWorkTiming(this.lifecycle.uploadWait, started);
+          reject(error);
+        }
+      });
     });
   }
 
@@ -454,6 +614,7 @@ export class BuildingChunkManager {
       longitudeDegrees: descriptor.longitudeDegrees,
       latitudeDegrees: descriptor.latitudeDegrees
     };
+    this.lifecycle.worker.requests += 1;
     return new Promise<GeneratedChunk>((resolve, reject) => {
       this.pending.set(requestId, { resolve, reject, startedAt: performance.now() });
       const worker = this.workers[this.nextWorker];
@@ -479,10 +640,14 @@ export class BuildingChunkManager {
     const request = this.pending.get(response.requestId);
     if (!request) return;
     this.pending.delete(response.requestId);
-    this.workerLastMs = performance.now() - request.startedAt;
-    this.workerMaxMs = Math.max(this.workerMaxMs, this.workerLastMs);
-    if ("error" in response) request.reject(new Error(response.error));
-    else {
+    this.recordWorkTiming(this.lifecycle.worker, request.startedAt);
+    this.workerLastMs = this.lifecycle.worker.lastMs;
+    this.workerMaxMs = this.lifecycle.worker.maxMs;
+    if ("error" in response) {
+      this.lifecycle.worker.failures += 1;
+      request.reject(new Error(response.error));
+    } else {
+      this.lifecycle.worker.completions += 1;
       this.transferredBytes += response.glb.byteLength;
       request.resolve({ glb: response.glb, metrics: response.metrics });
     }
@@ -494,6 +659,28 @@ export class BuildingChunkManager {
     for (const chunk of this.loaded.values()) {
       if (!oldest || chunk.lastTouched < oldest.lastTouched) oldest = chunk;
     }
-    if (oldest) this.unloadChunk(oldest.descriptor.id);
+    if (oldest) {
+      this.lifecycle.lruEvictions += 1;
+      this.unloadChunk(oldest.descriptor.id);
+    }
+  }
+
+  private representationTier(descriptor: BuildingChunkDescriptor): BuildingRepresentationTier {
+    return descriptor.representationTier ?? "full";
+  }
+
+  private recordTiming(telemetry: BuildingChunkTimingTelemetry, startedAt: number): void {
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    telemetry.count += 1;
+    telemetry.lastMs = elapsed;
+    telemetry.totalMs += elapsed;
+    telemetry.maxMs = Math.max(telemetry.maxMs, elapsed);
+  }
+
+  private recordWorkTiming(telemetry: BuildingChunkWorkTelemetry, startedAt: number): void {
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    telemetry.lastMs = elapsed;
+    telemetry.totalMs += elapsed;
+    telemetry.maxMs = Math.max(telemetry.maxMs, elapsed);
   }
 }

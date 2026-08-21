@@ -19,6 +19,16 @@ export interface CivilizationRenderBudget {
   roadGlowRadius: number;
   streetLampDensity: number;
   streetLampDetailRadius: number;
+  /**
+   * Scene-wide ceiling on individual street-lamp billboards.
+   *
+   * Fixtures are the near-field night representation; corridor glow and the
+   * building/Earth-at-Night emission carry the city at range. Without a global
+   * ceiling every resident road tile materialised its own full fixture set, so
+   * dense London admitted ~9,500 height-clamped billboards across 67 collections
+   * and cost ~5.7 ms of Cesium render CPU per frame.
+   */
+  maxStreetLampInstances: number;
   trafficFlowDensity: number;
   trafficIndividualRadius: number;
   maxTrafficInstances: number;
@@ -168,7 +178,8 @@ function stagedPressure(pressure: number, start: number, end: number): number {
   return clamp01((pressure - start) / Math.max(0.001, end - start));
 }
 
-function budgetFor(
+/** Pure quality-pressure -> render budget mapping. Exported for policy tests. */
+export function budgetFor(
   quality: VisualQuality,
   qualityPressure: number,
   bottleneck: FrameBottleneck
@@ -211,6 +222,19 @@ function budgetFor(
     roadGlowRadius: 45_000 + detail * 105_000,
     streetLampDensity: 0.12 + detail * 0.88,
     streetLampDetailRadius: 4_000 + detail * 26_000,
+    // Emergency resident-cost ceiling, not a normal quality lever. Keeping it
+    // independent of `qualityPressure` severs the governor -> lamp population
+    // -> rebuild cost -> governor feedback loop. The renderer's physical LOD
+    // normally stays below this; only sustained pathological population can
+    // engage its discrete guard tiers.
+    maxStreetLampInstances:
+      quality === "low"
+        ? 4_000
+        : quality === "medium"
+          ? 5_000
+          : quality === "high"
+            ? 5_500
+            : 6_000,
     trafficFlowDensity: 0.42 + detail * 0.58,
     trafficIndividualRadius: 5_000 + detail * 35_000,
     maxTrafficInstances: Math.round(240 + detail * 1_760),

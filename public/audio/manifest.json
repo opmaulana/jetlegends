@@ -1,0 +1,203 @@
+{
+  "generatedBy": "scripts/audio/build-audio-assets.mjs",
+  "sampleRate": 24000,
+  "totalBytes": 1479134,
+  "assets": [
+    {
+      "id": "engine-idle",
+      "file": "engine-idle.wav",
+      "kind": "loop",
+      "channels": 1,
+      "sampleRate": 24000,
+      "durationSeconds": 3,
+      "rmsDb": -21,
+      "peakDb": -7.6,
+      "bytes": 144044,
+      "sha256": "8439cb2809f7aabe",
+      "source": "freesound_community-f16-takeoff-4-32368.mp3",
+      "credit": "Freesound Community — “F16 takeoff 4” (Pixabay 32368)",
+      "cut": {
+        "fromSeconds": 28.9,
+        "searchedSeconds": [
+          28,
+          37
+        ],
+        "loopDeviationDb": 1.35
+      }
+    },
+    {
+      "id": "engine-military",
+      "file": "engine-military.wav",
+      "kind": "loop",
+      "channels": 1,
+      "sampleRate": 24000,
+      "durationSeconds": 3,
+      "rmsDb": -18,
+      "peakDb": -5.7,
+      "bytes": 144044,
+      "sha256": "c33fff43f4a179d1",
+      "source": "cryptowista-airplane-jet-aircraft-take-off-121951.mp3",
+      "credit": "cryptowista — “Airplane jet aircraft take off” (Pixabay 121951)",
+      "cut": {
+        "fromSeconds": 8.2,
+        "searchedSeconds": [
+          6,
+          16
+        ],
+        "loopDeviationDb": 1.28
+      }
+    },
+    {
+      "id": "engine-afterburner",
+      "file": "engine-afterburner.wav",
+      "kind": "loop",
+      "channels": 1,
+      "sampleRate": 24000,
+      "durationSeconds": 3,
+      "rmsDb": -15,
+      "peakDb": -3,
+      "bytes": 144044,
+      "sha256": "412f7e9d9b355035",
+      "source": "freesound_community-afterburner-100712.mp3",
+      "credit": "Freesound Community — “Afterburner” (Pixabay 100712)",
+      "cut": {
+        "fromSeconds": 2.1,
+        "searchedSeconds": [
+          1.6,
+          5.6
+        ],
+        "loopDeviationDb": 0.64
+      }
+    },
+    {
+      "id": "airfield-ambience",
+      "file": "airfield-ambience.wav",
+      "kind": "loop",
+      "channels": 1,
+      "sampleRate": 24000,
+      "durationSeconds": 6,
+      "rmsDb": -27,
+      "peakDb": -15.2,
+      "bytes": 288044,
+      "sha256": "f5d3bf0854c7bc20",
+      "source": "freesound_community-fighter-jets-passing-overhead-30115.mp3",
+      "credit": "Freesound Community — “Fighter jets passing overhead” (Pixabay 30115)",
+      "cut": {
+        "fromSeconds": 15.75,
+        "searchedSeconds": [
+          14,
+          29
+        ],
+        "loopDeviationDb": 0.97
+      }
+    },
+    {
+      "id": "takeoff-roll",
+      "file": "takeoff-roll.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 14,
+      "rmsDb": -18,
+      "peakDb": -2.9,
+      "bytes": 197277,
+      "sha256": "a4a157e2d100c67b",
+      "source": "cryptowista-airplane-jet-aircraft-take-off-121951.mp3",
+      "credit": "cryptowista — “Airplane jet aircraft take off” (Pixabay 121951)",
+      "cut": {
+        "fromSeconds": 1.5,
+        "toSeconds": 15.5
+      }
+    },
+    {
+      "id": "burner-light",
+      "file": "burner-light.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 1.6,
+      "rmsDb": -16,
+      "peakDb": -1.5,
+      "bytes": 23565,
+      "sha256": "ffb4e1b61f99325c",
+      "source": "freesound_community-afterburner-100712.mp3",
+      "credit": "Freesound Community — “Afterburner” (Pixabay 100712)",
+      "cut": {
+        "fromSeconds": 0,
+        "toSeconds": 1.6
+      }
+    },
+    {
+      "id": "flyby-near",
+      "file": "flyby-near.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 10,
+      "rmsDb": -22.3,
+      "peakDb": -1,
+      "bytes": 141165,
+      "sha256": "bf53b7fc48070cd5",
+      "source": "freesound_community-f16-takeoff-4-32368.mp3",
+      "credit": "Freesound Community — “F16 takeoff 4” (Pixabay 32368)",
+      "cut": {
+        "fromSeconds": 36.5,
+        "toSeconds": 46.5
+      }
+    },
+    {
+      "id": "flyby-far",
+      "file": "flyby-far.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 12.5,
+      "rmsDb": -20,
+      "peakDb": -3.6,
+      "bytes": 176109,
+      "sha256": "0d0630c1fd4a29a8",
+      "source": "freesound_community-fighter-jet-aircraft-fly-by-synthesised-31710.mp3",
+      "credit": "Freesound Community — “Fighter jet aircraft fly-by, synthesised” (Pixabay 31710)",
+      "cut": {
+        "fromSeconds": 16.5,
+        "toSeconds": 29
+      }
+    },
+    {
+      "id": "pass-overhead",
+      "file": "pass-overhead.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 6.2,
+      "rmsDb": -17,
+      "peakDb": -3,
+      "bytes": 88077,
+      "sha256": "3ccf31677b26a147",
+      "source": "freesound_community-fighter-jets-passing-overhead-30115.mp3",
+      "credit": "Freesound Community — “Fighter jets passing overhead” (Pixabay 30115)",
+      "cut": {
+        "fromSeconds": 8.8,
+        "toSeconds": 15
+      }
+    },
+    {
+      "id": "spool-down",
+      "file": "spool-down.mp3",
+      "kind": "one-shot",
+      "channels": 2,
+      "sampleRate": 24000,
+      "durationSeconds": 9.4,
+      "rmsDb": -21.7,
+      "peakDb": -1,
+      "bytes": 132765,
+      "sha256": "abdca2786803ea51",
+      "source": "freesound_community-jet-engine-powering-down-101014.mp3",
+      "credit": "Freesound Community — “Jet engine powering down” (Pixabay 101014)",
+      "cut": {
+        "fromSeconds": 0,
+        "toSeconds": 9.4
+      }
+    }
+  ]
+}

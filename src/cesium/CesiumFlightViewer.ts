@@ -27,6 +27,7 @@ import {
 import type { SkyModelState } from "../game/SkyModel";
 import { civilizationLodWeights, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
+import { getWorldPerfIsolationAtBoot } from "../game/WorldPerfBenchmarkConfig";
 import { warmSpawnWorld, type SpawnWorldResult } from "../world/semantic";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
@@ -410,6 +411,15 @@ export async function createCesiumFlightViewer(
   container: Element | string,
   config: CesiumFlightConfig = readCesiumFlightConfig()
 ): Promise<CesiumFlightRuntime> {
+  const worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
+  const suppressSemanticCivilization = worldPerformanceIsolation === "base";
+  const suppressBuildingTileset = [
+    "base",
+    "roads-basic",
+    "no-buildings",
+    "massing-only",
+    "no-osm-buildings"
+  ].includes(worldPerformanceIsolation);
   const requestedWorldSource = config.worldSource;
   const configuredWorldSource = resolveCesiumWorldSource(
     requestedWorldSource,
@@ -633,8 +643,9 @@ export async function createCesiumFlightViewer(
     // geometry rather than by a global "is it night for the player" flag, which
     // would be wrong for any camera seeing more than one time zone. Its LOD alpha
     // reaches zero before local magnification; see `earthAtNightAlphaFor`.
+    const suppressEarthAtNight = worldPerformanceIsolation === "no-earth-night";
     let earthAtNight: ImageryLayer | undefined;
-    if (planetImageryPlan(worldSource).earthAtNight && config.useIon) {
+    if (planetImageryPlan(worldSource).earthAtNight && config.useIon && !suppressEarthAtNight) {
       const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
         // Once, not per frame. Losing city lights costs a flourish; Cesium's globe
         // lighting still darkens Sentinel, so the night side stays night.
@@ -664,7 +675,12 @@ export async function createCesiumFlightViewer(
     // hangar and tower outlines. Coverage is uneven — sparse or absent at small
     // fields like Lukla — so AirportAssetKit stays as the fallback.
     let osmBuildings: Cesium3DTileset | undefined;
-    if (cesiumWorldLoadPlan(worldSource).osmBuildings && config.useIon && config.osmBuildings) {
+    if (
+      cesiumWorldLoadPlan(worldSource).osmBuildings &&
+      config.useIon &&
+      config.osmBuildings &&
+      !suppressBuildingTileset
+    ) {
       try {
         osmBuildings = await createOsmBuildingsAsync();
         configureBuildingStreaming(osmBuildings);
@@ -680,7 +696,7 @@ export async function createCesiumFlightViewer(
     // tiles answer where roads and buildings exist; no cartographic raster is
     // permitted in either globe mode.
     const semanticCivilization =
-      globe && config.semanticWorld
+      globe && config.semanticWorld && !suppressSemanticCivilization
         ? await SemanticCivilizationSystem.create({
             viewer,
             manifestUrl: config.semanticWorldManifestUrl,
@@ -761,7 +777,17 @@ export class CesiumFlightPerformanceController {
   private lastAdjustmentMs = 0;
   private lastResolutionScaleChangeMs = Number.NEGATIVE_INFINITY;
   private removePostRender?: () => void;
+  private removeSurfaceProgress?: () => void;
+  private readonly removeTilesetEvents: Array<() => void> = [];
   private proceduralOpacity = 1;
+  private surfaceTilesPending = 0;
+  private surfaceTilesQueued = 0;
+  private surfaceTilesSettled = 0;
+  private surfaceProgressEvents = 0;
+  private googleTilesLoaded = 0;
+  private googleTilesUnloaded = 0;
+  private osmTilesLoaded = 0;
+  private osmTilesUnloaded = 0;
 
   constructor(
     private readonly viewer: Viewer,
@@ -789,6 +815,62 @@ export class CesiumFlightPerformanceController {
     this.removePostRender = this.viewer.scene.postRender.addEventListener(() =>
       this.onPostRender()
     );
+    const globe = this.viewer.scene.globe;
+    if (globe) {
+      this.removeSurfaceProgress = globe.tileLoadProgressEvent.addEventListener(
+        (pending: number) => {
+          const next = Math.max(0, pending);
+          if (next > this.surfaceTilesPending)
+            this.surfaceTilesQueued += next - this.surfaceTilesPending;
+          else this.surfaceTilesSettled += this.surfaceTilesPending - next;
+          this.surfaceTilesPending = next;
+          this.surfaceProgressEvents += 1;
+        }
+      );
+    }
+    if (this.googlePhotorealistic) {
+      this.removeTilesetEvents.push(
+        this.googlePhotorealistic.tileLoad.addEventListener(() => {
+          this.googleTilesLoaded += 1;
+        }),
+        this.googlePhotorealistic.tileUnload.addEventListener(() => {
+          this.googleTilesUnloaded += 1;
+        })
+      );
+    }
+    if (this.osmBuildings) {
+      this.removeTilesetEvents.push(
+        this.osmBuildings.tileLoad.addEventListener(() => {
+          this.osmTilesLoaded += 1;
+        }),
+        this.osmBuildings.tileUnload.addEventListener(() => {
+          this.osmTilesUnloaded += 1;
+        })
+      );
+    }
+  }
+
+  /** Constant-time lifecycle counters for terrain/imagery and premium tiles. */
+  get cesiumStreamingTelemetry(): {
+    surfaceTilesPending: number;
+    surfaceTilesQueued: number;
+    surfaceTilesSettled: number;
+    surfaceProgressEvents: number;
+    googleTilesLoaded: number;
+    googleTilesUnloaded: number;
+    osmTilesLoaded: number;
+    osmTilesUnloaded: number;
+  } {
+    return {
+      surfaceTilesPending: this.surfaceTilesPending,
+      surfaceTilesQueued: this.surfaceTilesQueued,
+      surfaceTilesSettled: this.surfaceTilesSettled,
+      surfaceProgressEvents: this.surfaceProgressEvents,
+      googleTilesLoaded: this.googleTilesLoaded,
+      googleTilesUnloaded: this.googleTilesUnloaded,
+      osmTilesLoaded: this.osmTilesLoaded,
+      osmTilesUnloaded: this.osmTilesUnloaded
+    };
   }
 
   /** Planet-imagery telemetry for the development panel. */
@@ -1019,11 +1101,32 @@ export class CesiumFlightPerformanceController {
     return this.semanticCivilization?.frameProfile;
   }
 
+  get civilizationAttributionTelemetry() {
+    return this.semanticCivilization?.attributionTelemetry;
+  }
+
   get adaptiveRenderTelemetry(): { terrainSse: number; osmBuildingSse: number } {
     return {
       terrainSse: this.viewer.scene.globe?.maximumScreenSpaceError ?? 0,
       osmBuildingSse: this.osmBuildings?.maximumScreenSpaceError ?? 0
     };
+  }
+
+  get generatedFillProfile(): Readonly<Record<string, number>> | undefined {
+    return this.semanticCivilization?.generatedFillProfile;
+  }
+
+  get generatedFallbackDistribution(): Readonly<Record<string, number>> | undefined {
+    return this.semanticCivilization?.generatedFallbackDistribution;
+  }
+
+  get roadClearancePreparation(): Readonly<Record<string, number>> | undefined {
+    return this.semanticCivilization?.roadClearancePreparation;
+  }
+
+  /** DEV causal experiment: stop building lifecycle mutation mid-benchmark. */
+  freezeBuildingLifecycle(frozen: boolean): void {
+    this.semanticCivilization?.freezeBuildingLifecycle(frozen);
   }
 
   get civilizationDebug(): CivilizationDebugMode {
@@ -1037,6 +1140,9 @@ export class CesiumFlightPerformanceController {
   destroy(): void {
     this.removePostRender?.();
     this.removePostRender = undefined;
+    this.removeSurfaceProgress?.();
+    this.removeSurfaceProgress = undefined;
+    for (const remove of this.removeTilesetEvents.splice(0)) remove();
   }
 
   private onPostRender(): void {

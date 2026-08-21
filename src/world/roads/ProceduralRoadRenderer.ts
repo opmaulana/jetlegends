@@ -25,6 +25,10 @@ import {
 } from "cesium";
 import type { NightLightingState } from "../night";
 import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
+import {
+  getWorldPerfIsolationAtBoot,
+  isWorldPerfBenchmarkActiveAtBoot
+} from "../../game/WorldPerfBenchmarkConfig";
 import { activeRoadFlags, resolveRoadWidth, roadSurfaceAt } from "./RoadSemantics";
 import {
   ROAD_SURFACE_BIAS_METERS,
@@ -33,19 +37,107 @@ import {
   roadSurfaceEnabledAt
 } from "./RoadLod";
 import { buildMetricRoadRibbon } from "./MetricRoadGeometry";
+import { roadLightingProfile, roadStableUnit } from "./RoadNightLighting";
 import {
-  deterministicRoadLightFixtures,
-  roadLightingProfile,
-  roadStableUnit
-} from "./RoadNightLighting";
+  LAMP_EMERGENCY_TIERS,
+  LAMP_GUARD_ENTER_RATIO,
+  LAMP_GUARD_EXIT_RATIO,
+  LAMP_NORMAL_DENSITY_SCALE,
+  connectorLampFixtureSelected,
+  countSelectedLampFixtures,
+  lampAltitudeBandFor,
+  lampAltitudeProfile,
+  lampBandDensity,
+  lampBandForRatio,
+  lampDensityBand,
+  lampHorizonState,
+  lampSemanticBand,
+  lampSpeedBandFor,
+  lampSpeedProfile,
+  nextLampGuardTier,
+  roadLampFixtureMetadata,
+  roadLampFixtureSelected,
+  type RoadLampFixtureMetadata
+} from "./RoadLampLod";
 import {
   createRoadTrafficStreams,
   RoadTrafficSystem,
   type RoadTrafficStream
 } from "./RoadTrafficSystem";
-import type { RoadGraphTile, RoadSegment, RoadSurface } from "./RoadGraph";
+import type { RoadClass, RoadGraphTile, RoadSegment, RoadSurface } from "./RoadGraph";
+
+export {
+  LAMP_ALTITUDE_PROFILES,
+  LAMP_ALTITUDE_HYSTERESIS_METERS,
+  LAMP_DENSITY_BANDS,
+  LAMP_EMERGENCY_TIERS,
+  LAMP_GUARD_DWELL,
+  LAMP_GUARD_ENTER_RATIO,
+  LAMP_GUARD_EXIT_RATIO,
+  LAMP_GUARD_RECOVER_DWELL,
+  LAMP_HORIZON_EXIT_RATIO,
+  LAMP_NORMAL_DENSITY_SCALE,
+  LAMP_SPEED_PROFILES,
+  LAMP_SPEED_HYSTERESIS_METERS_PER_SECOND,
+  connectorLampFixtureSelected,
+  countSelectedLampFixtures,
+  lampAltitudeBandFor,
+  lampAltitudeProfile,
+  lampBandDensity,
+  lampBandForRatio,
+  lampClassRank,
+  lampDensityBand,
+  lampHorizonState,
+  lampPrioritisedSegments,
+  lampRoadDensityThreshold,
+  lampSemanticBand,
+  lampSpeedBandFor,
+  lampSpeedProfile,
+  nextLampGuardTier,
+  roadLampFixtureMetadata,
+  roadLampFixtureSelected
+} from "./RoadLampLod";
+
+/** Tile centroid in ECEF. Cheap average of segment vertices; computed once. */
+export function roadTileCenterECEF(tile: RoadGraphTile): Cartesian3 {
+  let latitude = 0;
+  let longitude = 0;
+  let count = 0;
+  for (const segment of tile.segments) {
+    for (const point of segment.geometry) {
+      latitude += point.latitude;
+      longitude += point.longitude;
+      count += 1;
+    }
+  }
+  if (count === 0) return Cartesian3.fromDegrees(0, 0, 0);
+  return Cartesian3.fromDegrees(longitude / count, latitude / count, 0);
+}
+
+/**
+ * Whether the scene is dark enough for individual fixtures to exist at all.
+ *
+ * Shared by the allocation pass and the build so the two can never disagree:
+ * allocating on a stricter test than the builder uses silently extinguishes
+ * street lighting rather than moving it to the aggregate representation.
+ */
+export function individualLampsEligible(state: NightLightingState): boolean {
+  return (
+    state.nightFactor > 0.2 &&
+    state.majorRoadGlowWeight + state.localRoadGlowWeight > 0.05 &&
+    state.streetLampWeight > 0.01
+  );
+}
+
+/** Lamp planner cadence. Far slower than the frame loop, fast enough to lead a jet. */
+export const LAMP_PLAN_INTERVAL_MS = 500;
+/** Camera movement below this never re-plans: taxiing must not reshuffle the city. */
+export const LAMP_PLAN_MOVE_METERS = 400;
+/** A jump this large is a teleport/rebase and re-plans immediately, throttle or not. */
+export const LAMP_PLAN_REBASE_METERS = 20_000;
 
 interface RenderedRoadTile {
+  key: string;
   data: RoadGraphTile;
   dataVertices: number;
   surface?: GroundPolylinePrimitive;
@@ -63,7 +155,6 @@ interface RenderedRoadTile {
   lastLampBand: number;
   lastEmissionBand: number;
   lastQuality: NightLightingState["quality"];
-  lastBudgetBand: number;
   renderedSegments: number;
   renderedVertices: number;
   renderedTriangles: number;
@@ -73,6 +164,36 @@ interface RenderedRoadTile {
   glowSegments: number;
   glowVertices: number;
   glowAnchors: Cartesian3[];
+  /** Tile centroid in ECEF, for lamp-horizon distance. Computed once. */
+  centerECEF: Cartesian3;
+  /** Fixture density this tile currently materialises, 0 = none. */
+  lampDensity: number;
+  /** Quantised `lampDensity`, so small drift never rebuilds. */
+  lastLampDensityBand: number;
+  /** Spatial band index, retained for hysteresis across re-plans. */
+  lampBandIndex: number;
+  /** Exact deterministic fixture yield; no Cesium objects, regenerated only on semantic change. */
+  lampFixtures?: RoadLampFixtureMetadata;
+  /** Target selected population under the current physical plan. */
+  selectedLampFixtures: number;
+  selectedConnectorLamps: number;
+  /** Actually resident billboard populations (may lag target while the queue drains). */
+  materializedLampFixtures: number;
+  materializedConnectorLamps: number;
+  materializedLampSemanticBand: number;
+  /** Maximum cheap-display distance baked into this tile's current collection. */
+  lampDisplayRadius: number;
+  /** Whether the tile is currently inside the lamp horizon (hysteresis state). */
+  lampsInHorizon: boolean;
+  farSurfaceSegments: number;
+  nearSurfaceSegments: number;
+  shoulderSegments: number;
+  markingSegments: number;
+  bridgeSegments: number;
+  semanticSegments: number;
+  connectorJunctions: number;
+  connectorJunctionTriangles: number;
+  classCounts: RoadClassAttributionTelemetry;
 }
 
 export interface ProceduralRoadStats {
@@ -88,6 +209,51 @@ export interface ProceduralRoadStats {
   roadLightInstances: number;
   generatedLampInstances: number;
   visibleLampInstances: number;
+  candidateLampFixtures: number;
+  selectedLampFixtures: number;
+  materializedLampBillboards: number;
+  visibleLampBillboards: number;
+  connectorLampCandidates: number;
+  connectorLampSelected: number;
+  connectorLampMaterialized: number;
+  connectorLampVisible: number;
+  lampCollections: number;
+  /** Lamp collections removed and destroyed during this renderer lifetime. */
+  destroyedLampCollections: number;
+  /** Live tile-owned lamp collections still present in scene.primitives. */
+  sceneLampPrimitiveOwners: number;
+  /** Road tiles inside the individual-fixture horizon. */
+  lampHorizonTiles: number;
+  /** Road tiles that own a billboard collection. */
+  lampMaterializedTiles: number;
+  /** Resident road tiles deliberately carrying no individual fixtures. */
+  lampSkippedTiles: number;
+  /** Scene-wide fixture ceiling currently in force. */
+  lampInstanceBudget: number;
+  /** Emergency guard tier index, 0 = guard not engaged. */
+  lampGuardTier: number;
+  lampGuardTierScale: number;
+  lampEmergencyTierChanges: number;
+  /** Planner's estimate of fixture population from cached tile yields. */
+  lampEstimatedFixtures: number;
+  lampTriggerEligibility: number;
+  lampTriggerBudget: number;
+  lampTriggerTileCount: number;
+  lampDensityChanges: number;
+  lampPhysicalPlanChanges: number;
+  lampTileAdmissions: number;
+  lampTileRemovals: number;
+  lampAltitudeBand: number;
+  lampSpeedBand: number;
+  lampPrewarmMeters: number;
+  /** Planner passes that actually recomputed. */
+  lampPlanPasses: number;
+  /** Planner calls skipped by the cadence throttle. */
+  lampPlanSkippedThrottle: number;
+  /** Planner calls skipped because nothing material moved. */
+  lampPlanSkippedStationary: number;
+  /** Road tiles awaiting an expensive rebuild. */
+  roadRebuildQueueDepth: number;
   eligibleLitRoads: number;
   roadGlowSegments: number;
   visibleRoadGlowSegments: number;
@@ -97,6 +263,471 @@ export interface ProceduralRoadStats {
   trafficInstances: number;
   drawBatches: number;
 }
+
+export interface LampStabilityTelemetry {
+  physicalPlanChanges: number;
+  densityChanges: number;
+  tileAdmissions: number;
+  tileRemovals: number;
+  emergencyTierChanges: number;
+  guardTier: number;
+}
+
+export type RoadPerformanceIsolationMode =
+  | "full"
+  | "no-lamps"
+  | "no-traffic"
+  | "no-glow"
+  | "no-road-detail"
+  | "roads-basic"
+  | "base";
+
+export interface RoadPerformanceIsolationConfig {
+  surfaces: boolean;
+  shoulders: boolean;
+  markings: boolean;
+  bridges: boolean;
+  connectors: boolean;
+  lamps: boolean;
+  glow: boolean;
+  traffic: boolean;
+}
+
+export interface RoadRepresentationTelemetry extends Record<string, number> {
+  farSurfacePrimitives: number;
+  nearSurfacePrimitives: number;
+  shoulderPrimitives: number;
+  markingPrimitives: number;
+  bridgeCollections: number;
+  semanticPrimitives: number;
+  glowPrimitives: number;
+  lampCollections: number;
+  trafficCollections: number;
+  farSurfaceSegments: number;
+  nearSurfaceSegments: number;
+  shoulderSegments: number;
+  markingSegments: number;
+  bridgeSegments: number;
+  semanticSegments: number;
+  glowSegments: number;
+  glowVertices: number;
+  connectorJunctions: number;
+  connectorJunctionTriangles: number;
+  lampBillboards: number;
+  trafficStreams: number;
+  trafficHeadlights: number;
+  trafficTaillights: number;
+  trafficBillboards: number;
+}
+
+export interface RoadTrafficWorkTelemetry extends Record<string, number> {
+  buildSamples: number;
+  visualSamples: number;
+  buildCartesianConversions: number;
+  visualCartesianConversions: number;
+  buildSurfaceLookups: number;
+  visualSurfaceLookups: number;
+  surfaceLookupHits: number;
+  surfaceLookupMisses: number;
+}
+
+export interface RoadRebuildPhaseTelemetry extends Record<string, number> {
+  teardownMs: number;
+  roadGeometryMs: number;
+  connectorsMs: number;
+  primitiveAdmissionMs: number;
+  lampsMs: number;
+  trafficMs: number;
+}
+
+export interface RoadTimingTelemetry {
+  tileActivationMs: number;
+  tileRemovalMs: number;
+  roadUpdateMs: number;
+  trafficSystemUpdateMs: number;
+  trafficVisualUpdateMs: number;
+  rebuildMs: number;
+  rebuildPhases: RoadRebuildPhaseTelemetry;
+}
+
+export interface RoadRebuildTimingSample {
+  totalMs: number;
+  sourceTile: string;
+  sourceSegments: number;
+  sourceConnectors: number;
+  phases: RoadRebuildPhaseTelemetry;
+}
+
+export type RoadAttributionClass =
+  | "motorway"
+  | "trunk"
+  | "primary"
+  | "secondary"
+  | "tertiary"
+  | "residential-local";
+
+export interface RoadClassTelemetry extends Record<string, number> {
+  residentSegments: number;
+  renderedSegments: number;
+  surfaceSegments: number;
+  glowSegments: number;
+  trafficSegments: number;
+  markingSegments: number;
+}
+
+export type RoadClassAttributionTelemetry = Record<RoadAttributionClass, RoadClassTelemetry>;
+
+export interface RoadAttributionTelemetry {
+  readonly schemaVersion: 1;
+  readonly isolationMode: RoadPerformanceIsolationMode;
+  readonly isolation: Readonly<RoadPerformanceIsolationConfig>;
+  current: RoadRepresentationTelemetry & {
+    residentTiles: number;
+    residentConnectors: number;
+    rebuildQueueDepth: number;
+  };
+  cumulative: {
+    tileAdmissions: number;
+    tileRemovals: number;
+    connectorAdmissions: number;
+    connectorRemovals: number;
+    rebuilds: number;
+    trafficSystemUpdates: number;
+    trafficVisualUpdates: number;
+    connectorReferencesTraversed: number;
+    built: RoadRepresentationTelemetry;
+    removed: RoadRepresentationTelemetry;
+    traffic: RoadTrafficWorkTelemetry;
+  };
+  frame: {
+    roadUpdateMs: number;
+    trafficSystemUpdateMs: number;
+    trafficVisualUpdateMs: number;
+    rebuildMs: number;
+    rebuildPhases: RoadRebuildPhaseTelemetry;
+    traffic: RoadTrafficWorkTelemetry;
+  };
+  timingTotals: RoadTimingTelemetry;
+  timingMax: RoadTimingTelemetry;
+  rebuildSamples: {
+    readonly capacity: 512;
+    totalRecorded: number;
+    nextIndex: number;
+    values: RoadRebuildTimingSample[];
+  };
+  classes: {
+    current: RoadClassAttributionTelemetry;
+    built: RoadClassAttributionTelemetry;
+    removed: RoadClassAttributionTelemetry;
+  };
+}
+
+const ROAD_PERFORMANCE_ISOLATIONS: Record<
+  RoadPerformanceIsolationMode,
+  Readonly<RoadPerformanceIsolationConfig>
+> = {
+  full: {
+    surfaces: true,
+    shoulders: true,
+    markings: true,
+    bridges: true,
+    connectors: true,
+    lamps: true,
+    glow: true,
+    traffic: true
+  },
+  "no-lamps": {
+    surfaces: true,
+    shoulders: true,
+    markings: true,
+    bridges: true,
+    connectors: true,
+    lamps: false,
+    glow: true,
+    traffic: true
+  },
+  "no-traffic": {
+    surfaces: true,
+    shoulders: true,
+    markings: true,
+    bridges: true,
+    connectors: true,
+    lamps: true,
+    glow: true,
+    traffic: false
+  },
+  "no-glow": {
+    surfaces: true,
+    shoulders: true,
+    markings: true,
+    bridges: true,
+    connectors: true,
+    lamps: true,
+    glow: false,
+    traffic: true
+  },
+  "no-road-detail": {
+    surfaces: true,
+    shoulders: false,
+    markings: false,
+    bridges: false,
+    connectors: false,
+    lamps: true,
+    glow: true,
+    traffic: true
+  },
+  "roads-basic": {
+    surfaces: true,
+    shoulders: false,
+    markings: false,
+    bridges: false,
+    connectors: false,
+    lamps: false,
+    glow: false,
+    traffic: false
+  },
+  base: {
+    surfaces: false,
+    shoulders: false,
+    markings: false,
+    bridges: false,
+    connectors: false,
+    lamps: false,
+    glow: false,
+    traffic: false
+  }
+};
+
+const ROAD_ATTRIBUTION_CLASSES = [
+  "motorway",
+  "trunk",
+  "primary",
+  "secondary",
+  "tertiary",
+  "residential-local"
+] as const satisfies readonly RoadAttributionClass[];
+
+function roadAttributionClass(roadClass: RoadClass): RoadAttributionClass {
+  switch (roadClass) {
+    case "motorway":
+    case "trunk":
+    case "primary":
+    case "secondary":
+    case "tertiary":
+      return roadClass;
+    default:
+      return "residential-local";
+  }
+}
+
+function emptyRoadClassTelemetry(): RoadClassTelemetry {
+  return {
+    residentSegments: 0,
+    renderedSegments: 0,
+    surfaceSegments: 0,
+    glowSegments: 0,
+    trafficSegments: 0,
+    markingSegments: 0
+  };
+}
+
+function emptyRoadClassAttribution(): RoadClassAttributionTelemetry {
+  return {
+    motorway: emptyRoadClassTelemetry(),
+    trunk: emptyRoadClassTelemetry(),
+    primary: emptyRoadClassTelemetry(),
+    secondary: emptyRoadClassTelemetry(),
+    tertiary: emptyRoadClassTelemetry(),
+    "residential-local": emptyRoadClassTelemetry()
+  };
+}
+
+function residentRoadClassAttribution(tile: RoadGraphTile): RoadClassAttributionTelemetry {
+  const telemetry = emptyRoadClassAttribution();
+  for (const segment of tile.segments) {
+    telemetry[roadAttributionClass(segment.roadClass)].residentSegments += 1;
+  }
+  return telemetry;
+}
+
+/** Parse the immutable DEV road diagnostic mode; unknown values are shipping-equivalent. */
+export function parseRoadPerformanceIsolation(
+  value: string | null | undefined
+): RoadPerformanceIsolationMode {
+  return value && Object.prototype.hasOwnProperty.call(ROAD_PERFORMANCE_ISOLATIONS, value)
+    ? (value as RoadPerformanceIsolationMode)
+    : "full";
+}
+
+function emptyRepresentationTelemetry(): RoadRepresentationTelemetry {
+  return {
+    farSurfacePrimitives: 0,
+    nearSurfacePrimitives: 0,
+    shoulderPrimitives: 0,
+    markingPrimitives: 0,
+    bridgeCollections: 0,
+    semanticPrimitives: 0,
+    glowPrimitives: 0,
+    lampCollections: 0,
+    trafficCollections: 0,
+    farSurfaceSegments: 0,
+    nearSurfaceSegments: 0,
+    shoulderSegments: 0,
+    markingSegments: 0,
+    bridgeSegments: 0,
+    semanticSegments: 0,
+    glowSegments: 0,
+    glowVertices: 0,
+    connectorJunctions: 0,
+    connectorJunctionTriangles: 0,
+    lampBillboards: 0,
+    trafficStreams: 0,
+    trafficHeadlights: 0,
+    trafficTaillights: 0,
+    trafficBillboards: 0
+  };
+}
+
+function emptyTrafficWorkTelemetry(): RoadTrafficWorkTelemetry {
+  return {
+    buildSamples: 0,
+    visualSamples: 0,
+    buildCartesianConversions: 0,
+    visualCartesianConversions: 0,
+    buildSurfaceLookups: 0,
+    visualSurfaceLookups: 0,
+    surfaceLookupHits: 0,
+    surfaceLookupMisses: 0
+  };
+}
+
+function emptyRebuildPhases(): RoadRebuildPhaseTelemetry {
+  return {
+    teardownMs: 0,
+    roadGeometryMs: 0,
+    connectorsMs: 0,
+    primitiveAdmissionMs: 0,
+    lampsMs: 0,
+    trafficMs: 0
+  };
+}
+
+function emptyTimingTelemetry(): RoadTimingTelemetry {
+  return {
+    tileActivationMs: 0,
+    tileRemovalMs: 0,
+    roadUpdateMs: 0,
+    trafficSystemUpdateMs: 0,
+    trafficVisualUpdateMs: 0,
+    rebuildMs: 0,
+    rebuildPhases: emptyRebuildPhases()
+  };
+}
+
+function createRoadAttributionTelemetry(
+  isolationMode: RoadPerformanceIsolationMode,
+  isolation: Readonly<RoadPerformanceIsolationConfig>
+): RoadAttributionTelemetry {
+  return {
+    schemaVersion: 1,
+    isolationMode,
+    isolation,
+    current: {
+      ...emptyRepresentationTelemetry(),
+      residentTiles: 0,
+      residentConnectors: 0,
+      rebuildQueueDepth: 0
+    },
+    cumulative: {
+      tileAdmissions: 0,
+      tileRemovals: 0,
+      connectorAdmissions: 0,
+      connectorRemovals: 0,
+      rebuilds: 0,
+      trafficSystemUpdates: 0,
+      trafficVisualUpdates: 0,
+      connectorReferencesTraversed: 0,
+      built: emptyRepresentationTelemetry(),
+      removed: emptyRepresentationTelemetry(),
+      traffic: emptyTrafficWorkTelemetry()
+    },
+    frame: {
+      roadUpdateMs: 0,
+      trafficSystemUpdateMs: 0,
+      trafficVisualUpdateMs: 0,
+      rebuildMs: 0,
+      rebuildPhases: emptyRebuildPhases(),
+      traffic: emptyTrafficWorkTelemetry()
+    },
+    timingTotals: emptyTimingTelemetry(),
+    timingMax: emptyTimingTelemetry(),
+    rebuildSamples: {
+      capacity: 512,
+      totalRecorded: 0,
+      nextIndex: 0,
+      values: []
+    },
+    classes: {
+      current: emptyRoadClassAttribution(),
+      built: emptyRoadClassAttribution(),
+      removed: emptyRoadClassAttribution()
+    }
+  };
+}
+
+const ROAD_REPRESENTATION_KEYS = [
+  "farSurfacePrimitives",
+  "nearSurfacePrimitives",
+  "shoulderPrimitives",
+  "markingPrimitives",
+  "bridgeCollections",
+  "semanticPrimitives",
+  "glowPrimitives",
+  "lampCollections",
+  "trafficCollections",
+  "farSurfaceSegments",
+  "nearSurfaceSegments",
+  "shoulderSegments",
+  "markingSegments",
+  "bridgeSegments",
+  "semanticSegments",
+  "glowSegments",
+  "glowVertices",
+  "connectorJunctions",
+  "connectorJunctionTriangles",
+  "lampBillboards",
+  "trafficStreams",
+  "trafficHeadlights",
+  "trafficTaillights",
+  "trafficBillboards"
+] as const satisfies readonly (keyof RoadRepresentationTelemetry)[];
+
+const ROAD_CLASS_REPRESENTATION_KEYS = [
+  "renderedSegments",
+  "surfaceSegments",
+  "glowSegments",
+  "trafficSegments",
+  "markingSegments"
+] as const satisfies readonly (keyof RoadClassTelemetry)[];
+
+type RoadTimingScalarKey = Exclude<keyof RoadTimingTelemetry, "rebuildPhases">;
+type RoadRebuildPhaseKey =
+  | "teardownMs"
+  | "roadGeometryMs"
+  | "connectorsMs"
+  | "primitiveAdmissionMs"
+  | "lampsMs"
+  | "trafficMs";
+type RoadTrafficWorkKey =
+  | "buildSamples"
+  | "visualSamples"
+  | "buildCartesianConversions"
+  | "visualCartesianConversions"
+  | "buildSurfaceLookups"
+  | "visualSurfaceLookups"
+  | "surfaceLookupHits"
+  | "surfaceLookupMisses";
+type RoadTrafficWorkPhase = "build" | "visual";
 
 const SURFACE_COLORS: Record<RoadSurface, Color> = {
   asphalt: Color.fromCssColorString("#34373a"),
@@ -169,6 +800,38 @@ export function roadMaterializationBand(qualityPressure: number): number {
 /** Tile-batched semantic road surfaces, connector patches, bridges and lights. */
 export class ProceduralRoadRenderer {
   private readonly tiles = new Map<string, RenderedRoadTile>();
+  private readonly isolationMode: RoadPerformanceIsolationMode;
+  private readonly isolation: Readonly<RoadPerformanceIsolationConfig>;
+  private readonly attributionEnabled: boolean;
+  private readonly attribution: RoadAttributionTelemetry;
+  /** Resident road tiles currently inside the individual-fixture horizon. */
+  private lampHorizonTiles = 0;
+  /** Resident road tiles deliberately materialising no individual fixtures. */
+  private lampSkippedTiles = 0;
+  private lampGuardTier = 0;
+  private lampGuardTighten = 0;
+  private lampGuardRelax = 0;
+  private lampEstimatedFixtures = 0;
+  private lampTriggerEligibility = 0;
+  private lampTriggerBudget = 0;
+  private lampTriggerTileCount = 0;
+  private lampDensityChanges = 0;
+  private lampPhysicalPlanChanges = 0;
+  private lampTileAdmissions = 0;
+  private lampTileRemovals = 0;
+  private destroyedLampCollections = 0;
+  private lampEmergencyTierChanges = 0;
+  private lampPlanPasses = 0;
+  private lampPlanSkippedThrottle = 0;
+  private lampPlanSkippedStationary = 0;
+  private lastLampPlanMs = 0;
+  private lastLampPlanEligible = false;
+  private lastLampPlanTileCount = -1;
+  private lastLampAltitudeBand = -1;
+  private lastLampSpeedBand = -1;
+  private lampPrewarmMeters = 0;
+  private readonly lastLampPlanPosition = new Cartesian3();
+  private readonly lampPlanPosition = new Cartesian3();
   private readonly rebuildQueue = new Set<string>();
   private state?: NightLightingState;
   private budget?: CivilizationRenderBudget;
@@ -186,16 +849,237 @@ export class ProceduralRoadRenderer {
   private readonly visibilityOffset = new Cartesian3();
   private lastVisibilityStatsMs = Number.NEGATIVE_INFINITY;
   private cachedVisibleLampInstances = 0;
+  private cachedVisibleRoadLampFixtures = 0;
+  private cachedVisibleConnectorLamps = 0;
   private cachedVisibleGlowSegments = 0;
   private cachedVisibleGlowVertices = 0;
   private readonly forceNightVisibility =
     import.meta.env.DEV &&
     new URLSearchParams(window.location.search).get("forceRoadNightVisibility") === "1";
 
-  constructor(private readonly viewer: Viewer) {}
+  constructor(private readonly viewer: Viewer) {
+    const params =
+      import.meta.env.DEV && typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search)
+        : undefined;
+    this.isolationMode = import.meta.env.DEV
+      ? parseRoadPerformanceIsolation(getWorldPerfIsolationAtBoot())
+      : "full";
+    this.isolation = Object.freeze({ ...ROAD_PERFORMANCE_ISOLATIONS[this.isolationMode] });
+    this.attributionEnabled =
+      import.meta.env.DEV &&
+      !!(
+        isWorldPerfBenchmarkActiveAtBoot() ||
+        params?.has("worldPerfIsolation") ||
+        params?.has("roadIsolation") ||
+        params?.get("roadAttribution") === "1"
+      );
+    this.attribution = createRoadAttributionTelemetry(this.isolationMode, this.isolation);
+  }
 
   get rebuildQueueDepth(): number {
     return this.rebuildQueue.size;
+  }
+
+  /** O(1) diagnostic snapshot; the same object is updated incrementally in DEV. */
+  get attributionTelemetry(): Readonly<RoadAttributionTelemetry> {
+    this.attribution.current.residentTiles = this.tiles.size;
+    this.attribution.current.rebuildQueueDepth = this.rebuildQueue.size;
+    return this.attribution;
+  }
+
+  /** Constant-time counters for settled-scene benchmark sampling. */
+  get lampStabilityTelemetry(): LampStabilityTelemetry {
+    return {
+      physicalPlanChanges: this.lampPhysicalPlanChanges,
+      densityChanges: this.lampDensityChanges,
+      tileAdmissions: this.lampTileAdmissions,
+      tileRemovals: this.lampTileRemovals,
+      emergencyTierChanges: this.lampEmergencyTierChanges,
+      guardTier: this.lampGuardTier
+    };
+  }
+
+  private attributionNow(): number {
+    return this.attributionEnabled ? performance.now() : 0;
+  }
+
+  private recordTiming(key: RoadTimingScalarKey, elapsedMs: number): void {
+    if (!this.attributionEnabled) return;
+    this.attribution.timingTotals[key] += elapsedMs;
+    this.attribution.timingMax[key] = Math.max(this.attribution.timingMax[key], elapsedMs);
+    if (key === "roadUpdateMs") this.attribution.frame.roadUpdateMs += elapsedMs;
+    else if (key === "trafficSystemUpdateMs") {
+      this.attribution.frame.trafficSystemUpdateMs += elapsedMs;
+    } else if (key === "trafficVisualUpdateMs") {
+      this.attribution.frame.trafficVisualUpdateMs += elapsedMs;
+    } else if (key === "rebuildMs") {
+      this.attribution.frame.rebuildMs += elapsedMs;
+    }
+  }
+
+  private recordRebuildPhase(key: RoadRebuildPhaseKey, elapsedMs: number): void {
+    if (!this.attributionEnabled) return;
+    this.attribution.frame.rebuildPhases[key] += elapsedMs;
+    this.attribution.timingTotals.rebuildPhases[key] += elapsedMs;
+    this.attribution.timingMax.rebuildPhases[key] = Math.max(
+      this.attribution.timingMax.rebuildPhases[key],
+      elapsedMs
+    );
+  }
+
+  private recordRebuildSample(
+    tile: RenderedRoadTile,
+    totalMs: number,
+    phases: RoadRebuildPhaseTelemetry
+  ): void {
+    if (!this.attributionEnabled) return;
+    const ring = this.attribution.rebuildSamples;
+    const sample: RoadRebuildTimingSample = {
+      totalMs,
+      sourceTile: tile.key,
+      sourceSegments: tile.data.segments.length,
+      sourceConnectors: tile.data.connectors.length,
+      phases: { ...phases }
+    };
+    if (ring.values.length < ring.capacity) ring.values.push(sample);
+    else ring.values[ring.nextIndex] = sample;
+    ring.nextIndex = (ring.nextIndex + 1) % ring.capacity;
+    ring.totalRecorded += 1;
+  }
+
+  private resetFrameAttribution(): void {
+    if (!this.attributionEnabled) return;
+    const frame = this.attribution.frame;
+    frame.roadUpdateMs = 0;
+    frame.trafficSystemUpdateMs = 0;
+    frame.trafficVisualUpdateMs = 0;
+    frame.rebuildMs = 0;
+    for (const key of Object.keys(frame.rebuildPhases) as RoadRebuildPhaseKey[]) {
+      frame.rebuildPhases[key] = 0;
+    }
+    for (const key of Object.keys(frame.traffic) as RoadTrafficWorkKey[]) {
+      frame.traffic[key] = 0;
+    }
+  }
+
+  private recordTrafficWork(key: RoadTrafficWorkKey): void {
+    if (!this.attributionEnabled) return;
+    this.attribution.cumulative.traffic[key] += 1;
+    this.attribution.frame.traffic[key] += 1;
+  }
+
+  private tileRepresentationTelemetry(tile: RenderedRoadTile): RoadRepresentationTelemetry {
+    return {
+      farSurfacePrimitives: Number(!!tile.surface),
+      nearSurfacePrimitives: Number(!!tile.nearSurface),
+      shoulderPrimitives: Number(!!tile.shoulders),
+      markingPrimitives: Number(!!tile.markings),
+      bridgeCollections: Number(!!tile.bridges),
+      semanticPrimitives: Number(!!tile.semantics),
+      glowPrimitives: Number(!!tile.glow),
+      lampCollections: Number(!!tile.lights),
+      trafficCollections: Number(!!tile.traffic),
+      farSurfaceSegments: tile.farSurfaceSegments,
+      nearSurfaceSegments: tile.nearSurfaceSegments,
+      shoulderSegments: tile.shoulderSegments,
+      markingSegments: tile.markingSegments,
+      bridgeSegments: tile.bridgeSegments,
+      semanticSegments: tile.semanticSegments,
+      glowSegments: tile.glowSegments,
+      glowVertices: tile.glowVertices,
+      connectorJunctions: tile.connectorJunctions,
+      connectorJunctionTriangles: tile.connectorJunctionTriangles,
+      lampBillboards: tile.materializedLampFixtures + tile.materializedConnectorLamps,
+      trafficStreams: tile.trafficStreams.length,
+      trafficHeadlights: tile.trafficStreams.length,
+      trafficTaillights: tile.trafficStreams.length,
+      trafficBillboards: tile.traffic?.length ?? 0
+    };
+  }
+
+  private recordRepresentations(tile: RenderedRoadTile, event: "built" | "removed"): void {
+    if (!this.attributionEnabled) return;
+    const snapshot = this.tileRepresentationTelemetry(tile);
+    const cumulative = this.attribution.cumulative[event];
+    const direction = event === "built" ? 1 : -1;
+    for (const key of ROAD_REPRESENTATION_KEYS) {
+      cumulative[key] += snapshot[key];
+      this.attribution.current[key] = Math.max(
+        0,
+        this.attribution.current[key] + snapshot[key] * direction
+      );
+    }
+    this.recordRoadClassRepresentations(tile, event);
+  }
+
+  private recordResidentRoadClasses(tile: RenderedRoadTile, event: "built" | "removed"): void {
+    if (!this.attributionEnabled) return;
+    const direction = event === "built" ? 1 : -1;
+    for (const roadClass of ROAD_ATTRIBUTION_CLASSES) {
+      const count = tile.classCounts[roadClass].residentSegments;
+      this.attribution.classes[event][roadClass].residentSegments += count;
+      this.attribution.classes.current[roadClass].residentSegments = Math.max(
+        0,
+        this.attribution.classes.current[roadClass].residentSegments + count * direction
+      );
+    }
+  }
+
+  private recordRoadClassRepresentations(tile: RenderedRoadTile, event: "built" | "removed"): void {
+    const direction = event === "built" ? 1 : -1;
+    for (const roadClass of ROAD_ATTRIBUTION_CLASSES) {
+      const tileClass = tile.classCounts[roadClass];
+      const current = this.attribution.classes.current[roadClass];
+      const cumulative = this.attribution.classes[event][roadClass];
+      for (const key of ROAD_CLASS_REPRESENTATION_KEYS) {
+        cumulative[key] += tileClass[key];
+        current[key] = Math.max(0, current[key] + tileClass[key] * direction);
+      }
+    }
+  }
+
+  private removeTileRepresentations(tile: RenderedRoadTile): void {
+    this.recordRepresentations(tile, "removed");
+    if (tile.surface) this.viewer.scene.groundPrimitives.remove(tile.surface);
+    if (tile.shoulders) this.viewer.scene.primitives.remove(tile.shoulders);
+    if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
+    if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
+    if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
+    if (tile.lights) {
+      this.viewer.scene.primitives.remove(tile.lights);
+      this.destroyedLampCollections += 1;
+    }
+    if (tile.glow) this.viewer.scene.groundPrimitives.remove(tile.glow);
+    if (tile.traffic) this.viewer.scene.primitives.remove(tile.traffic);
+    if (tile.semantics) this.viewer.scene.groundPrimitives.remove(tile.semantics);
+    tile.surface = undefined;
+    tile.shoulders = undefined;
+    tile.nearSurface = undefined;
+    tile.markings = undefined;
+    tile.bridges = undefined;
+    tile.lights = undefined;
+    tile.glow = undefined;
+    tile.traffic = undefined;
+    tile.semantics = undefined;
+    tile.trafficStreams = [];
+    tile.materializedLampFixtures = 0;
+    tile.materializedConnectorLamps = 0;
+    tile.farSurfaceSegments = 0;
+    tile.nearSurfaceSegments = 0;
+    tile.shoulderSegments = 0;
+    tile.markingSegments = 0;
+    tile.bridgeSegments = 0;
+    tile.semanticSegments = 0;
+    tile.connectorJunctions = 0;
+    tile.connectorJunctionTriangles = 0;
+    tile.glowSegments = 0;
+    tile.glowVertices = 0;
+    tile.glowAnchors = [];
+    for (const roadClass of ROAD_ATTRIBUTION_CLASSES) {
+      const telemetry = tile.classCounts[roadClass];
+      for (const key of ROAD_CLASS_REPRESENTATION_KEYS) telemetry[key] = 0;
+    }
   }
 
   setVisibility(
@@ -205,6 +1089,10 @@ export class ProceduralRoadRenderer {
     traffic = lights,
     force = false
   ): void {
+    roads = roads && this.isolation.surfaces;
+    lights = lights && this.isolation.lamps;
+    glow = glow && this.isolation.glow;
+    traffic = traffic && this.isolation.traffic;
     if (
       !force &&
       roads === this.roadsVisible &&
@@ -237,8 +1125,10 @@ export class ProceduralRoadRenderer {
   }
 
   activateTile(key: string, tile: RoadGraphTile, groundMpp: number): void {
+    const startedMs = this.attributionNow();
     this.deactivateTile(key);
     const rendered: RenderedRoadTile = {
+      key,
       data: tile,
       dataVertices: tile.segments.reduce((sum, segment) => sum + segment.geometry.length, 0),
       lastMpp: groundMpp,
@@ -246,7 +1136,6 @@ export class ProceduralRoadRenderer {
       lastLampBand: -1,
       lastEmissionBand: -1,
       lastQuality: this.state?.quality ?? "high",
-      lastBudgetBand: -1,
       renderedSegments: 0,
       renderedVertices: 0,
       renderedTriangles: 0,
@@ -256,41 +1145,89 @@ export class ProceduralRoadRenderer {
       glowSegments: 0,
       glowVertices: 0,
       glowAnchors: [],
-      trafficStreams: []
+      trafficStreams: [],
+      centerECEF: roadTileCenterECEF(tile),
+      lampDensity: 0,
+      lastLampDensityBand: -1,
+      lampBandIndex: -1,
+      selectedLampFixtures: 0,
+      selectedConnectorLamps: 0,
+      materializedLampFixtures: 0,
+      materializedConnectorLamps: 0,
+      materializedLampSemanticBand: -1,
+      lampDisplayRadius: 0,
+      lampsInHorizon: false,
+      farSurfaceSegments: 0,
+      nearSurfaceSegments: 0,
+      shoulderSegments: 0,
+      markingSegments: 0,
+      bridgeSegments: 0,
+      semanticSegments: 0,
+      connectorJunctions: 0,
+      connectorJunctionTriangles: 0,
+      classCounts: this.attributionEnabled
+        ? residentRoadClassAttribution(tile)
+        : emptyRoadClassAttribution()
     };
     this.tiles.set(key, rendered);
+    this.recordResidentRoadClasses(rendered, "built");
+    this.lampTileAdmissions += 1;
+    if (this.attributionEnabled) {
+      this.attribution.cumulative.tileAdmissions += 1;
+      this.attribution.cumulative.connectorAdmissions += tile.connectors.length;
+      this.attribution.current.residentTiles = this.tiles.size;
+      this.attribution.current.residentConnectors += tile.connectors.length;
+    }
     // Fetch/decode may complete between rendered frames. Defer Cesium geometry
     // construction to the frame-budgeted update instead of materializing a
     // whole dense tile inside the promise continuation.
     this.rebuildQueue.add(key);
+    this.recordTiming("tileActivationMs", this.attributionNow() - startedMs);
   }
 
   deactivateTile(key: string): void {
     const tile = this.tiles.get(key);
     if (!tile) return;
-    if (tile.surface) this.viewer.scene.groundPrimitives.remove(tile.surface);
-    if (tile.shoulders) this.viewer.scene.primitives.remove(tile.shoulders);
-    if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
-    if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
-    if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
-    if (tile.lights) this.viewer.scene.primitives.remove(tile.lights);
-    if (tile.glow) this.viewer.scene.groundPrimitives.remove(tile.glow);
-    if (tile.traffic) this.viewer.scene.primitives.remove(tile.traffic);
-    if (tile.semantics) this.viewer.scene.groundPrimitives.remove(tile.semantics);
+    const startedMs = this.attributionNow();
+    this.removeTileRepresentations(tile);
+    this.recordResidentRoadClasses(tile, "removed");
     this.rebuildQueue.delete(key);
     this.tiles.delete(key);
+    this.lampTileRemovals += 1;
+    if (this.attributionEnabled) {
+      this.attribution.cumulative.tileRemovals += 1;
+      this.attribution.cumulative.connectorRemovals += tile.data.connectors.length;
+      this.attribution.current.residentTiles = this.tiles.size;
+      this.attribution.current.residentConnectors = Math.max(
+        0,
+        this.attribution.current.residentConnectors - tile.data.connectors.length
+      );
+      this.attribution.current.rebuildQueueDepth = this.rebuildQueue.size;
+    }
+    this.recordTiming("tileRemovalMs", this.attributionNow() - startedMs);
   }
 
   update(
     state: NightLightingState,
     settlementIntensity: number,
-    budget?: CivilizationRenderBudget
+    budget?: CivilizationRenderBudget,
+    physicalState?: {
+      altitudeMeters?: number;
+      speedMetersPerSecond?: number;
+    }
   ): void {
+    this.resetFrameAttribution();
+    const updateStartedMs = this.attributionNow();
     this.state = state;
     this.budget = budget;
     this.settlementIntensity = Math.max(0, Math.min(1, settlementIntensity));
     const nowMs = performance.now();
-    this.trafficSystem.update((nowMs - this.lastTrafficUpdateMs) / 1000);
+    if (this.isolation.traffic) {
+      const trafficSystemStartedMs = this.attributionNow();
+      this.trafficSystem.update((nowMs - this.lastTrafficUpdateMs) / 1000);
+      if (this.attributionEnabled) this.attribution.cumulative.trafficSystemUpdates += 1;
+      this.recordTiming("trafficSystemUpdateMs", this.attributionNow() - trafficSystemStartedMs);
+    }
     this.lastTrafficUpdateMs = nowMs;
     const nightBand =
       this.forceNightVisibility ||
@@ -302,24 +1239,42 @@ export class ProceduralRoadRenderer {
     // sit at whatever strength the last mpp-ratio rebuild happened to bake,
     // which is exactly the kind of stale representation that shows up as a
     // brightness step.
-    const lampBand = this.forceNightVisibility
-      ? 5
-      : Math.round(Math.min(1, Math.max(0, state.streetLampWeight)) * 5);
     const emissionBand = Math.round(
       Math.min(1, Math.max(this.settlementIntensity, state.regionalEmission)) * 5
     );
+    // Decide which tiles may own individual fixtures before deciding what needs
+    // rebuilding, so a tile that just crossed the horizon is queued this frame.
+    // Must be the *same* predicate the fixture build uses. An allocation gate
+    // that is even slightly stricter starves tiles the builder would have lit,
+    // and the city goes dark instead of switching representation.
+    this.planLampDetail(
+      state,
+      budget,
+      individualLampsEligible(state),
+      physicalState?.altitudeMeters ?? 0,
+      physicalState?.speedMetersPerSecond ?? 0,
+      nowMs
+    );
+    const lampBand = this.forceNightVisibility ? 0 : this.lastLampAltitudeBand;
+    const surfaceRefresh = this.isolation.surfaces;
+    const nightRefresh = this.isolation.surfaces || this.isolation.glow;
+    const emissionRefresh = this.isolation.glow || this.isolation.lamps || this.isolation.traffic;
     for (const [key, tile] of this.tiles) {
       const ratio =
         Math.max(tile.lastMpp, state.groundMetresPerPixel) /
         Math.max(0.1, Math.min(tile.lastMpp, state.groundMetresPerPixel));
-      const budgetBand = roadMaterializationBand(budget?.qualityPressure ?? 0);
       const urgent =
-        ratio > 1.55 ||
-        nightBand !== tile.lastNightBand ||
-        lampBand !== tile.lastLampBand ||
-        emissionBand !== tile.lastEmissionBand ||
-        state.quality !== tile.lastQuality;
-      if (urgent || budgetBand !== tile.lastBudgetBand) this.rebuildQueue.add(key);
+        (surfaceRefresh && ratio > 1.55) ||
+        (nightRefresh && nightBand !== tile.lastNightBand) ||
+        (emissionRefresh && emissionBand !== tile.lastEmissionBand) ||
+        (surfaceRefresh && state.quality !== tile.lastQuality) ||
+        (this.isolation.lamps &&
+          (lampBand !== tile.lastLampBand ||
+            lampDensityBand(tile.lampDensity) !== tile.lastLampDensityBand ||
+            tile.selectedLampFixtures !== tile.materializedLampFixtures ||
+            tile.selectedConnectorLamps !== tile.materializedConnectorLamps ||
+            (tile.lampFixtures?.semanticBand ?? -1) !== tile.materializedLampSemanticBand));
+      if (urgent) this.rebuildQueue.add(key);
     }
     // One expensive terrain-primitive rebuild per rendered frame. Night/LOD
     // transitions therefore refine progressively instead of synchronizing all
@@ -330,10 +1285,17 @@ export class ProceduralRoadRenderer {
       const tile = this.tiles.get(nextKey);
       if (tile) this.rebuild(tile, state.groundMetresPerPixel);
     }
-    if (nowMs - this.lastTrafficVisualUpdateMs >= 100) {
+    if (this.isolation.traffic && nowMs - this.lastTrafficVisualUpdateMs >= 100) {
       this.lastTrafficVisualUpdateMs = nowMs;
+      const trafficVisualStartedMs = this.attributionNow();
       this.updateTrafficPositions(state);
+      if (this.attributionEnabled) this.attribution.cumulative.trafficVisualUpdates += 1;
+      this.recordTiming("trafficVisualUpdateMs", this.attributionNow() - trafficVisualStartedMs);
     }
+    if (this.attributionEnabled) {
+      this.attribution.current.rebuildQueueDepth = this.rebuildQueue.size;
+    }
+    this.recordTiming("roadUpdateMs", this.attributionNow() - updateStartedMs);
   }
 
   get stats(): ProceduralRoadStats {
@@ -341,6 +1303,8 @@ export class ProceduralRoadRenderer {
     let segments = 0;
     let vertices = 0;
     let lights = 0;
+    let materializedLampTiles = 0;
+    let sceneLampPrimitiveOwners = 0;
     let batches = 0;
     let renderedSegments = 0;
     let renderedVertices = 0;
@@ -353,10 +1317,26 @@ export class ProceduralRoadRenderer {
     let eligibleLitRoads = 0;
     let trafficStreams = 0;
     let trafficInstances = 0;
+    let candidateLampFixtures = 0;
+    let selectedLampFixtures = 0;
+    let materializedLampBillboards = 0;
+    let connectorLampCandidates = 0;
+    let connectorLampSelected = 0;
+    let connectorLampMaterialized = 0;
     for (const tile of this.tiles.values()) {
       segments += tile.data.segments.length;
       vertices += tile.dataVertices;
       lights += tile.lights?.length ?? 0;
+      if (tile.lights) {
+        materializedLampTiles += 1;
+        if (this.viewer.scene.primitives.contains(tile.lights)) sceneLampPrimitiveOwners += 1;
+      }
+      candidateLampFixtures += tile.lampFixtures?.road.length ?? 0;
+      selectedLampFixtures += tile.selectedLampFixtures;
+      materializedLampBillboards += tile.materializedLampFixtures;
+      connectorLampCandidates += tile.lampFixtures?.connectors.length ?? 0;
+      connectorLampSelected += tile.selectedConnectorLamps;
+      connectorLampMaterialized += tile.materializedConnectorLamps;
       eligibleLitRoads += tile.eligibleLitRoads;
       glowSegments += tile.glowSegments;
       glowVertices += tile.glowVertices;
@@ -390,9 +1370,42 @@ export class ProceduralRoadRenderer {
       metricRoadVertices: metricVertices,
       metricRoadTriangles: metricTriangles,
       metricRoadDrawCalls: metricDrawCalls,
+      lampHorizonTiles: this.lampHorizonTiles,
+      lampMaterializedTiles: materializedLampTiles,
+      destroyedLampCollections: this.destroyedLampCollections,
+      sceneLampPrimitiveOwners,
+      lampSkippedTiles: this.lampSkippedTiles,
+      lampInstanceBudget: this.budget?.maxStreetLampInstances ?? 0,
+      lampGuardTier: this.lampGuardTier,
+      lampGuardTierScale: LAMP_EMERGENCY_TIERS[this.lampGuardTier] ?? 1,
+      lampEmergencyTierChanges: this.lampEmergencyTierChanges,
+      lampEstimatedFixtures: this.lampEstimatedFixtures,
+      lampTriggerEligibility: this.lampTriggerEligibility,
+      lampTriggerBudget: this.lampTriggerBudget,
+      lampTriggerTileCount: this.lampTriggerTileCount,
+      lampDensityChanges: this.lampDensityChanges,
+      lampPhysicalPlanChanges: this.lampPhysicalPlanChanges,
+      lampTileAdmissions: this.lampTileAdmissions,
+      lampTileRemovals: this.lampTileRemovals,
+      lampAltitudeBand: this.lastLampAltitudeBand,
+      lampSpeedBand: this.lastLampSpeedBand,
+      lampPrewarmMeters: this.lampPrewarmMeters,
+      lampPlanPasses: this.lampPlanPasses,
+      lampPlanSkippedThrottle: this.lampPlanSkippedThrottle,
+      lampPlanSkippedStationary: this.lampPlanSkippedStationary,
+      roadRebuildQueueDepth: this.rebuildQueue.size,
       roadLightInstances: lights,
       generatedLampInstances: lights,
       visibleLampInstances: this.cachedVisibleLampInstances,
+      candidateLampFixtures,
+      selectedLampFixtures,
+      materializedLampBillboards,
+      visibleLampBillboards: this.cachedVisibleRoadLampFixtures,
+      connectorLampCandidates,
+      connectorLampSelected,
+      connectorLampMaterialized,
+      connectorLampVisible: this.cachedVisibleConnectorLamps,
+      lampCollections: materializedLampTiles,
       eligibleLitRoads,
       roadGlowSegments: glowSegments,
       visibleRoadGlowSegments: this.cachedVisibleGlowSegments,
@@ -409,26 +1422,16 @@ export class ProceduralRoadRenderer {
   }
 
   private rebuild(tile: RenderedRoadTile, mpp: number): void {
-    if (tile.surface) this.viewer.scene.groundPrimitives.remove(tile.surface);
-    if (tile.shoulders) this.viewer.scene.primitives.remove(tile.shoulders);
-    if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
-    if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
-    if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
-    if (tile.lights) this.viewer.scene.primitives.remove(tile.lights);
-    if (tile.glow) this.viewer.scene.groundPrimitives.remove(tile.glow);
-    if (tile.traffic) this.viewer.scene.primitives.remove(tile.traffic);
-    if (tile.semantics) this.viewer.scene.groundPrimitives.remove(tile.semantics);
-    tile.surface = undefined;
-    tile.shoulders = undefined;
-    tile.nearSurface = undefined;
-    tile.markings = undefined;
-    tile.bridges = undefined;
-    tile.lights = undefined;
-    tile.glow = undefined;
-    tile.traffic = undefined;
-    tile.semantics = undefined;
-    tile.trafficStreams = [];
+    const rebuildStartedMs = this.attributionNow();
+    const rebuildPhases = this.attributionEnabled ? emptyRebuildPhases() : undefined;
+    const teardownStartedMs = this.attributionNow();
+    this.removeTileRepresentations(tile);
+    const teardownMs = this.attributionNow() - teardownStartedMs;
+    if (rebuildPhases) rebuildPhases.teardownMs = teardownMs;
+    this.recordRebuildPhase("teardownMs", teardownMs);
+    if (this.attributionEnabled) this.attribution.cumulative.rebuilds += 1;
 
+    const roadGeometryStartedMs = this.attributionNow();
     const surfaces: GeometryInstance[] = [];
     const shoulders: GeometryInstance[] = [];
     const nearSurfaces: GeometryInstance[] = [];
@@ -436,7 +1439,7 @@ export class ProceduralRoadRenderer {
     const semanticLines: GeometryInstance[] = [];
     const glowInstances: GeometryInstance[] = [];
     const glowColors = new Map<string, Color>();
-    const bridges = new PolylineCollection();
+    const bridges = this.isolation.bridges ? new PolylineCollection() : undefined;
     const visible = new Set<string>();
     const quality = this.state?.quality ?? "high";
     const budget = this.budget;
@@ -448,6 +1451,14 @@ export class ProceduralRoadRenderer {
     let eligibleLitRoads = 0;
     let glowSegments = 0;
     let glowVertices = 0;
+    let farSurfaceSegments = 0;
+    let nearSurfaceSegments = 0;
+    let shoulderSegments = 0;
+    let markingSegments = 0;
+    let bridgeSegments = 0;
+    let semanticSegments = 0;
+    let connectorJunctions = 0;
+    let connectorJunctionTriangles = 0;
     const glowAnchors: Cartesian3[] = [];
     const addMetricRibbon = (
       target: GeometryInstance[],
@@ -470,227 +1481,283 @@ export class ProceduralRoadRenderer {
       metricTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
       return true;
     };
-    for (const segment of tile.data.segments) {
-      const width = resolveRoadWidth(segment);
-      const lod = roadLodFor(segment.roadClass, width, mpp);
-      if (lod === "hidden") continue;
-      if (this.representation === "metric" && lod !== "near") continue;
-      if (!roadSurfaceEnabledAt(segment.roadClass, mpp, quality, budget?.roadDetail ?? 1)) continue;
-      const flags = activeRoadFlags(segment);
-      if (flags.has("tunnel") || flags.has("indoor")) continue;
-      visible.add(segment.id);
-      renderedVertices += segment.geometry.length;
-      const ribbonTriangles = Math.max(0, segment.geometry.length - 1) * 2;
-      // Local light interaction: at very low altitude the carriageway is not
-      // dark ground with lamps floating over it — it is a surface *lit by*
-      // those lamps. This is the only place the basemap-adjacent geometry
-      // brightens at night, and it is bounded so the ground stays darker than
-      // the fixtures that light it (§12).
-      const spill =
-        (this.state?.nightFactor ?? 0) * (this.state?.localLightInteractionWeight ?? 0) * 0.3;
-      const color = (
-        this.representation === "metric"
-          ? Color.fromCssColorString("#00d9ff")
-          : flags.has("construction")
-            ? Color.fromCssColorString("#8b6d39")
-            : SURFACE_COLORS[roadSurfaceAt(segment)]
-      )
-        .brighten(spill, new Color())
-        .withAlpha(this.representation === "surface" ? 0.82 : 0.96);
-      if (this.representation === "semantics") {
-        const semanticColor = Color.fromCssColorString(
-          ["motorway", "trunk"].includes(segment.roadClass)
-            ? "#ff3d52"
-            : ["primary", "secondary"].includes(segment.roadClass)
-              ? "#ffd640"
-              : ["tertiary", "residential", "living_street"].includes(segment.roadClass)
-                ? "#38e8ff"
-                : "#9c7cff"
-        );
-        semanticLines.push(
-          new GeometryInstance({
-            id: `${segment.id}:semantic`,
-            geometry: new GroundPolylineGeometry({
-              positions: segment.geometry.map((point) =>
-                Cartesian3.fromDegrees(point.longitude, point.latitude)
-              ),
-              width: ["motorway", "trunk", "primary"].includes(segment.roadClass) ? 5 : 3,
-              granularity: 100
-            }),
-            attributes: {
-              color: ColorGeometryInstanceAttribute.fromColor(semanticColor.withAlpha(0.98))
-            }
-          })
-        );
-        renderedTriangles += ribbonTriangles;
-        continue;
-      }
-      if (
-        this.state &&
-        (this.forceNightVisibility ||
-          (this.state.nightFactor > 0 &&
-            this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight > 0.04)) &&
-        ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
-        !flags.has("tunnel") &&
-        (["motorway", "trunk", "primary"].includes(segment.roadClass) ||
-          roadStableUnit(`${segment.id}:glow`) <= (budget?.roadGlowDensity ?? 1))
-      ) {
-        const hierarchy = ["motorway", "trunk", "primary"].includes(segment.roadClass) ? 1 : 0.62;
-        const profile = roadLightingProfile(
-          segment,
-          this.settlementIntensity,
-          this.state.regionalEmission
-        );
-        // The major-corridor RoadGraph is a network representation, not a
-        // stochastic sample of individual fixtures. Dense urban motorways,
-        // trunks and primaries therefore always carry corridor luminance even
-        // when their fixture profile happens to sample dark.
-        if (profile.enabled || ["motorway", "trunk", "primary"].includes(segment.roadClass)) {
-          eligibleLitRoads += 1;
-          let glowColor = glowColors.get(profile.family);
-          if (!glowColor) {
-            glowColor = Color.fromCssColorString(profile.colorCss).withAlpha(
-              (this.forceNightVisibility ? 1 : this.state.nightFactor) *
-                (this.forceNightVisibility
-                  ? 1
-                  : this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight) *
-                (0.58 + this.state.atmosphericScatter * 0.14)
-            );
-            glowColors.set(profile.family, glowColor);
-          }
-          glowInstances.push(
+    if (this.isolation.surfaces || this.isolation.glow) {
+      for (const segment of tile.data.segments) {
+        const width = resolveRoadWidth(segment);
+        const lod = roadLodFor(segment.roadClass, width, mpp);
+        if (lod === "hidden") continue;
+        if (this.representation === "metric" && lod !== "near") continue;
+        if (!roadSurfaceEnabledAt(segment.roadClass, mpp, quality, budget?.roadDetail ?? 1))
+          continue;
+        const flags = activeRoadFlags(segment);
+        if (flags.has("tunnel") || flags.has("indoor")) continue;
+        const classTelemetry = this.attributionEnabled
+          ? tile.classCounts[roadAttributionClass(segment.roadClass)]
+          : undefined;
+        if (classTelemetry) classTelemetry.renderedSegments += 1;
+        visible.add(segment.id);
+        renderedVertices += segment.geometry.length;
+        const ribbonTriangles = Math.max(0, segment.geometry.length - 1) * 2;
+        // Local light interaction: at very low altitude the carriageway is not
+        // dark ground with lamps floating over it — it is a surface *lit by*
+        // those lamps. This is the only place the basemap-adjacent geometry
+        // brightens at night, and it is bounded so the ground stays darker than
+        // the fixtures that light it (§12).
+        const spill =
+          (this.state?.nightFactor ?? 0) * (this.state?.localLightInteractionWeight ?? 0) * 0.3;
+        const color = (
+          this.representation === "metric"
+            ? Color.fromCssColorString("#00d9ff")
+            : flags.has("construction")
+              ? Color.fromCssColorString("#8b6d39")
+              : SURFACE_COLORS[roadSurfaceAt(segment)]
+        )
+          .brighten(spill, new Color())
+          .withAlpha(this.representation === "surface" ? 0.82 : 0.96);
+        if (this.representation === "semantics" && this.isolation.surfaces) {
+          const semanticColor = Color.fromCssColorString(
+            ["motorway", "trunk"].includes(segment.roadClass)
+              ? "#ff3d52"
+              : ["primary", "secondary"].includes(segment.roadClass)
+                ? "#ffd640"
+                : ["tertiary", "residential", "living_street"].includes(segment.roadClass)
+                  ? "#38e8ff"
+                  : "#9c7cff"
+          );
+          semanticLines.push(
             new GeometryInstance({
-              id: `${segment.id}:glow`,
+              id: `${segment.id}:semantic`,
               geometry: new GroundPolylineGeometry({
                 positions: segment.geometry.map((point) =>
                   Cartesian3.fromDegrees(point.longitude, point.latitude)
                 ),
-                width: Math.max(1, Math.min(3, roadPixelWidth(width * 0.42 * hierarchy, mpp))),
-                granularity: 250
+                width: ["motorway", "trunk", "primary"].includes(segment.roadClass) ? 5 : 3,
+                granularity: 100
               }),
               attributes: {
-                color: ColorGeometryInstanceAttribute.fromColor(glowColor),
-                distanceDisplayCondition:
-                  DistanceDisplayConditionGeometryInstanceAttribute.fromDistanceDisplayCondition(
-                    new DistanceDisplayCondition(0, budget?.roadGlowRadius ?? 150_000)
-                  )
+                color: ColorGeometryInstanceAttribute.fromColor(semanticColor.withAlpha(0.98))
               }
             })
           );
-          glowSegments += 1;
-          glowVertices += segment.geometry.length;
-          const anchor = segment.geometry[Math.floor(segment.geometry.length * 0.5)];
-          if (anchor) glowAnchors.push(Cartesian3.fromDegrees(anchor.longitude, anchor.latitude));
+          semanticSegments += 1;
+          if (classTelemetry) classTelemetry.surfaceSegments += 1;
+          renderedTriangles += ribbonTriangles;
+          continue;
         }
-      }
-      if (flags.has("bridge")) {
-        const level = segment.levelRules?.[0]?.value ?? 1;
-        const bridgeHeight = Math.max(1, level) * 3.5;
-        if (lod === "near") {
-          if (addMetricRibbon(nearSurfaces, segment.id, segment, width, color, bridgeHeight)) {
+        if (
+          this.isolation.glow &&
+          this.state &&
+          (this.forceNightVisibility ||
+            (this.state.nightFactor > 0 &&
+              this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight > 0.04)) &&
+          ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
+          !flags.has("tunnel") &&
+          (["motorway", "trunk", "primary"].includes(segment.roadClass) ||
+            roadStableUnit(`${segment.id}:glow`) <= (budget?.roadGlowDensity ?? 1))
+        ) {
+          const hierarchy = ["motorway", "trunk", "primary"].includes(segment.roadClass) ? 1 : 0.62;
+          const profile = roadLightingProfile(
+            segment,
+            this.settlementIntensity,
+            this.state.regionalEmission
+          );
+          // The major-corridor RoadGraph is a network representation, not a
+          // stochastic sample of individual fixtures. Dense urban motorways,
+          // trunks and primaries therefore always carry corridor luminance even
+          // when their fixture profile happens to sample dark.
+          if (profile.enabled || ["motorway", "trunk", "primary"].includes(segment.roadClass)) {
+            eligibleLitRoads += 1;
+            let glowColor = glowColors.get(profile.family);
+            if (!glowColor) {
+              glowColor = Color.fromCssColorString(profile.colorCss).withAlpha(
+                (this.forceNightVisibility ? 1 : this.state.nightFactor) *
+                  (this.forceNightVisibility
+                    ? 1
+                    : this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight) *
+                  (0.58 + this.state.atmosphericScatter * 0.14)
+              );
+              glowColors.set(profile.family, glowColor);
+            }
+            glowInstances.push(
+              new GeometryInstance({
+                id: `${segment.id}:glow`,
+                geometry: new GroundPolylineGeometry({
+                  positions: segment.geometry.map((point) =>
+                    Cartesian3.fromDegrees(point.longitude, point.latitude)
+                  ),
+                  width: Math.max(1, Math.min(3, roadPixelWidth(width * 0.42 * hierarchy, mpp))),
+                  granularity: 250
+                }),
+                attributes: {
+                  color: ColorGeometryInstanceAttribute.fromColor(glowColor),
+                  distanceDisplayCondition:
+                    DistanceDisplayConditionGeometryInstanceAttribute.fromDistanceDisplayCondition(
+                      new DistanceDisplayCondition(0, budget?.roadGlowRadius ?? 150_000)
+                    )
+                }
+              })
+            );
+            glowSegments += 1;
+            glowVertices += segment.geometry.length;
+            if (classTelemetry) classTelemetry.glowSegments += 1;
+            const anchor = segment.geometry[Math.floor(segment.geometry.length * 0.5)];
+            if (anchor) glowAnchors.push(Cartesian3.fromDegrees(anchor.longitude, anchor.latitude));
+          }
+        }
+        if (!this.isolation.surfaces) continue;
+        if (flags.has("bridge") && this.isolation.bridges) {
+          const level = segment.levelRules?.[0]?.value ?? 1;
+          const bridgeHeight = Math.max(1, level) * 3.5;
+          if (lod === "near") {
+            if (addMetricRibbon(nearSurfaces, segment.id, segment, width, color, bridgeHeight)) {
+              nearSurfaceSegments += 1;
+              bridgeSegments += 1;
+              if (classTelemetry) classTelemetry.surfaceSegments += 1;
+              renderedTriangles += ribbonTriangles;
+            }
+          } else {
+            renderedTriangles += ribbonTriangles;
+            bridges!.add({
+              positions: this.surfaceLinePositions(segment, bridgeHeight),
+              width: Math.max(1, roadPixelWidth(width, mpp)),
+              material: Material.fromType(Material.ColorType, { color })
+            });
+            bridgeSegments += 1;
+            if (classTelemetry) classTelemetry.surfaceSegments += 1;
+          }
+        } else if (lod === "near") {
+          const surface = roadSurfaceAt(segment);
+          if (
+            this.isolation.shoulders &&
+            ultraRoadDetail &&
+            (budget?.roadShoulderDetail ?? 1) > 0.62 &&
+            ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass)
+          ) {
+            if (
+              addMetricRibbon(
+                shoulders,
+                `${segment.id}:shoulder`,
+                segment,
+                width + (segment.roadClass === "motorway" ? 3 : 1.6),
+                (surface === "dirt" || surface === "gravel"
+                  ? Color.fromCssColorString("#665b49")
+                  : Color.fromCssColorString("#696967")
+                ).withAlpha(1),
+                -0.015
+              )
+            ) {
+              shoulderSegments += 1;
+            }
+            renderedTriangles += ribbonTriangles;
+          }
+          if (addMetricRibbon(nearSurfaces, segment.id, segment, width, color)) {
+            nearSurfaceSegments += 1;
+            if (classTelemetry) classTelemetry.surfaceSegments += 1;
+          }
+          renderedTriangles += ribbonTriangles;
+          if (
+            this.isolation.markings &&
+            (budget?.roadMarkingDetail ?? 1) > 0.42 &&
+            width >= 6 &&
+            ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
+            surface !== "dirt" &&
+            surface !== "gravel"
+          ) {
+            if (
+              addMetricRibbon(
+                markings,
+                `${segment.id}:centerline`,
+                segment,
+                segment.direction === "both" ? 0.16 : 0.11,
+                (segment.direction === "both" ? Color.YELLOW : Color.WHITE).withAlpha(0.78),
+                0.015
+              )
+            ) {
+              markingSegments += 1;
+              if (classTelemetry) classTelemetry.markingSegments += 1;
+            }
             renderedTriangles += ribbonTriangles;
           }
         } else {
           renderedTriangles += ribbonTriangles;
-          bridges.add({
-            positions: this.surfaceLinePositions(segment, bridgeHeight),
-            width: Math.max(1, roadPixelWidth(width, mpp)),
-            material: Material.fromType(Material.ColorType, { color })
-          });
-        }
-      } else if (lod === "near") {
-        const surface = roadSurfaceAt(segment);
-        if (
-          ultraRoadDetail &&
-          (budget?.roadShoulderDetail ?? 1) > 0.62 &&
-          ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass)
-        ) {
-          addMetricRibbon(
-            shoulders,
-            `${segment.id}:shoulder`,
-            segment,
-            width + (segment.roadClass === "motorway" ? 3 : 1.6),
-            (surface === "dirt" || surface === "gravel"
-              ? Color.fromCssColorString("#665b49")
-              : Color.fromCssColorString("#696967")
-            ).withAlpha(1),
-            -0.015
+          surfaces.push(
+            new GeometryInstance({
+              id: segment.id,
+              geometry: new GroundPolylineGeometry({
+                positions: segment.geometry.map((point) =>
+                  Cartesian3.fromDegrees(point.longitude, point.latitude)
+                ),
+                width: roadPixelWidth(width, mpp),
+                granularity: 250
+              }),
+              attributes: { color: ColorGeometryInstanceAttribute.fromColor(color) }
+            })
           );
-          renderedTriangles += ribbonTriangles;
+          farSurfaceSegments += 1;
+          if (classTelemetry) classTelemetry.surfaceSegments += 1;
         }
-        addMetricRibbon(nearSurfaces, segment.id, segment, width, color);
-        renderedTriangles += ribbonTriangles;
+      }
+    }
+    const roadGeometryMs = this.attributionNow() - roadGeometryStartedMs;
+    if (rebuildPhases) rebuildPhases.roadGeometryMs = roadGeometryMs;
+    this.recordRebuildPhase("roadGeometryMs", roadGeometryMs);
+    const connectorsStartedMs = this.attributionNow();
+    if (this.isolation.connectors && this.isolation.surfaces) {
+      // Junction pavement comes only from explicit RoadGraph connectors. A
+      // geometric crossing with no connector remains two independent levels.
+      const byConnector = new Map<string, RoadSegment[]>();
+      for (const segment of tile.data.segments) {
+        const flags = activeRoadFlags(segment);
+        if (flags.has("bridge") || flags.has("tunnel") || flags.has("indoor")) continue;
+        const level = segment.levelRules?.[0]?.value ?? 0;
         if (
-          (budget?.roadMarkingDetail ?? 1) > 0.42 &&
-          width >= 6 &&
-          ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
-          surface !== "dirt" &&
-          surface !== "gravel"
+          level !== 0 ||
+          roadLodFor(segment.roadClass, resolveRoadWidth(segment), mpp) !== "near"
         ) {
-          addMetricRibbon(
-            markings,
-            `${segment.id}:centerline`,
-            segment,
-            segment.direction === "both" ? 0.16 : 0.11,
-            (segment.direction === "both" ? Color.YELLOW : Color.WHITE).withAlpha(0.78),
-            0.015
-          );
-          renderedTriangles += ribbonTriangles;
+          continue;
         }
-      } else {
-        renderedTriangles += ribbonTriangles;
-        surfaces.push(
+        for (const reference of segment.connectorRefs) {
+          const connected = byConnector.get(reference.connectorId) ?? [];
+          connected.push(segment);
+          byConnector.set(reference.connectorId, connected);
+          if (this.attributionEnabled) {
+            this.attribution.cumulative.connectorReferencesTraversed += 1;
+          }
+        }
+      }
+      for (const connector of tile.data.connectors) {
+        const connected = byConnector.get(connector.id) ?? [];
+        if (connected.length < 2) continue;
+        const radius = Math.max(...connected.map((segment) => resolveRoadWidth(segment) * 0.5));
+        const geometry = this.metricJunctionGeometry(
+          connector.longitude,
+          connector.latitude,
+          radius
+        );
+        nearSurfaces.push(
           new GeometryInstance({
-            id: segment.id,
-            geometry: new GroundPolylineGeometry({
-              positions: segment.geometry.map((point) =>
-                Cartesian3.fromDegrees(point.longitude, point.latitude)
-              ),
-              width: roadPixelWidth(width, mpp),
-              granularity: 250
-            }),
-            attributes: { color: ColorGeometryInstanceAttribute.fromColor(color) }
+            id: `${connector.id}:junction`,
+            geometry,
+            attributes: {
+              color: ColorGeometryInstanceAttribute.fromColor(
+                SURFACE_COLORS.asphalt.withAlpha(this.representation === "surface" ? 0.82 : 1)
+              )
+            }
           })
         );
+        connectorJunctions += 1;
+        metricVertices += geometry.attributes.position?.values.length
+          ? geometry.attributes.position.values.length / 3
+          : 0;
+        metricTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
+        connectorJunctionTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
       }
     }
-    // Junction pavement comes only from explicit RoadGraph connectors. A
-    // geometric crossing with no connector remains two independent levels.
-    const byConnector = new Map<string, RoadSegment[]>();
-    for (const segment of tile.data.segments) {
-      const flags = activeRoadFlags(segment);
-      if (flags.has("bridge") || flags.has("tunnel") || flags.has("indoor")) continue;
-      const level = segment.levelRules?.[0]?.value ?? 0;
-      if (level !== 0 || roadLodFor(segment.roadClass, resolveRoadWidth(segment), mpp) !== "near") {
-        continue;
-      }
-      for (const reference of segment.connectorRefs) {
-        const connected = byConnector.get(reference.connectorId) ?? [];
-        connected.push(segment);
-        byConnector.set(reference.connectorId, connected);
-      }
-    }
-    for (const connector of tile.data.connectors) {
-      const connected = byConnector.get(connector.id) ?? [];
-      if (connected.length < 2) continue;
-      const radius = Math.max(...connected.map((segment) => resolveRoadWidth(segment) * 0.5));
-      const geometry = this.metricJunctionGeometry(connector.longitude, connector.latitude, radius);
-      nearSurfaces.push(
-        new GeometryInstance({
-          id: `${connector.id}:junction`,
-          geometry,
-          attributes: {
-            color: ColorGeometryInstanceAttribute.fromColor(
-              SURFACE_COLORS.asphalt.withAlpha(this.representation === "surface" ? 0.82 : 1)
-            )
-          }
-        })
-      );
-      metricVertices += geometry.attributes.position?.values.length
-        ? geometry.attributes.position.values.length / 3
-        : 0;
-      metricTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
-    }
+    const connectorsMs = this.attributionNow() - connectorsStartedMs;
+    if (rebuildPhases) rebuildPhases.connectorsMs = connectorsMs;
+    this.recordRebuildPhase("connectorsMs", connectorsMs);
+
+    const primitiveAdmissionStartedMs = this.attributionNow();
     if (semanticLines.length > 0) {
       tile.semantics = new GroundPolylinePrimitive({
         geometryInstances: semanticLines,
@@ -746,11 +1813,15 @@ export class ProceduralRoadRenderer {
       });
       this.viewer.scene.groundPrimitives.add(tile.glow);
     }
-    if (bridges.length > 0) {
+    if (bridges && bridges.length > 0) {
       tile.bridges = bridges;
       this.viewer.scene.primitives.add(bridges);
     } else destroyPrimitive(bridges);
+    const primitiveAdmissionMs = this.attributionNow() - primitiveAdmissionStartedMs;
+    if (rebuildPhases) rebuildPhases.primitiveAdmissionMs = primitiveAdmissionMs;
+    this.recordRebuildPhase("primitiveAdmissionMs", primitiveAdmissionMs);
 
+    const lampsStartedMs = this.attributionNow();
     const state = this.state;
     // Individual fixtures are the *street lamp* representation, so they are
     // gated on `streetLampWeight` rather than on road glow. Above that band the
@@ -758,94 +1829,75 @@ export class ProceduralRoadRenderer {
     // makes the handoff a crossfade rather than a pop: glow is already at full
     // strength everywhere lamps have not begun.
     if (
+      this.isolation.lamps &&
       state &&
-      (this.forceNightVisibility ||
-        (state.nightFactor > 0.2 &&
-          state.majorRoadGlowWeight + state.localRoadGlowWeight > 0.05 &&
-          state.streetLampWeight > 0.01))
+      (this.forceNightVisibility || individualLampsEligible(state))
     ) {
       const lights = new BillboardCollection({ scene: this.viewer.scene });
-      for (const segment of tile.data.segments) {
-        if (!roadSurfaceEnabledAt(segment.roadClass, mpp, quality, budget?.roadDetail ?? 1))
-          continue;
-        const fixtures = deterministicRoadLightFixtures(
-          segment,
-          this.forceNightVisibility ? 1 : this.settlementIntensity,
-          this.forceNightVisibility ? 1 : state.regionalEmission
-        );
-        const stride = Math.max(
-          1,
-          Math.round(1 / Math.max(0.05, budget?.streetLampDensity ?? budget?.roadLightDensity ?? 1))
-        );
-        for (let sampleIndex = 0; sampleIndex < fixtures.length; sampleIndex += stride) {
-          const fixture = fixtures[sampleIndex];
-          if (!fixture.enabled) continue;
-          const point = fixture.point;
-          lights.add({
-            position: Cartesian3.fromDegrees(point.longitude, point.latitude, 0.12),
-            image: roadLightSprite(),
-            width:
-              (2 + (this.forceNightVisibility ? 1 : state.streetLampWeight)) *
-              (1 + state.atmosphericScatter * 0.3),
-            height:
-              (2 + (this.forceNightVisibility ? 1 : state.streetLampWeight)) *
-              (1 + state.atmosphericScatter * 0.3),
-            color: Color.fromCssColorString(fixture.profile.colorCss).withAlpha(
-              (this.forceNightVisibility ? 1 : state.nightFactor * state.streetLampWeight) *
-                fixture.intensity
-            ),
-            heightReference: HeightReference.RELATIVE_TO_GROUND,
-            disableDepthTestDistance: 8_000,
-            distanceDisplayCondition: new DistanceDisplayCondition(
-              0,
-              budget?.streetLampDetailRadius ?? 30_000
-            )
-          });
-        }
+      const lampDensity = Math.max(0, tile.lampDensity);
+      const metadata = tile.lampFixtures;
+      const emergencyScale =
+        (this.forceNightVisibility ? 1 : (LAMP_EMERGENCY_TIERS[this.lampGuardTier] ?? 1)) *
+        LAMP_NORMAL_DENSITY_SCALE;
+      let materializedRoad = 0;
+      let materializedConnectors = 0;
+      for (const candidate of metadata?.road ?? []) {
+        if (!roadLampFixtureSelected(candidate, lampDensity, emergencyScale)) continue;
+        const fixture = candidate.fixture;
+        const point = fixture.point;
+        lights.add({
+          position: Cartesian3.fromDegrees(point.longitude, point.latitude, 0.12),
+          image: roadLightSprite(),
+          width:
+            (2 + (this.forceNightVisibility ? 1 : state.streetLampWeight)) *
+            (1 + state.atmosphericScatter * 0.3),
+          height:
+            (2 + (this.forceNightVisibility ? 1 : state.streetLampWeight)) *
+            (1 + state.atmosphericScatter * 0.3),
+          color: Color.fromCssColorString(fixture.profile.colorCss).withAlpha(
+            (this.forceNightVisibility ? 1 : state.nightFactor * state.streetLampWeight) *
+              fixture.intensity
+          ),
+          heightReference: HeightReference.RELATIVE_TO_GROUND,
+          disableDepthTestDistance: 8_000,
+          distanceDisplayCondition: new DistanceDisplayCondition(0, tile.lampDisplayRadius)
+        });
+        materializedRoad += 1;
       }
-      const segmentsByConnector = new Map<string, RoadSegment[]>();
-      for (const segment of tile.data.segments) {
-        if (activeRoadFlags(segment).has("tunnel")) continue;
-        for (const reference of segment.connectorRefs) {
-          const connected = segmentsByConnector.get(reference.connectorId) ?? [];
-          connected.push(segment);
-          segmentsByConnector.set(reference.connectorId, connected);
-        }
-      }
-      for (const connector of tile.data.connectors) {
-        const connected = segmentsByConnector.get(connector.id) ?? [];
-        const important = connected.filter((segment) =>
-          ["motorway", "trunk", "primary", "secondary"].includes(segment.roadClass)
-        ).length;
-        if (connected.length < 3 || important < 1) continue;
-        const intersectionProbability = Math.min(
-          0.88,
-          0.18 + important * 0.14 + this.settlementIntensity * 0.22
-        );
-        if (roadStableUnit(`${connector.id}:intersection-light`) > intersectionProbability)
-          continue;
+      for (const connector of metadata?.connectors ?? []) {
+        if (!connectorLampFixtureSelected(connector, lampDensity, emergencyScale)) continue;
         lights.add({
           position: Cartesian3.fromDegrees(connector.longitude, connector.latitude, 0.1),
           image: roadLightSprite(),
-          width: important >= 3 ? 3.5 : 2.5,
-          height: important >= 3 ? 3.5 : 2.5,
+          width: connector.importantRoads >= 3 ? 3.5 : 2.5,
+          height: connector.importantRoads >= 3 ? 3.5 : 2.5,
           color: Color.fromCssColorString("#fff0c3").withAlpha(
             (this.forceNightVisibility ? 1 : state.nightFactor * state.streetLampWeight) * 0.52
           ),
           heightReference: HeightReference.RELATIVE_TO_GROUND,
           disableDepthTestDistance: 8_000,
-          distanceDisplayCondition: new DistanceDisplayCondition(
-            0,
-            budget?.streetLampDetailRadius ?? 30_000
-          )
+          distanceDisplayCondition: new DistanceDisplayCondition(0, tile.lampDisplayRadius)
         });
+        materializedConnectors += 1;
       }
+      tile.materializedLampFixtures = materializedRoad;
+      tile.materializedConnectorLamps = materializedConnectors;
+      tile.materializedLampSemanticBand = metadata?.semanticBand ?? -1;
       if (lights.length > 0) {
         tile.lights = lights;
         this.viewer.scene.primitives.add(lights);
       } else destroyPrimitive(lights);
+    } else {
+      tile.materializedLampFixtures = 0;
+      tile.materializedConnectorLamps = 0;
+      tile.materializedLampSemanticBand = tile.lampFixtures?.semanticBand ?? -1;
     }
-    if (state) {
+    const lampsMs = this.attributionNow() - lampsStartedMs;
+    if (rebuildPhases) rebuildPhases.lampsMs = lampsMs;
+    this.recordRebuildPhase("lampsMs", lampsMs);
+
+    const trafficStartedMs = this.attributionNow();
+    if (this.isolation.traffic && state) {
       const maximum = Math.max(
         0,
         Math.floor((budget?.maxTrafficInstances ?? 1_200) / Math.max(1, this.tiles.size))
@@ -857,15 +1909,20 @@ export class ProceduralRoadRenderer {
         budget?.trafficFlowDensity ?? 1,
         maximum
       );
+      if (this.attributionEnabled) {
+        for (const stream of tile.trafficStreams) {
+          tile.classCounts[roadAttributionClass(stream.roadClass)].trafficSegments += 1;
+        }
+      }
       if (tile.trafficStreams.length > 0) {
         const traffic = new BillboardCollection({ scene: this.viewer.scene });
         for (const stream of tile.trafficStreams) {
-          const point = this.trafficSystem.sample(stream);
+          const point = this.sampleTraffic(stream, "build");
           traffic.add({
-            position: Cartesian3.fromDegrees(
-              point.longitude,
-              point.latitude,
-              this.trafficSurfaceHeightAt(point) + 0.45
+            position: this.trafficCartesian(
+              point,
+              this.trafficSurfaceHeightAt(point, "build") + 0.45,
+              "build"
             ),
             image: roadLightSprite(),
             width: 2 + state.trafficWeight,
@@ -880,12 +1937,12 @@ export class ProceduralRoadRenderer {
               budget?.trafficIndividualRadius ?? 40_000
             )
           });
-          const tail = this.trafficSystem.sample(stream, -0.16);
+          const tail = this.sampleTraffic(stream, "build", -0.16);
           traffic.add({
-            position: Cartesian3.fromDegrees(
-              tail.longitude,
-              tail.latitude,
-              this.trafficSurfaceHeightAt(tail) + 0.42
+            position: this.trafficCartesian(
+              tail,
+              this.trafficSurfaceHeightAt(tail, "build") + 0.42,
+              "build"
             ),
             image: roadLightSprite(),
             width: 1.5 + state.trafficWeight,
@@ -905,6 +1962,9 @@ export class ProceduralRoadRenderer {
         this.viewer.scene.primitives.add(traffic);
       }
     }
+    const trafficMs = this.attributionNow() - trafficStartedMs;
+    if (rebuildPhases) rebuildPhases.trafficMs = trafficMs;
+    this.recordRebuildPhase("trafficMs", trafficMs);
     tile.lastMpp = mpp;
     tile.lastNightBand =
       this.forceNightVisibility ||
@@ -912,12 +1972,12 @@ export class ProceduralRoadRenderer {
         (state?.majorRoadGlowWeight ?? 0) + (state?.localRoadGlowWeight ?? 0) > 0.05)
         ? 1
         : 0;
-    tile.lastLampBand = Math.round(Math.min(1, Math.max(0, state?.streetLampWeight ?? 0)) * 5);
+    tile.lastLampBand = this.forceNightVisibility ? 0 : this.lastLampAltitudeBand;
     tile.lastEmissionBand = Math.round(
       Math.min(1, Math.max(this.settlementIntensity, state?.regionalEmission ?? 0)) * 5
     );
     tile.lastQuality = state?.quality ?? "high";
-    tile.lastBudgetBand = roadMaterializationBand(budget?.qualityPressure ?? 0);
+    tile.lastLampDensityBand = lampDensityBand(tile.lampDensity);
     tile.renderedSegments = visible.size;
     tile.renderedVertices = renderedVertices;
     tile.renderedTriangles = renderedTriangles;
@@ -927,6 +1987,14 @@ export class ProceduralRoadRenderer {
     tile.glowSegments = glowSegments;
     tile.glowVertices = glowVertices;
     tile.glowAnchors = glowAnchors;
+    tile.farSurfaceSegments = farSurfaceSegments;
+    tile.nearSurfaceSegments = nearSurfaceSegments;
+    tile.shoulderSegments = shoulderSegments;
+    tile.markingSegments = markingSegments;
+    tile.bridgeSegments = bridgeSegments;
+    tile.semanticSegments = semanticSegments;
+    tile.connectorJunctions = connectorJunctions;
+    tile.connectorJunctionTriangles = connectorJunctionTriangles;
     this.setVisibility(
       this.roadsVisible,
       this.lightsVisible,
@@ -934,6 +2002,211 @@ export class ProceduralRoadRenderer {
       this.trafficVisible,
       true
     );
+    const rebuildMs = this.attributionNow() - rebuildStartedMs;
+    this.recordTiming("rebuildMs", rebuildMs);
+    if (rebuildPhases) this.recordRebuildSample(tile, rebuildMs, rebuildPhases);
+    this.recordRepresentations(tile, "built");
+  }
+
+  /**
+   * Plan which tiles carry individual fixtures, and at what density.
+   *
+   * Runs on a throttle and only when something material changed: a tile came or
+   * went, the aircraft moved far enough to cross a spatial band, a coarse
+   * altitude/speed band changed, or night eligibility flipped. Governor values
+   * are intentionally absent. The cap is inspected separately and can only
+   * select a rare discrete emergency tier after sustained evidence.
+   */
+  private planLampDetail(
+    state: NightLightingState,
+    budget: CivilizationRenderBudget | undefined,
+    lampsEligible: boolean,
+    altitudeMeters: number,
+    speedMetersPerSecond: number,
+    nowMs: number
+  ): void {
+    if (!this.isolation.lamps) {
+      this.lampHorizonTiles = 0;
+      this.lampSkippedTiles = this.tiles.size;
+      this.lampEstimatedFixtures = 0;
+      return;
+    }
+    const eligible = lampsEligible || this.forceNightVisibility;
+    const altitudeBand = lampAltitudeBandFor(altitudeMeters, this.lastLampAltitudeBand);
+    const speedBand = lampSpeedBandFor(speedMetersPerSecond, this.lastLampSpeedBand);
+    const altitudeProfile = lampAltitudeProfile(altitudeBand);
+    const speedProfile = lampSpeedProfile(speedBand);
+    const cap = Math.max(0, budget?.maxStreetLampInstances ?? 6_000);
+    const ellipsoid = this.viewer.scene.globe.ellipsoid;
+    const cameraCartographic = Cartographic.fromCartesian(this.viewer.camera.positionWC, ellipsoid);
+    Cartesian3.fromRadians(
+      cameraCartographic.longitude,
+      cameraCartographic.latitude,
+      0,
+      ellipsoid,
+      this.lampPlanPosition
+    );
+    Cartesian3.subtract(this.lampPlanPosition, this.lastLampPlanPosition, this.visibilityOffset);
+    const moved = Cartesian3.magnitude(this.visibilityOffset);
+    const eligibilityChanged = eligible !== this.lastLampPlanEligible;
+    const tileCountChanged = this.tiles.size !== this.lastLampPlanTileCount;
+    const altitudeChanged = altitudeBand !== this.lastLampAltitudeBand;
+    const speedChanged = speedBand !== this.lastLampSpeedBand;
+    const semanticBand = lampSemanticBand(this.settlementIntensity, state.regionalEmission);
+    const semanticChanged = [...this.tiles.values()].some(
+      (tile) => tile.lampFixtures?.semanticBand !== semanticBand
+    );
+    if (eligibilityChanged) this.lampTriggerEligibility += 1;
+    if (tileCountChanged) this.lampTriggerTileCount += 1;
+    const structural =
+      eligibilityChanged || tileCountChanged || altitudeChanged || speedChanged || semanticChanged;
+    const teleported = moved > LAMP_PLAN_REBASE_METERS;
+    const throttled = nowMs - this.lastLampPlanMs < LAMP_PLAN_INTERVAL_MS;
+    if (!structural && !teleported && throttled) {
+      if (throttled) this.lampPlanSkippedThrottle += 1;
+      return;
+    }
+    if (!structural && !teleported && moved < LAMP_PLAN_MOVE_METERS) {
+      this.lastLampPlanMs = nowMs;
+      this.lampPlanSkippedStationary += 1;
+      // Loading/admission is not sustained overload evidence. Inspect only
+      // after the current physical plan has completely materialized; otherwise
+      // a dense city can ratchet through every tier while its first queue drains.
+      if (eligible && this.rebuildQueue.size === 0) this.evaluateLampGuard(cap);
+      return;
+    }
+
+    this.lastLampPlanMs = nowMs;
+    Cartesian3.clone(this.lampPlanPosition, this.lastLampPlanPosition);
+    this.lastLampPlanEligible = eligible;
+    this.lastLampPlanTileCount = this.tiles.size;
+    this.lastLampAltitudeBand = altitudeBand;
+    this.lastLampSpeedBand = speedBand;
+    this.lampPrewarmMeters = speedProfile.prewarmMeters;
+    this.lampPlanPasses += 1;
+
+    for (const tile of this.tiles.values()) {
+      if (tile.lampFixtures?.semanticBand === semanticBand) continue;
+      tile.lampFixtures = roadLampFixtureMetadata(
+        tile.data,
+        this.settlementIntensity,
+        state.regionalEmission
+      );
+    }
+
+    let changed = false;
+    if (!eligible) {
+      for (const tile of this.tiles.values()) {
+        if (tile.lampsInHorizon || tile.lampDensity > 0 || tile.selectedLampFixtures > 0) {
+          changed = true;
+        }
+        tile.lampsInHorizon = false;
+        tile.lampBandIndex = -1;
+        tile.lampDensity = 0;
+        tile.selectedLampFixtures = 0;
+        tile.selectedConnectorLamps = 0;
+        tile.lampDisplayRadius = 0;
+      }
+      this.lampHorizonTiles = 0;
+      this.lampSkippedTiles = this.tiles.size;
+      this.lampEstimatedFixtures = 0;
+      if (changed) this.lampPhysicalPlanChanges += 1;
+      return;
+    }
+
+    let horizon = 0;
+    let skipped = 0;
+    let selected = 0;
+    const emergencyScale =
+      (LAMP_EMERGENCY_TIERS[this.lampGuardTier] ?? 1) * LAMP_NORMAL_DENSITY_SCALE;
+    const normalRadius = altitudeProfile.outerRadiusMeters;
+    const admissionRadius = normalRadius + speedProfile.prewarmMeters;
+    for (const tile of this.tiles.values()) {
+      const previousDensity = tile.lampDensity;
+      const previousRoad = tile.selectedLampFixtures;
+      const previousConnectors = tile.selectedConnectorLamps;
+      const previousHorizon = tile.lampsInHorizon;
+      Cartesian3.subtract(tile.centerECEF, this.lampPlanPosition, this.visibilityOffset);
+      const distance = Cartesian3.magnitude(this.visibilityOffset);
+      const within = lampHorizonState(distance, admissionRadius, tile.lampsInHorizon);
+      tile.lampsInHorizon = within;
+      tile.lampDisplayRadius = admissionRadius * 1.2;
+      if (!within) {
+        tile.lampBandIndex = -1;
+        tile.lampDensity = 0;
+        tile.selectedLampFixtures = 0;
+        tile.selectedConnectorLamps = 0;
+        skipped += 1;
+      } else {
+        horizon += 1;
+        const band =
+          distance > normalRadius
+            ? 3
+            : lampBandForRatio(normalRadius > 0 ? distance / normalRadius : 1, tile.lampBandIndex);
+        tile.lampBandIndex = band;
+        tile.lampDensity = lampBandDensity(band);
+        const counts = countSelectedLampFixtures(
+          tile.lampFixtures!,
+          tile.lampDensity,
+          emergencyScale
+        );
+        tile.selectedLampFixtures = counts.road;
+        tile.selectedConnectorLamps = counts.connectors;
+        selected += counts.road + counts.connectors;
+      }
+      if (lampDensityBand(previousDensity) !== lampDensityBand(tile.lampDensity)) {
+        this.lampDensityChanges += 1;
+      }
+      if (
+        previousHorizon !== tile.lampsInHorizon ||
+        previousRoad !== tile.selectedLampFixtures ||
+        previousConnectors !== tile.selectedConnectorLamps
+      ) {
+        changed = true;
+      }
+    }
+    this.lampEstimatedFixtures = selected;
+    this.lampHorizonTiles = horizon;
+    this.lampSkippedTiles = skipped;
+    if (changed) this.lampPhysicalPlanChanges += 1;
+  }
+
+  /** Inspect the exact selected population; only a tier transition mutates the plan. */
+  private evaluateLampGuard(cap: number): void {
+    const selected = [...this.tiles.values()].reduce(
+      (sum, tile) => sum + tile.selectedLampFixtures + tile.selectedConnectorLamps,
+      0
+    );
+    this.lampEstimatedFixtures = selected;
+    if (selected > cap * LAMP_GUARD_ENTER_RATIO) this.lampGuardTighten += 1;
+    else this.lampGuardTighten = 0;
+    if (this.lampGuardTier > 0 && selected < cap * LAMP_GUARD_EXIT_RATIO) {
+      this.lampGuardRelax += 1;
+    } else {
+      this.lampGuardRelax = 0;
+    }
+    const nextTier = nextLampGuardTier(
+      this.lampGuardTier,
+      selected,
+      cap,
+      this.lampGuardTighten,
+      this.lampGuardRelax
+    );
+    if (nextTier === this.lampGuardTier) return;
+    this.lampGuardTier = nextTier;
+    this.lampEmergencyTierChanges += 1;
+    this.lampGuardTighten = 0;
+    this.lampGuardRelax = 0;
+    const emergencyScale = (LAMP_EMERGENCY_TIERS[nextTier] ?? 1) * LAMP_NORMAL_DENSITY_SCALE;
+    let guardedSelected = 0;
+    for (const tile of this.tiles.values()) {
+      if (!tile.lampsInHorizon || !tile.lampFixtures) continue;
+      const counts = countSelectedLampFixtures(tile.lampFixtures, tile.lampDensity, emergencyScale);
+      tile.selectedLampFixtures = counts.road;
+      tile.selectedConnectorLamps = counts.connectors;
+      guardedSelected += counts.road + counts.connectors;
+    }
+    this.lampEstimatedFixtures = guardedSelected;
   }
 
   private pointVisible(position: Cartesian3, maximumDistance: number): boolean {
@@ -952,6 +2225,8 @@ export class ProceduralRoadRenderer {
     if (nowMs - this.lastVisibilityStatsMs < 250) return;
     this.lastVisibilityStatsMs = nowMs;
     let visibleLights = 0;
+    let visibleRoadLights = 0;
+    let visibleConnectorLights = 0;
     let visibleGlowSegments = 0;
     let visibleGlowVertices = 0;
     for (const tile of this.tiles.values()) {
@@ -965,21 +2240,22 @@ export class ProceduralRoadRenderer {
       if (!tile.lights?.show || !this.lightsVisible) continue;
       for (let index = 0; index < tile.lights.length; index += 1) {
         const billboard = tile.lights.get(index);
-        if (
-          billboard.show &&
-          this.pointVisible(billboard.position, this.budget?.streetLampDetailRadius ?? 30_000)
-        ) {
+        if (billboard.show && this.pointVisible(billboard.position, tile.lampDisplayRadius)) {
           visibleLights += 1;
+          if (index < tile.materializedLampFixtures) visibleRoadLights += 1;
+          else visibleConnectorLights += 1;
         }
       }
     }
     this.cachedVisibleLampInstances = visibleLights;
+    this.cachedVisibleRoadLampFixtures = visibleRoadLights;
+    this.cachedVisibleConnectorLamps = visibleConnectorLights;
     this.cachedVisibleGlowSegments = visibleGlowSegments;
     this.cachedVisibleGlowVertices = Math.round(visibleGlowVertices);
   }
 
   private updateTrafficPositions(state: NightLightingState): void {
-    if (!this.trafficVisible) return;
+    if (!this.isolation.traffic || !this.trafficVisible) return;
     const headlightColor = Color.fromCssColorString("#fff1cb").withAlpha(
       headlightAlpha(state.nightFactor, state.trafficWeight)
     );
@@ -989,25 +2265,45 @@ export class ProceduralRoadRenderer {
     for (const tile of this.tiles.values()) {
       if (!tile.traffic) continue;
       for (let index = 0; index < tile.trafficStreams.length; index += 1) {
-        const point = this.trafficSystem.sample(tile.trafficStreams[index]);
+        const point = this.sampleTraffic(tile.trafficStreams[index], "visual");
         const headlight = tile.traffic.get(index * 2);
-        headlight.position = Cartesian3.fromDegrees(
-          point.longitude,
-          point.latitude,
-          this.trafficSurfaceHeightAt(point) + 0.45
+        headlight.position = this.trafficCartesian(
+          point,
+          this.trafficSurfaceHeightAt(point, "visual") + 0.45,
+          "visual"
         );
         headlight.color = headlightColor;
         const stream = tile.trafficStreams[index];
-        const tail = this.trafficSystem.sample(stream, -0.16);
+        const tail = this.sampleTraffic(stream, "visual", -0.16);
         const taillight = tile.traffic.get(index * 2 + 1);
-        taillight.position = Cartesian3.fromDegrees(
-          tail.longitude,
-          tail.latitude,
-          this.trafficSurfaceHeightAt(tail) + 0.42
+        taillight.position = this.trafficCartesian(
+          tail,
+          this.trafficSurfaceHeightAt(tail, "visual") + 0.42,
+          "visual"
         );
         taillight.color = taillightColor;
       }
     }
+  }
+
+  private sampleTraffic(
+    stream: RoadTrafficStream,
+    phase: RoadTrafficWorkPhase,
+    offsetSeconds = 0
+  ): RoadSegment["geometry"][number] {
+    this.recordTrafficWork(phase === "build" ? "buildSamples" : "visualSamples");
+    return this.trafficSystem.sample(stream, offsetSeconds);
+  }
+
+  private trafficCartesian(
+    point: RoadSegment["geometry"][number],
+    heightMeters: number,
+    phase: RoadTrafficWorkPhase
+  ): Cartesian3 {
+    this.recordTrafficWork(
+      phase === "build" ? "buildCartesianConversions" : "visualCartesianConversions"
+    );
+    return Cartesian3.fromDegrees(point.longitude, point.latitude, heightMeters);
   }
 
   /**
@@ -1125,14 +2421,19 @@ export class ProceduralRoadRenderer {
     return sampled ?? point.elevationMeters ?? 0;
   }
 
-  private trafficSurfaceHeightAt(point: RoadSegment["geometry"][number]): number {
+  private trafficSurfaceHeightAt(
+    point: RoadSegment["geometry"][number],
+    phase: RoadTrafficWorkPhase
+  ): number {
     // Moving billboards cannot use RELATIVE_TO_GROUND: changing thousands of
     // clamped positions makes Cesium resubscribe every vehicle to terrain on
     // every visual tick. Cache a ~10 m surface sample and submit ordinary ECEF
     // positions instead. The road-relative 42–45 cm offset remains unchanged.
     const key = `${point.longitude.toFixed(4)}:${point.latitude.toFixed(4)}`;
     let sampled = this.trafficSurfaceHeights.get(key);
+    this.recordTrafficWork(phase === "build" ? "buildSurfaceLookups" : "visualSurfaceLookups");
     if (sampled === undefined) {
+      this.recordTrafficWork("surfaceLookupMisses");
       sampled = this.viewer.scene.globe.getHeight(
         Cartographic.fromDegrees(point.longitude, point.latitude)
       );
@@ -1140,6 +2441,8 @@ export class ProceduralRoadRenderer {
         if (this.trafficSurfaceHeights.size > 30_000) this.trafficSurfaceHeights.clear();
         this.trafficSurfaceHeights.set(key, sampled);
       }
+    } else {
+      this.recordTrafficWork("surfaceLookupHits");
     }
     return sampled ?? point.elevationMeters ?? 0;
   }

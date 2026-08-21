@@ -4,6 +4,8 @@ import type { GeoPoint, RoadClass, RoadGraphTile, RoadSegment } from "./RoadGrap
 
 export interface RoadTrafficStream {
   id: string;
+  /** Source corridor class, retained for O(1) renderer attribution. */
+  roadClass: RoadClass;
   segmentIds: readonly string[];
   points: readonly GeoPoint[];
   cumulativeMeters: readonly number[];
@@ -215,6 +217,7 @@ export function createRoadTrafficStreams(
     const speed = CLASS_SPEED[segment.roadClass] * (0.82 + roadStableUnit(`${segment.id}:speed`) * 0.32);
     streams.push({
       id: `${segment.id}:${direction}`,
+      roadClass: segment.roadClass,
       segmentIds: continuation ? [segment.id, continuation.segment.id] : [segment.id],
       points,
       cumulativeMeters: measured.distances,

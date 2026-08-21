@@ -63,6 +63,36 @@ export interface SemanticTileQueueDepth {
   activationPending: number;
 }
 
+/** Cumulative, constant-time telemetry for one semantic streaming lifecycle phase. */
+export interface SemanticTilePhaseTelemetry {
+  count: number;
+  lastMs: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+/**
+ * Coarse wall-clock attribution for semantic tile streaming.
+ *
+ * Fetch covers the request plus response-body transfer. Decode covers parsing
+ * or binary codec work. Adapt is reported separately because planetary schema
+ * adaptation can be materially more expensive than decoding. Activation and
+ * deactivation include the configured graph/render callbacks.
+ */
+export interface SemanticTileStreamerLifecycleTelemetry {
+  fetch: SemanticTilePhaseTelemetry;
+  decode: SemanticTilePhaseTelemetry;
+  adapt: SemanticTilePhaseTelemetry;
+  activation: SemanticTilePhaseTelemetry;
+  deactivation: SemanticTilePhaseTelemetry;
+}
+
+type SemanticTilePhase = keyof SemanticTileStreamerLifecycleTelemetry;
+
+function createPhaseTelemetry(): SemanticTilePhaseTelemetry {
+  return { count: 0, lastMs: 0, totalMs: 0, maxMs: 0 };
+}
+
 interface ResidentTile<T> {
   envelope: SemanticTileEnvelope<T>;
   lastTouched: number;
@@ -168,12 +198,13 @@ export class SemanticTileStreamer<T> {
   private evictions = 0;
   private destroyed = false;
   private fetchedBytes = 0;
-  private fetchLastMs = 0;
-  private fetchMaxMs = 0;
-  private decodeLastMs = 0;
-  private decodeMaxMs = 0;
-  private activationLastMs = 0;
-  private activationMaxMs = 0;
+  private readonly lifecycle: SemanticTileStreamerLifecycleTelemetry = {
+    fetch: createPhaseTelemetry(),
+    decode: createPhaseTelemetry(),
+    adapt: createPhaseTelemetry(),
+    activation: createPhaseTelemetry(),
+    deactivation: createPhaseTelemetry()
+  };
   private expectedTiles = 0;
   private resolvedTiles = 0;
   private missingTiles = 0;
@@ -196,6 +227,17 @@ export class SemanticTileStreamer<T> {
     };
   }
 
+  /** Constant-time cumulative attribution; callers receive a snapshot copy. */
+  get lifecycleTelemetry(): SemanticTileStreamerLifecycleTelemetry {
+    return {
+      fetch: { ...this.lifecycle.fetch },
+      decode: { ...this.lifecycle.decode },
+      adapt: { ...this.lifecycle.adapt },
+      activation: { ...this.lifecycle.activation },
+      deactivation: { ...this.lifecycle.deactivation }
+    };
+  }
+
   get stats(): SemanticTileStreamerStats {
     let features = 0;
     for (const tile of this.resident.values()) features += tile.envelope.features.length;
@@ -209,12 +251,12 @@ export class SemanticTileStreamer<T> {
       evictions: this.evictions,
       activationPending: this.activationQueue.size,
       fetchedBytes: this.fetchedBytes,
-      fetchLastMs: this.fetchLastMs,
-      fetchMaxMs: this.fetchMaxMs,
-      decodeLastMs: this.decodeLastMs,
-      decodeMaxMs: this.decodeMaxMs,
-      activationLastMs: this.activationLastMs,
-      activationMaxMs: this.activationMaxMs,
+      fetchLastMs: this.lifecycle.fetch.lastMs,
+      fetchMaxMs: this.lifecycle.fetch.maxMs,
+      decodeLastMs: this.lifecycle.decode.lastMs,
+      decodeMaxMs: this.lifecycle.decode.maxMs,
+      activationLastMs: this.lifecycle.activation.lastMs,
+      activationMaxMs: this.lifecycle.activation.maxMs,
       expectedTiles: this.expectedTiles,
       resolvedTiles: this.resolvedTiles,
       missingTiles: this.missingTiles,
@@ -309,9 +351,14 @@ export class SemanticTileStreamer<T> {
 
     for (const key of [...this.active]) {
       if (this.wanted.has(key)) continue;
-      this.active.delete(key);
       const tile = this.resident.get(key);
-      if (tile) this.options.onDeactivate?.(tile.envelope);
+      const started = this.now();
+      try {
+        this.active.delete(key);
+        if (tile) this.options.onDeactivate?.(tile.envelope);
+      } finally {
+        this.recordPhase("deactivation", started);
+      }
     }
     for (const key of [...this.activationQueue.keys()]) {
       if (!this.wanted.has(key)) this.activationQueue.delete(key);
@@ -342,7 +389,12 @@ export class SemanticTileStreamer<T> {
     this.pending.clear();
     for (const key of [...this.active]) {
       const tile = this.resident.get(key);
-      if (tile) this.options.onDeactivate?.(tile.envelope);
+      const started = this.now();
+      try {
+        if (tile) this.options.onDeactivate?.(tile.envelope);
+      } finally {
+        this.recordPhase("deactivation", started);
+      }
     }
     this.active.clear();
     this.activationQueue.clear();
@@ -375,17 +427,31 @@ export class SemanticTileStreamer<T> {
     // genuine inconsistency look like an ordinary miss.
     const observedState = this.options.tileState?.(address) ?? "UNKNOWN";
     let served = false;
+    let fetchStarted: number | undefined;
+    let fetchRecorded = false;
+    const recordFetch = () => {
+      if (fetchRecorded || fetchStarted === undefined) return;
+      fetchRecorded = true;
+      this.recordPhase("fetch", fetchStarted);
+    };
     try {
-      const fetchStarted = this.now();
+      fetchStarted = this.now();
       const tileUrl = semanticTileUrl(this.options.endpoint, address);
       const response = await (this.options.fetchImpl ?? fetch)(tileUrl, {
         signal: controller.signal
       });
       if (!response.ok) {
+        recordFetch();
         if (response.status === 404) {
           if (observedState === "READY") {
             // The registry advertises a tile the object store does not have.
-            this.reportInconsistency(key, address, "object-missing", observedState, "404 for a READY tile");
+            this.reportInconsistency(
+              key,
+              address,
+              "object-missing",
+              observedState,
+              "404 for a READY tile"
+            );
           } else {
             this.noteAbsent(key, address);
           }
@@ -401,20 +467,23 @@ export class SemanticTileStreamer<T> {
         // SPA development servers commonly return index.html with status 200 for
         // unknown static paths, including binary `.jlst` requests. Treat that
         // fallback exactly like an absent sparse-region tile.
+        recordFetch();
         this.noteAbsent(key, address);
         return;
       }
       const buffer = await response.arrayBuffer();
-      this.fetchLastMs = this.now() - fetchStarted;
-      this.fetchMaxMs = Math.max(this.fetchMaxMs, this.fetchLastMs);
+      recordFetch();
       this.fetchedBytes += buffer.byteLength;
       const decodeStarted = this.now();
-      const envelope =
-        this.options.endpoint.format === "json"
-          ? (JSON.parse(new TextDecoder().decode(buffer)) as SemanticTileEnvelope<T>)
-          : SemanticTileCodec.decode<T>(buffer, this.options.kind);
-      this.decodeLastMs = this.now() - decodeStarted;
-      this.decodeMaxMs = Math.max(this.decodeMaxMs, this.decodeLastMs);
+      let envelope: SemanticTileEnvelope<T>;
+      try {
+        envelope =
+          this.options.endpoint.format === "json"
+            ? (JSON.parse(new TextDecoder().decode(buffer)) as SemanticTileEnvelope<T>)
+            : SemanticTileCodec.decode<T>(buffer, this.options.kind);
+      } finally {
+        this.recordPhase("decode", decodeStarted);
+      }
       if (envelope.overtureRelease !== this.options.overtureRelease) {
         throw new Error(
           `Semantic tile ${key} is release ${envelope.overtureRelease}; ` +
@@ -424,9 +493,15 @@ export class SemanticTileStreamer<T> {
       if (semanticTileKey(envelope.address) !== key) {
         throw new Error(`Semantic tile address mismatch for ${key}.`);
       }
-      const adapted = this.options.adaptEnvelope
-        ? { ...envelope, features: this.options.adaptEnvelope(envelope) }
-        : envelope;
+      let adapted = envelope;
+      if (this.options.adaptEnvelope) {
+        const adaptStarted = this.now();
+        try {
+          adapted = { ...envelope, features: this.options.adaptEnvelope(envelope) };
+        } finally {
+          this.recordPhase("adapt", adaptStarted);
+        }
+      }
       const validated = this.options.validateFeature
         ? adapted.features.filter(this.options.validateFeature)
         : adapted.features;
@@ -447,6 +522,7 @@ export class SemanticTileStreamer<T> {
       if (this.wanted.has(key)) this.enqueueActivation(key, residentEnvelope);
       this.evict();
     } catch (error) {
+      recordFetch();
       if (!controller.signal.aborted) {
         this.failed += 1;
         if (served) {
@@ -583,12 +659,23 @@ export class SemanticTileStreamer<T> {
       this.activationQueue.delete(key);
       if (!this.wanted.has(key) || this.active.has(key)) continue;
       const started = this.now();
-      this.active.add(key);
-      this.options.onActivate?.(envelope);
-      this.activationLastMs = this.now() - started;
-      this.activationMaxMs = Math.max(this.activationMaxMs, this.activationLastMs);
+      try {
+        this.active.add(key);
+        this.options.onActivate?.(envelope);
+      } finally {
+        this.recordPhase("activation", started);
+      }
       admitted += 1;
     }
+  }
+
+  private recordPhase(phase: SemanticTilePhase, startedAt: number): void {
+    const elapsed = Math.max(0, this.now() - startedAt);
+    const telemetry = this.lifecycle[phase];
+    telemetry.count += 1;
+    telemetry.lastMs = elapsed;
+    telemetry.totalMs += elapsed;
+    telemetry.maxMs = Math.max(telemetry.maxMs, elapsed);
   }
 
   private evict(): void {

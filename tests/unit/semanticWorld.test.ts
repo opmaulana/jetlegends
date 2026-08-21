@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   JET_LEGENDS_SEMANTIC_SCHEMA_VERSION,
   SEMANTIC_TILE_FORMAT_VERSION,
@@ -192,6 +192,71 @@ describe("semantic world contract", () => {
 
     // 5×5 circular aircraft neighbourhood plus one predicted centre tile.
     expect(requests).toBe(26);
+    streamer.destroy();
+  });
+
+  it("attributes fetch, decode, adaptation, activation, and deactivation cumulatively", async () => {
+    const address = webMercatorTileFor(40.7128, -74.006, 10);
+    const envelope: SemanticTileEnvelope<{ id: string }> = {
+      schemaVersion: JET_LEGENDS_SEMANTIC_SCHEMA_VERSION,
+      tileFormatVersion: SEMANTIC_TILE_FORMAT_VERSION,
+      kind: "roads",
+      address,
+      overtureRelease: manifest.overtureRelease,
+      generatedAt: "2026-08-20T00:00:00.000Z",
+      features: [{ id: "raw-road" }]
+    };
+    let clock = 0;
+    const activated: string[] = [];
+    const deactivated: string[] = [];
+    const streamer = new SemanticTileStreamer<{ id: string }>({
+      kind: "roads",
+      endpoint: { template: "/roads/{z}/{x}/{y}.json", format: "json" },
+      overtureRelease: manifest.overtureRelease,
+      availableLevels: [10],
+      indexedAddresses: [address],
+      now: () => ++clock,
+      fetchImpl: async () =>
+        new Response(JSON.stringify(envelope), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        }),
+      adaptEnvelope: (decoded) =>
+        decoded.features.map((feature) => ({ id: `${(feature as { id: string }).id}-adapted` })),
+      onActivate: (tile) => activated.push(tile.features[0]?.id ?? ""),
+      onDeactivate: (tile) => deactivated.push(tile.features[0]?.id ?? "")
+    });
+
+    streamer.update([{ latitude: 40.7128, longitude: -74.006, radiusMeters: 0 }], 17.3);
+    await vi.waitFor(() => expect(streamer.queueDepth.pending).toBe(0));
+    streamer.update([{ latitude: 40.7128, longitude: -74.006, radiusMeters: 0 }], 17.3);
+
+    expect(activated).toEqual(["raw-road-adapted"]);
+    const active = streamer.lifecycleTelemetry;
+    for (const phase of ["fetch", "decode", "adapt", "activation"] as const) {
+      expect(active[phase].count).toBe(1);
+      expect(active[phase].lastMs).toBeGreaterThan(0);
+      expect(active[phase].totalMs).toBe(active[phase].lastMs);
+      expect(active[phase].maxMs).toBe(active[phase].lastMs);
+    }
+    expect(active.deactivation.count).toBe(0);
+    expect(streamer.stats.fetchMaxMs).toBe(active.fetch.maxMs);
+    expect(streamer.stats.decodeMaxMs).toBe(active.decode.maxMs);
+    expect(streamer.stats.activationMaxMs).toBe(active.activation.maxMs);
+
+    // A snapshot is detached from the streamer's counters.
+    active.fetch.count = 99;
+    expect(streamer.lifecycleTelemetry.fetch.count).toBe(1);
+
+    streamer.update([{ latitude: 34.0522, longitude: -118.2437, radiusMeters: 0 }], 17.3);
+    expect(deactivated).toEqual(["raw-road-adapted"]);
+    expect(streamer.lifecycleTelemetry.deactivation).toMatchObject({
+      count: 1,
+      lastMs: expect.any(Number),
+      totalMs: expect.any(Number),
+      maxMs: expect.any(Number)
+    });
+    expect(streamer.lifecycleTelemetry.deactivation.totalMs).toBeGreaterThan(0);
     streamer.destroy();
   });
 });

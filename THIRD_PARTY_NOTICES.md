@@ -60,3 +60,38 @@ network, under its
 non-commercial use. The application queries bounded regional snapshots at a
 low rate and interpolates between them; no OpenSky data is stored or
 redistributed.
+
+## Jet Engine Recordings
+
+The engine beds, passes and shutdown in `public/audio/` are cut from six
+third-party field recordings, listed here with the filenames they arrived
+under. The score itself is an original composition and is not derived from any
+of them; these recordings supply texture and one-shots only, and every asset is
+trimmed, filtered, loudness-normalised and loop-crossfaded by
+`scripts/audio/build-audio-assets.mjs`. `docs/AUDIO_DESIGN.md` records which cut
+came from which source.
+
+- “Airplane jet aircraft take off” by **cryptowista** —
+  `cryptowista-airplane-jet-aircraft-take-off-121951.mp3`
+- “Afterburner” by the **Freesound Community** —
+  `freesound_community-afterburner-100712.mp3`
+- “F16 takeoff 4” by the **Freesound Community** —
+  `freesound_community-f16-takeoff-4-32368.mp3`
+- “Fighter jet aircraft fly-by, synthesised” by the **Freesound Community** —
+  `freesound_community-fighter-jet-aircraft-fly-by-synthesised-31710.mp3`
+- “Fighter jets passing overhead” by the **Freesound Community** —
+  `freesound_community-fighter-jets-passing-overhead-30115.mp3`
+- “Jet engine powering down” by the **Freesound Community** —
+  `freesound_community-jet-engine-powering-down-101014.mp3`
+
+The `<contributor>-<title>-<id>.mp3` naming and the `freesound_community`
+uploader account are the download convention of
+[Pixabay](https://pixabay.com/service/license-summary/), whose content licence
+permits commercial use without attribution but prohibits redistributing the
+audio unmodified as a standalone file. On that basis the derived assets in
+`public/audio/` are within the licence and the raw sources are not
+redistributed. **This attribution was reconstructed from the filenames rather
+than from a recorded download receipt — confirm each source against its
+original page before release**, and if any turns out to have come from
+Freesound directly rather than via Pixabay, check whether it carries CC BY,
+which would make the credits above mandatory rather than courtesy.

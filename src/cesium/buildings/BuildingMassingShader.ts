@@ -23,6 +23,7 @@ export function createBuildingMassingShader(): CustomShader {
     translucencyMode: CustomShaderTranslucencyMode.OPAQUE,
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
+      u_emissionEnabled: { type: UniformType.FLOAT, value: 1 },
       u_buildingProxyWeight: { type: UniformType.FLOAT, value: 0 },
       u_buildingAggregateWeight: { type: UniformType.FLOAT, value: 0 }
     },
@@ -52,6 +53,11 @@ export function createBuildingMassingShader(): CustomShader {
 
         material.diffuse = mix(facade, facade * 0.58, roof);
         material.roughness = 0.86;
+        if (u_emissionEnabled < 0.5) {
+          material.emissive = vec3(0.0);
+          material.alpha = 1.0;
+          return;
+        }
         float occupancy = mix(0.22, 0.72, massingHash(v_massingId + 219.0));
         float aggregate = u_buildingProxyWeight * 0.075
           + u_buildingAggregateWeight * 0.045 * (1.0 - roof);

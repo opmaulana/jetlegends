@@ -19,6 +19,7 @@ export function createBuildingFacadeShader(): CustomShader {
     translucencyMode: CustomShaderTranslucencyMode.OPAQUE,
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
+      u_emissionEnabled: { type: UniformType.FLOAT, value: 1 },
       u_windowBrightness: { type: UniformType.FLOAT, value: 1 },
       u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
       u_buildingProxyWeight: { type: UniformType.FLOAT, value: 0 },
@@ -89,6 +90,15 @@ export function createBuildingFacadeShader(): CustomShader {
         float windowX = step(0.16, cell.x) * step(cell.x, 0.84);
         float windowY = step(0.23, cell.y) * step(cell.y, 0.78);
         float windowMask = windowX * windowY * (1.0 - roof);
+        vec3 daylightGlass = mix(vec3(0.035, 0.065, 0.085), vec3(0.11, 0.19, 0.24), shadeSeed);
+        if (u_emissionEnabled < 0.5) {
+          vec3 unlitSurface = mix(facade, daylightGlass, windowMask);
+          material.diffuse = mix(unlitSurface, facade * 0.56, roof);
+          material.roughness = mix(0.84, 0.28, windowMask);
+          material.emissive = vec3(0.0);
+          material.alpha = 1.0;
+          return;
+        }
 
         // One stable hidden activity state resolves through aggregate, floor,
         // and window representations without CPU-side pane objects.
@@ -108,7 +118,6 @@ export function createBuildingFacadeShader(): CustomShader {
           occupancyLevel
         );
         float occupancy = buildingDark * mix(floorState, paneState, u_windowWeight);
-        vec3 daylightGlass = mix(vec3(0.035, 0.065, 0.085), vec3(0.11, 0.19, 0.24), shadeSeed);
         vec3 nightGlass = mix(vec3(0.025, 0.035, 0.055), vec3(1.0, 0.68, 0.32), occupancy * u_nightFactor);
         vec3 windows = mix(daylightGlass, nightGlass, u_nightFactor);
 

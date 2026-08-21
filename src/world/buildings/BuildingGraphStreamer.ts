@@ -3,6 +3,7 @@ import {
   SemanticTileStreamer,
   type SemanticStreamPosition,
   type SemanticTileEnvelope,
+  type SemanticTileStreamerLifecycleTelemetry,
   type SemanticTileStreamerStats,
   type SemanticWorldManifest,
   resolveCoverageMode
@@ -78,6 +79,9 @@ export class BuildingGraphStreamer {
   }
   get queueDepth() {
     return this.streamer.queueDepth;
+  }
+  get lifecycleTelemetry(): SemanticTileStreamerLifecycleTelemetry {
+    return this.streamer.lifecycleTelemetry;
   }
   get activeTiles(): readonly SemanticTileEnvelope<BuildingGraphTile>[] {
     return this.streamer.activeTiles;

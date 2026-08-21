@@ -15,6 +15,7 @@ export function createIrregularBuildingFacadeShader(): CustomShader {
     translucencyMode: CustomShaderTranslucencyMode.OPAQUE,
     uniforms: {
       u_nightFactor: { type: UniformType.FLOAT, value: 0 },
+      u_emissionEnabled: { type: UniformType.FLOAT, value: 1 },
       u_localTimeHours: { type: UniformType.FLOAT, value: 12 },
       u_buildingProxyWeight: { type: UniformType.FLOAT, value: 0 },
       u_buildingAggregateWeight: { type: UniformType.FLOAT, value: 0 },
@@ -75,6 +76,15 @@ export function createIrregularBuildingFacadeShader(): CustomShader {
         vec2 cell = fract(vec2(v_facadeMeters.x / 3.35, v_facadeMeters.y / 3.15));
         float windowMask = step(0.16, cell.x) * step(cell.x, 0.84)
           * step(0.23, cell.y) * step(cell.y, 0.78) * (1.0 - roof);
+        vec3 facade = facadePalette(irregularHash(v_buildingSeed + 71.0));
+        vec3 daylightGlass = vec3(0.06, 0.11, 0.14);
+        if (u_emissionEnabled < 0.5) {
+          material.diffuse = mix(mix(facade, daylightGlass, windowMask), facade * 0.56, roof);
+          material.roughness = mix(0.84, 0.28, windowMask);
+          material.emissive = vec3(0.0);
+          material.alpha = 1.0;
+          return;
+        }
         vec2 windowIndex = floor(vec2(v_facadeMeters.x / 3.35, v_facadeMeters.y / 3.15));
         float scheduleOffset = (irregularHash(v_buildingSeed + 93.0) - 0.5) * 1.8;
         float occupancyLevel = occupancyFor(
@@ -90,8 +100,6 @@ export function createIrregularBuildingFacadeShader(): CustomShader {
           occupancyLevel
         );
         float occupancy = buildingDark * mix(floorState, paneState, u_windowWeight);
-        vec3 facade = facadePalette(irregularHash(v_buildingSeed + 71.0));
-        vec3 daylightGlass = vec3(0.06, 0.11, 0.14);
         vec3 nightGlass = mix(vec3(0.025, 0.035, 0.055), vec3(1.0, 0.68, 0.32), occupancy);
         vec3 windows = mix(daylightGlass, nightGlass, u_nightFactor);
         material.diffuse = mix(mix(facade, windows, windowMask), facade * 0.56, roof);

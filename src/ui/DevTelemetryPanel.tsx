@@ -581,8 +581,40 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.civilization.eligibleLitRoads} / ${telemetry.civilization.roadGlowSegments} / ${telemetry.civilization.visibleRoadGlowSegments}`}
                 />
                 <Row
-                  label="lamps generated / visible"
-                  value={`${telemetry.civilization.generatedLampInstances} / ${telemetry.civilization.visibleLampInstances}`}
+                  label="lamp fixtures candidate / selected"
+                  value={`${telemetry.civilization.candidateLampFixtures} / ${telemetry.civilization.selectedLampFixtures}`}
+                />
+                <Row
+                  label="lamp billboards materialized / visible"
+                  value={`${telemetry.civilization.materializedLampBillboards} / ${telemetry.civilization.visibleLampBillboards}`}
+                />
+                <Row
+                  label="connector lamps cand / sel / mat / vis"
+                  value={`${telemetry.civilization.connectorLampCandidates} / ${telemetry.civilization.connectorLampSelected} / ${telemetry.civilization.connectorLampMaterialized} / ${telemetry.civilization.connectorLampVisible}`}
+                />
+                <Row
+                  label="lamp collections / horizon / skipped"
+                  value={`${telemetry.civilization.lampCollections} / ${telemetry.civilization.lampHorizonTiles} / ${telemetry.civilization.lampSkippedTiles}`}
+                />
+                <Row
+                  label="lamp scene owners / destroyed"
+                  value={`${telemetry.civilization.sceneLampPrimitiveOwners} / ${telemetry.civilization.destroyedLampCollections}`}
+                />
+                <Row
+                  label="lamp altitude / speed / prewarm km"
+                  value={`${telemetry.civilization.lampAltitudeBand} / ${telemetry.civilization.lampSpeedBand} / ${(telemetry.civilization.lampPrewarmMeters / 1000).toFixed(1)}`}
+                />
+                <Row
+                  label="lamp guard tier / scale / cap"
+                  value={`${telemetry.civilization.lampGuardTier} / ${telemetry.civilization.lampGuardTierScale.toFixed(3)} / ${telemetry.civilization.lampInstanceBudget}`}
+                />
+                <Row
+                  label="lamp plan / density / emergency changes"
+                  value={`${telemetry.civilization.lampPhysicalPlanChanges} / ${telemetry.civilization.lampDensityChanges} / ${telemetry.civilization.lampEmergencyTierChanges}`}
+                />
+                <Row
+                  label="lamp admissions / removals / road queue"
+                  value={`${telemetry.civilization.lampTileAdmissions} / ${telemetry.civilization.lampTileRemovals} / ${telemetry.civilization.roadRebuildQueueDepth}`}
                 />
                 <Row
                   label="metric road vertices / triangles / calls"

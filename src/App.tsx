@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Game } from "./game/Game";
-import type { FrameRateTarget } from "./game/AdaptiveQuality";
+import {
+  readResolvedWorldPerfBenchmarkConfig,
+  stageWorldPerfBenchmarkConfig,
+  type WorldPerfBenchmarkConfig
+} from "./game/WorldPerfBenchmarkConfig";
+import {
+  clearWorldPerfMatrix,
+  getWorldPerfMatrixResults,
+  recordWorldPerfMatrixResult,
+  startWorldPerfMatrix,
+  type WorldPerfMatrixSpec
+} from "./game/WorldPerfMatrixRunner";
 import { useGameStore } from "./game/store";
 import { ControlsPanel } from "./ui/ControlsPanel";
 import { DevTelemetryPanel } from "./ui/DevTelemetryPanel";
@@ -22,6 +33,27 @@ import {
   REAL_SURFACE_ATTRIBUTION,
   REAL_SURFACE_ATTRIBUTION_URL
 } from "./world/RealSurfaceProvider";
+
+interface WorldPerfBenchmarkStartReceipt {
+  status: "accepted";
+  worldPerfBenchmarkConfig: WorldPerfBenchmarkConfig;
+  resultSurface: "window.__worldPerfBenchmarkResult";
+}
+
+interface WorldPerfBenchmarkWindow extends Window {
+  __startWorldPerfBenchmark?: (input?: unknown) => WorldPerfBenchmarkStartReceipt;
+  __getWorldPerfBenchmarkResult?: () => Record<string, unknown> | null;
+  __worldPerfBenchmarkConfig?: WorldPerfBenchmarkConfig | null;
+  __worldPerfBenchmarkResult?: Record<string, unknown> | null;
+  __runWorldPerfMatrix?: (specs: readonly WorldPerfMatrixSpec[]) => unknown;
+  __getWorldPerfMatrixResults?: () => unknown;
+  __clearWorldPerfMatrix?: () => void;
+}
+
+function worldPerfBenchmarkName(config: WorldPerfBenchmarkConfig): string {
+  const phase = config.timeOfDay >= 0.25 && config.timeOfDay < 0.75 ? "day" : "night";
+  return `world-perf-${config.route}-${config.speedKts}kts-${phase}-${config.isolationMode}`;
+}
 
 export function App(): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -45,10 +77,71 @@ export function App(): JSX.Element {
     setFlightReady(false);
     setError(null);
     const bootParams = new URLSearchParams(window.location.search);
-    const qualityParam = bootParams.get("quality");
+    const worldPerfConfig = import.meta.env.DEV ? readResolvedWorldPerfBenchmarkConfig() : null;
+    const qualityParam = worldPerfConfig?.quality ?? bootParams.get("quality");
     if (["low", "medium", "high", "ultra"].includes(qualityParam ?? "")) {
       useGameStore.getState().updateSettings({
         quality: qualityParam as "low" | "medium" | "high" | "ultra"
+      });
+    }
+
+    const worldPerfGlobals = window as WorldPerfBenchmarkWindow;
+    const startWorldPerfBenchmark = (input?: unknown): WorldPerfBenchmarkStartReceipt => {
+      const resolvedConfig = stageWorldPerfBenchmarkConfig(input);
+      worldPerfGlobals.__worldPerfBenchmarkConfig = resolvedConfig;
+      worldPerfGlobals.__worldPerfBenchmarkResult = null;
+      // Let the caller receive the validated configuration before the document
+      // is replaced. The one-shot staged config is consumed during the reload,
+      // before any fixed-isolation renderer is constructed.
+      window.setTimeout(() => window.location.reload(), 0);
+      return {
+        status: "accepted",
+        worldPerfBenchmarkConfig: resolvedConfig,
+        resultSurface: "window.__worldPerfBenchmarkResult"
+      };
+    };
+    const getWorldPerfBenchmarkResult = (): Record<string, unknown> | null =>
+      worldPerfGlobals.__worldPerfBenchmarkResult ?? null;
+    const publishWorldPerfBenchmarkError = (caught: unknown): void => {
+      if (!worldPerfConfig) return;
+      const result = {
+        status: "error",
+        benchmark: worldPerfBenchmarkName(worldPerfConfig),
+        error: caught instanceof Error ? caught.message : String(caught),
+        worldPerfBenchmarkConfig: worldPerfConfig
+      };
+      worldPerfGlobals.__worldPerfBenchmarkResult = result;
+      for (const attribute of ["status", "result"] as const) {
+        const selector = `[data-jl-benchmark-${attribute}]`;
+        let output = document.querySelector<HTMLPreElement>(selector);
+        if (!output) {
+          output = document.createElement("pre");
+          if (attribute === "status") output.dataset.jlBenchmarkStatus = "true";
+          else output.dataset.jlBenchmarkResult = "true";
+          output.hidden = true;
+          document.body.appendChild(output);
+        }
+        output.textContent = JSON.stringify(result);
+      }
+    };
+    if (import.meta.env.DEV) {
+      worldPerfGlobals.__startWorldPerfBenchmark = startWorldPerfBenchmark;
+      worldPerfGlobals.__getWorldPerfBenchmarkResult = getWorldPerfBenchmarkResult;
+      worldPerfGlobals.__runWorldPerfMatrix = startWorldPerfMatrix;
+      worldPerfGlobals.__getWorldPerfMatrixResults = getWorldPerfMatrixResults;
+      worldPerfGlobals.__clearWorldPerfMatrix = clearWorldPerfMatrix;
+      worldPerfGlobals.__worldPerfBenchmarkConfig = worldPerfConfig;
+      worldPerfGlobals.__worldPerfBenchmarkResult = null;
+      let bootstrap = document.querySelector<HTMLPreElement>("[data-jl-world-perf-bootstrap]");
+      if (!bootstrap) {
+        bootstrap = document.createElement("pre");
+        bootstrap.dataset.jlWorldPerfBootstrap = "true";
+        bootstrap.hidden = true;
+        document.body.appendChild(bootstrap);
+      }
+      bootstrap.textContent = JSON.stringify({
+        status: "ready",
+        worldPerfBenchmarkConfig: worldPerfConfig
       });
     }
     const initialWorldSource = useGameStore.getState().settings.worldSource;
@@ -79,6 +172,7 @@ export function App(): JSX.Element {
     container.appendChild(canvas);
 
     let game: Game | null = null;
+    let benchmarkCompleteListener: EventListener | undefined;
     // Guards the async reveal against an HMR unmount landing first.
     let cancelled = false;
     try {
@@ -95,7 +189,7 @@ export function App(): JSX.Element {
         if (!cancelled) setReady(true);
       });
       void booting.ready
-        .then(() => {
+        .then(async () => {
           if (cancelled) return;
           setFlightReady(true);
           if (import.meta.env.DEV) {
@@ -112,27 +206,19 @@ export function App(): JSX.Element {
             const captureMode = params.get("capture") === "1";
             const liveQaMode = params.get("liveQa") === "1";
             const freezeLiveQa = liveQaMode && params.get("qaFreeze") !== "0";
-            if (captureMode || liveQaMode) useGameStore.getState().startFlight();
-            // Arm the capture before teleporting or applying scene overrides. A
-            // destination provider may still be settling here; benchmark warmup
-            // intentionally absorbs that work, while the capture itself can no
-            // longer be skipped by a later QA setup failure.
-            const benchmark = params.get("benchmark");
-            if (benchmark) {
-              const rawTarget = params.get("perfTarget") ?? "auto";
-              const target: FrameRateTarget = ["60", "90", "120", "144"].includes(rawTarget)
-                ? (Number(rawTarget) as 60 | 90 | 120 | 144)
-                : rawTarget === "unlimited"
-                  ? "unlimited"
-                  : "auto";
-              booting.startPerformanceBenchmark({
-                benchmark,
-                target,
-                warmupSeconds: Number(params.get("perfWarmup")) || 3,
-                durationSeconds: Number(params.get("perfDuration")) || 10
-              });
+            if (!worldPerfConfig && (captureMode || liveQaMode)) {
+              useGameStore.getState().startFlight();
+            }
+            const airportCode = params.get("airport");
+            if (!worldPerfConfig && airportCode) {
+              await booting.teleportToAirportCode(
+                airportCode,
+                Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
+              );
             }
             if (
+              !worldPerfConfig &&
+              !airportCode &&
               latitudeValue !== null &&
               longitudeValue !== null &&
               Number.isFinite(latitudeParam) &&
@@ -143,17 +229,17 @@ export function App(): JSX.Element {
                 longitudeParam,
                 Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : 3_000
               );
-            } else if (teleportPreset) {
+            } else if (!worldPerfConfig && teleportPreset) {
               booting.teleportPreset(
                 teleportPreset,
                 Number.isFinite(altitudeParam) && altitudeParam > 0 ? altitudeParam : undefined
               );
             }
-            if (captureMode) booting.prepareDebugCapture();
+            if (!worldPerfConfig && captureMode) booting.prepareDebugCapture();
             // Let a handful of real flight frames seed telemetry, then hold the
             // aircraft inside the finite QA extract. Short later one-frame pulses
             // refresh diagnostics after Cesium and the semantic workers settle.
-            if (freezeLiveQa) {
+            if (!worldPerfConfig && freezeLiveQa) {
               window.setTimeout(() => booting.setDebugFrozen(true), 250);
               for (const delay of [5_000, 15_000, 30_000]) {
                 window.setTimeout(() => {
@@ -165,9 +251,10 @@ export function App(): JSX.Element {
             const pressureParam = params.get("govPressure");
             const forcedPressure = pressureParam === null ? Number.NaN : Number(pressureParam);
             if (
-              params.get("govOff") === "1" ||
-              params.get("govFreeze") === "1" ||
-              Number.isFinite(forcedPressure)
+              !worldPerfConfig &&
+              (params.get("govOff") === "1" ||
+                params.get("govFreeze") === "1" ||
+                Number.isFinite(forcedPressure))
             ) {
               booting.setGovernorDebug({
                 disabled: params.get("govOff") === "1",
@@ -176,26 +263,85 @@ export function App(): JSX.Element {
               });
             }
             const timeParam = Number(params.get("time"));
-            if (Number.isFinite(timeParam)) booting.setDebugTime(timeParam);
+            if (!worldPerfConfig && Number.isFinite(timeParam)) booting.setDebugTime(timeParam);
             const weatherPreset = params.get("weather");
-            if (weatherPreset) booting.setDebugWeather(weatherPreset);
+            if (!worldPerfConfig && weatherPreset) booting.setDebugWeather(weatherPreset);
             const cloudProfile = params.get("clouds");
-            if (cloudProfile) booting.setDebugCloudProfile(cloudProfile);
-            if (params.get("contrail") === "1") booting.prepareDebugContrailEnvironment();
-            if (params.get("wakeEncounter") === "1") booting.prepareDebugWakeEncounter();
-            if (params.get("afterburner") === "1") booting.prepareDebugAfterburner();
+            if (!worldPerfConfig && cloudProfile) booting.setDebugCloudProfile(cloudProfile);
+            if (!worldPerfConfig && params.get("contrail") === "1") {
+              booting.prepareDebugContrailEnvironment();
+            }
+            if (!worldPerfConfig && params.get("wakeEncounter") === "1") {
+              booting.prepareDebugWakeEncounter();
+            }
+            if (!worldPerfConfig && params.get("afterburner") === "1") {
+              booting.prepareDebugAfterburner();
+            }
             const cameraMode = params.get("camera");
-            if (cameraMode) booting.setDebugCamera(cameraMode);
+            if (!worldPerfConfig && cameraMode) booting.setDebugCamera(cameraMode);
             const cameraYaw = Number(params.get("cameraYaw") ?? params.get("heading"));
             const cameraPitch = Number(params.get("cameraPitch") ?? params.get("pitch"));
-            if (Number.isFinite(cameraYaw) || Number.isFinite(cameraPitch)) {
+            if (!worldPerfConfig && (Number.isFinite(cameraYaw) || Number.isFinite(cameraPitch))) {
               booting.setDebugCameraLook(
                 Number.isFinite(cameraYaw) ? cameraYaw : 0,
                 Number.isFinite(cameraPitch) ? cameraPitch : 0
               );
             }
-            if (params.get("hideAircraft") === "1") {
+            if (!worldPerfConfig && params.get("hideAircraft") === "1") {
               booting.setDebugAircraftVisibility(false);
+            }
+            if (worldPerfConfig) {
+              useGameStore.getState().startFlight();
+              booting.setGovernorDebug({
+                disabled: false,
+                frozen: worldPerfConfig.governorFrozen,
+                forcePressure: worldPerfConfig.governorPressure
+              });
+              booting.setDebugTime(worldPerfConfig.timeOfDay);
+              booting.setDebugWeather(worldPerfConfig.weather);
+              booting.setDebugCamera(worldPerfConfig.camera);
+              const routeActive = booting.startDebugPerformanceFlight({
+                route: worldPerfConfig.route,
+                speedKnots: worldPerfConfig.speedKts,
+                altitudeMeters: worldPerfConfig.altitudeFt * 0.3048,
+                startDistanceKm: worldPerfConfig.routeStartKm
+              });
+              const benchmark = worldPerfBenchmarkName(worldPerfConfig);
+              if (!routeActive) {
+                let status = document.querySelector<HTMLPreElement>("[data-jl-benchmark-status]");
+                if (!status) {
+                  status = document.createElement("pre");
+                  status.dataset.jlBenchmarkStatus = "true";
+                  status.hidden = true;
+                  document.body.appendChild(status);
+                }
+                const result = {
+                  status: "error",
+                  benchmark,
+                  error: `Unknown or invalid performance route: ${worldPerfConfig.route}`,
+                  worldPerfBenchmarkConfig: worldPerfConfig
+                };
+                status.textContent = JSON.stringify(result);
+                worldPerfGlobals.__worldPerfBenchmarkResult = result;
+                return;
+              }
+              benchmarkCompleteListener = ((event: CustomEvent<Record<string, unknown>>): void => {
+                if (cancelled) return;
+                worldPerfGlobals.__worldPerfBenchmarkResult = event.detail;
+                // Advances on failures too, so one bad cell cannot stall the matrix.
+                recordWorldPerfMatrixResult(event.detail);
+              }) as EventListener;
+              window.addEventListener("jla-benchmark-complete", benchmarkCompleteListener);
+              booting.setDebugFrozen(false);
+              booting.startPerformanceBenchmark({
+                benchmark,
+                target: worldPerfConfig.target,
+                warmupSeconds: worldPerfConfig.warmupSeconds,
+                durationSeconds: worldPerfConfig.durationSeconds,
+                requireSettledQueues: worldPerfConfig.speedKts === 0,
+                completeAtRouteEnd: false,
+                resolvedConfig: worldPerfConfig
+              });
             }
           }
         })
@@ -207,13 +353,18 @@ export function App(): JSX.Element {
             detail: "Optional scenery unavailable · runway flight is ready"
           });
           setFlightReady(true);
+          publishWorldPerfBenchmarkError(caught);
         });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
+      publishWorldPerfBenchmarkError(caught);
     }
 
     return () => {
       cancelled = true;
+      if (benchmarkCompleteListener) {
+        window.removeEventListener("jla-benchmark-complete", benchmarkCompleteListener);
+      }
       if (gameRef.current === game) gameRef.current = null;
       game?.dispose();
       canvas.remove();
@@ -224,6 +375,17 @@ export function App(): JSX.Element {
       // engine bug and sends you chasing one.
       const globals = window as unknown as Record<string, unknown>;
       if (globals.__JL === game) delete globals.__JL;
+      if (worldPerfGlobals.__startWorldPerfBenchmark === startWorldPerfBenchmark) {
+        delete worldPerfGlobals.__startWorldPerfBenchmark;
+      }
+      if (worldPerfGlobals.__runWorldPerfMatrix === startWorldPerfMatrix) {
+        delete worldPerfGlobals.__runWorldPerfMatrix;
+        delete worldPerfGlobals.__getWorldPerfMatrixResults;
+        delete worldPerfGlobals.__clearWorldPerfMatrix;
+      }
+      if (worldPerfGlobals.__getWorldPerfBenchmarkResult === getWorldPerfBenchmarkResult) {
+        delete worldPerfGlobals.__getWorldPerfBenchmarkResult;
+      }
     };
   }, []);
 

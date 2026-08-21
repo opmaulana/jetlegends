@@ -17,6 +17,8 @@ import {
 import {
   BuildingGraphStreamer,
   roadAwareFallbackBuildings,
+  fallbackQueryStats,
+  roadClearancePrepareDistribution,
   semanticBuildingTileRadius,
   type BuildingGraphTile,
   type SemanticBuilding,
@@ -26,6 +28,11 @@ import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepre
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
+import {
+  getWorldPerfIsolationAtBoot,
+  isWorldPerfBenchmarkActiveAtBoot,
+  type WorldPerformanceIsolation
+} from "../game/WorldPerfBenchmarkConfig";
 import { RegionalCharacterField } from "../world/character/RegionalCharacterField";
 import { RegionalEvidenceStreamer } from "../world/character/RegionalEvidenceStreamer";
 import { SemanticHydrologyStreamer } from "../world/hydrology/SemanticHydrologyStreamer";
@@ -52,6 +59,7 @@ export interface SemanticCivilizationFrame {
 }
 
 export interface SemanticCivilizationTelemetry {
+  worldPerformanceIsolation: WorldPerformanceIsolation;
   /** Global-addressable identity; undefined for indexed-static packs. */
   worldRevision?: string;
   coverageMode: string;
@@ -113,6 +121,39 @@ export interface SemanticCivilizationTelemetry {
   roadLightInstances: number;
   generatedLampInstances: number;
   visibleLampInstances: number;
+  candidateLampFixtures: number;
+  selectedLampFixtures: number;
+  materializedLampBillboards: number;
+  visibleLampBillboards: number;
+  connectorLampCandidates: number;
+  connectorLampSelected: number;
+  connectorLampMaterialized: number;
+  connectorLampVisible: number;
+  lampCollections: number;
+  destroyedLampCollections: number;
+  sceneLampPrimitiveOwners: number;
+  lampHorizonTiles: number;
+  lampMaterializedTiles: number;
+  lampSkippedTiles: number;
+  lampInstanceBudget: number;
+  lampGuardTier: number;
+  lampGuardTierScale: number;
+  lampEmergencyTierChanges: number;
+  lampEstimatedFixtures: number;
+  lampTriggerEligibility: number;
+  lampTriggerBudget: number;
+  lampTriggerTileCount: number;
+  lampDensityChanges: number;
+  lampPhysicalPlanChanges: number;
+  lampTileAdmissions: number;
+  lampTileRemovals: number;
+  lampAltitudeBand: number;
+  lampSpeedBand: number;
+  lampPrewarmMeters: number;
+  lampPlanPasses: number;
+  lampPlanSkippedThrottle: number;
+  lampPlanSkippedStationary: number;
+  roadRebuildQueueDepth: number;
   eligibleLitRoads: number;
   roadGlowSegments: number;
   visibleRoadGlowSegments: number;
@@ -182,7 +223,12 @@ export interface SemanticCivilizationTelemetry {
 
 export interface CivilizationFrameProfile {
   total: number;
+  nightState: number;
   residency: number;
+  roadResidency: number;
+  buildingResidency: number;
+  hydrologyResidency: number;
+  evidenceResidency: number;
   admission: number;
   generated: number;
   representationScan: number;
@@ -190,15 +236,26 @@ export interface CivilizationFrameProfile {
   roadRenderer: number;
   buildingBudget: number;
   buildingNight: number;
+  osmBuildingNight: number;
   visibility: number;
   renderers: number;
 }
 
 export interface SemanticCivilizationQueueTelemetry {
   roadTilesPending: number;
+  roadActivationsPending: number;
   roadRenderBatchesPending: number;
   buildingTilesPending: number;
+  buildingActivationsPending: number;
+  buildingAdmissionsPending: number;
+  buildingRepresentationsPending: number;
   buildingChunksPending: number;
+  lampPhysicalPlanChanges: number;
+  lampDensityChanges: number;
+  lampTileAdmissions: number;
+  lampTileRemovals: number;
+  lampEmergencyTierChanges: number;
+  lampGuardTier: number;
 }
 
 interface CesiumRenderStatistics {
@@ -433,6 +490,7 @@ const CIVILIZATION_DEBUG_MODES = [
   "no-lighting"
 ] as const;
 export type CivilizationDebugMode = (typeof CIVILIZATION_DEBUG_MODES)[number];
+export type { WorldPerformanceIsolation };
 
 /**
  * Modes that force `nightFactor` to 1 so a single representation can be
@@ -509,17 +567,116 @@ export class SemanticCivilizationSystem {
   private generatedRefreshQueue: string[] = [];
   private generatedRefreshDirty = false;
   private readonly buildingSpatialIndex = new Map<string, SemanticBuilding[]>();
+  /**
+   * Obstacle-query index for generated-building placement.
+   *
+   * Deliberately separate from `buildingSpatialIndex`, which files a building
+   * under its *first footprint point* only. That is sufficient for the coarse
+   * road-bounds sweep it was built for, but incomplete for candidate-local
+   * collision queries: a large footprint can overlap a candidate while its
+   * first vertex sits in a different cell. This index files each building into
+   * every cell its footprint bounding box covers, so a bbox query is complete.
+   */
+  private readonly buildingObstacleIndex = new Map<string, SemanticBuilding[]>();
   private buildingSpatialIndexDirty = true;
+  /** DEV decomposition of the generated-fill stage; cumulative per capture. */
+  private readonly generatedProfile = {
+    indexRebuildMs: 0,
+    indexRebuilds: 0,
+    indexBuildingsScanned: 0,
+    roadQueueBuildMs: 0,
+    roadQueueBuilds: 0,
+    roadFeaturesQueued: 0,
+    localLookupMs: 0,
+    fallbackGenerationMs: 0,
+    rendererActivationMs: 0,
+    refreshes: 0,
+    localRealMatched: 0,
+    generatedCreated: 0,
+    // Wave accounting: a cheap [...keys()] can still author seconds of work.
+    queueClears: 0,
+    pendingKeysDropped: 0,
+    wavesStarted: 0,
+    wavesCompleted: 0,
+    wavesSuperseded: 0,
+    buildingMutations: 0,
+    quietWindowEligible: 0,
+    dirtyWaitTotalMs: 0
+  };
+  private generatedWaveActive = false;
+  private generatedDirtySinceMs: number | null = null;
+
+  /** Per-call generator durations; G1 acceptance is this distribution. */
+  private readonly fallbackSamples: number[] = [];
+
+  get generatedFillProfile(): Readonly<Record<string, number>> {
+    const sorted = [...this.fallbackSamples].sort((left, right) => left - right);
+    const at = (fraction: number): number =>
+      sorted.length === 0 ? 0 : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
+    return {
+      ...this.generatedProfile,
+      residentRoadFeatures: this.roadFeatures.size,
+      ...fallbackQueryStats
+    };
+  }
+
+  /**
+   * Valid distribution over individual generator invocations.
+   *
+   * Deliberately not routed through the churn counters: those are cumulative
+   * and get differenced per window, which is meaningless for a percentile and
+   * produced the impossible P95 > P99 reading.
+   */
+  /**
+   * Whether the prepared-clearance WeakMap is seeing stable tile identities.
+   * More distinct objects than feature keys means the same semantic feature is
+   * arriving as fresh objects and the cache cannot hold.
+   */
+  private readonly seenRoadTiles = new WeakSet<object>();
+  private readonly roadTileObjectsByKey = new Map<string, number>();
+  private uniqueRoadTileObjects = 0;
+
+  get roadClearancePreparation(): Readonly<Record<string, number>> {
+    return {
+      ...roadClearancePrepareDistribution(),
+      uniqueRoadTileObjects: this.uniqueRoadTileObjects,
+      uniqueRoadFeatureKeys: this.roadTileObjectsByKey.size,
+      repeatedPreparationsForSameFeature:
+        this.uniqueRoadTileObjects - this.roadTileObjectsByKey.size
+    };
+  }
+
+  get generatedFallbackDistribution(): Readonly<Record<string, number>> {
+    const sorted = [...this.fallbackSamples].sort((left, right) => left - right);
+    const at = (fraction: number): number =>
+      sorted.length === 0
+        ? 0
+        : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
+    return {
+      count: sorted.length,
+      totalMs: +sorted.reduce((sum, value) => sum + value, 0).toFixed(3),
+      p50: +at(0.5).toFixed(3),
+      p95: +at(0.95).toFixed(3),
+      p99: +at(0.99).toFixed(3),
+      max: sorted.length === 0 ? 0 : +sorted[sorted.length - 1].toFixed(3)
+    };
+  }
   private lastBuildingMutationMs = 0;
   private debugMode: CivilizationDebugMode = "final";
+  /** Immutable per-page diagnostic configuration; never exposed as a gameplay option. */
+  private readonly worldPerformanceIsolation: WorldPerformanceIsolation;
   private streamLatitude = Number.NaN;
   private streamLongitude = Number.NaN;
   private lastResidencyLogSignature = "";
-  private readonly profilingEnabled =
-    import.meta.env.DEV && new URLSearchParams(window.location.search).has("benchmark");
+  private readonly profilingEnabled = isWorldPerfBenchmarkActiveAtBoot();
   private frameProfileValue: CivilizationFrameProfile = {
     total: 0,
+    nightState: 0,
     residency: 0,
+    roadResidency: 0,
+    buildingResidency: 0,
+    hydrologyResidency: 0,
+    evidenceResidency: 0,
     admission: 0,
     generated: 0,
     representationScan: 0,
@@ -527,6 +684,7 @@ export class SemanticCivilizationSystem {
     roadRenderer: 0,
     buildingBudget: 0,
     buildingNight: 0,
+    osmBuildingNight: 0,
     visibility: 0,
     renderers: 0
   };
@@ -598,6 +756,7 @@ export class SemanticCivilizationSystem {
     private readonly osmBuildings?: Cesium3DTileset
   ) {
     this.manifest = manifest;
+    this.worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
     if (import.meta.env.DEV) {
       const requestedMode = new URLSearchParams(window.location.search).get("civilizationDebug");
       if (CIVILIZATION_DEBUG_MODES.includes(requestedMode as CivilizationDebugMode)) {
@@ -616,6 +775,13 @@ export class SemanticCivilizationSystem {
     }
     this.roadRenderer = new ProceduralRoadRenderer(viewer);
     this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
+    if (
+      osmBuildings &&
+      (this.buildingRenderingSuppressed ||
+        ["massing-only", "massing-only-frozen"].includes(this.worldPerformanceIsolation))
+    ) {
+      osmBuildings.preloadWhenHidden = false;
+    }
     if (osmBuildings) this.osmCoverage = new OsmBuildingCoverageIndex(osmBuildings);
     const coverage: SemanticGlobalCoverage | undefined = this.availability
       ? {
@@ -685,7 +851,9 @@ export class SemanticCivilizationSystem {
         for (const key of this.roadFeatureKeys.get(baseKey) ?? []) {
           this.roadFeatures.delete(key);
           this.generatedBuildings.delete(key);
-          this.buildingRenderer.deactivateTile(`generated:${key}`);
+          if (!this.buildingRenderingSuppressed) {
+            this.buildingRenderer.deactivateTile(`generated:${key}`);
+          }
         }
         this.roadRenderKeys.delete(baseKey);
         this.roadFeatureKeys.delete(baseKey);
@@ -697,9 +865,11 @@ export class SemanticCivilizationSystem {
       manifest,
       (tile) => {
         const baseKey = semanticTileKey(tile.address);
-        const jobs = tile.features.flatMap((feature, featureIndex) =>
-          splitBuildingAdmissions(baseKey, feature, featureIndex)
-        );
+        const jobs = this.buildingRenderingSuppressed
+          ? []
+          : tile.features.flatMap((feature, featureIndex) =>
+              splitBuildingAdmissionsCached(baseKey, feature, featureIndex)
+            );
         this.buildingRenderKeys.set(
           baseKey,
           jobs.map((job) => job.key)
@@ -748,7 +918,12 @@ export class SemanticCivilizationSystem {
       this.hydroRenderer
     );
     this.regionalEvidence = new RegionalEvidenceStreamer(manifest, this.regionalCharacter);
-    if (osmBuildings) this.osmNight = new OsmBuildingsNightShader(osmBuildings);
+    if (osmBuildings) {
+      this.osmNight = new OsmBuildingsNightShader(osmBuildings);
+      if (this.worldPerformanceIsolation === "no-building-emission") {
+        this.osmNight.setEnabled(false);
+      }
+    }
 
     this.attributionElement = document.createElement("div");
     this.attributionElement.className = "jl-semantic-attribution";
@@ -768,13 +943,55 @@ export class SemanticCivilizationSystem {
     viewer.container.appendChild(this.attributionElement);
   }
 
+  private get buildingRenderingSuppressed(): boolean {
+    return ["no-buildings", "roads-basic", "base"].includes(this.worldPerformanceIsolation);
+  }
+
+  /**
+   * Draw nothing, decide everything.
+   *
+   * Residency, LOD classification and admission planning all still run; only
+   * the Cesium/Three geometry work is skipped, isolating decision cost from
+   * rendering cost.
+   */
+  private get buildingDrawSuppressed(): boolean {
+    return this.worldPerformanceIsolation === "building-render-off-pipeline-on";
+  }
+
+  /**
+   * Engaged at timed-run start so warmup can settle representations normally.
+   * Once set, the already-admitted representations keep rendering while every
+   * lifecycle mutation stops.
+   */
+  private buildingLifecycleFrozen = false;
+
+  freezeBuildingLifecycle(frozen: boolean): void {
+    if (!import.meta.env.DEV) return;
+    this.buildingLifecycleFrozen = frozen;
+  }
+
+  get buildingLifecycleFrozenForBenchmark(): boolean {
+    return this.buildingLifecycleFrozen;
+  }
+
   update(frame: SemanticCivilizationFrame): void {
     if (this.destroyed) return;
     const profile = this.frameProfileValue;
     for (const key of Object.keys(profile) as (keyof CivilizationFrameProfile)[]) profile[key] = 0;
     const frameStartedAt = this.profilingEnabled ? performance.now() : 0;
+    let stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.streamLatitude = frame.latitude;
     this.streamLongitude = frame.longitude;
+    if (this.worldPerformanceIsolation === "base") {
+      // BASE CESIUM is the one control that excludes semantic lifecycle work,
+      // not merely its draw commands. It is immutable for the page, so no
+      // resident representation is torn down midway through a capture.
+      this.roadRenderer.setVisibility(false, false, false, false);
+      this.buildingRenderer.setVisibility(false, false, false);
+      if (this.osmBuildings) this.osmBuildings.show = false;
+      if (this.profilingEnabled) profile.total = performance.now() - frameStartedAt;
+      return;
+    }
     const semanticRadiusMeters = frame.renderBudget?.semanticBuildingHorizon ?? 220_000;
     const positions: SemanticStreamPosition[] = [
       {
@@ -805,20 +1022,40 @@ export class SemanticCivilizationSystem {
       atmosphericScatter: frame.atmosphericScatter,
       quality: frame.quality
     });
+    if (this.profilingEnabled) profile.nightState = performance.now() - stageStartedAt;
     // Residency is aircraft-centred and circular. Camera/frustum/predicted
     // positions may prioritize refinement, but never define whether the world
     // exists behind or beside the player.
     const radius = semanticBuildingTileRadius();
-    let stageStartedAt = this.profilingEnabled ? performance.now() : 0;
+    const residencyStartedAt = this.profilingEnabled ? performance.now() : 0;
+    stageStartedAt = residencyStartedAt;
     this.roads.update(positions, frame.groundMetresPerPixel, radius);
-    this.buildings.update(positions, frame.groundMetresPerPixel, radius);
-    this.hydrology.update(positions, frame.groundMetresPerPixel);
-    this.regionalEvidence.update(positions, frame.groundMetresPerPixel);
-    if (this.profilingEnabled) profile.residency = performance.now() - stageStartedAt;
+    if (this.profilingEnabled) profile.roadResidency = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
+    if (this.worldPerformanceIsolation !== "roads-basic" && !this.buildingLifecycleFrozen) {
+      this.buildings.update(positions, frame.groundMetresPerPixel, radius);
+    }
+    if (this.profilingEnabled) profile.buildingResidency = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
+    if (this.worldPerformanceIsolation !== "roads-basic") {
+      this.hydrology.update(positions, frame.groundMetresPerPixel);
+    }
+    if (this.profilingEnabled) profile.hydrologyResidency = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
+    if (this.worldPerformanceIsolation !== "roads-basic") {
+      this.regionalEvidence.update(positions, frame.groundMetresPerPixel);
+    }
+    if (this.profilingEnabled) {
+      profile.evidenceResidency = performance.now() - stageStartedAt;
+      profile.residency = performance.now() - residencyStartedAt;
+    }
     if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    const admission = this.buildingAdmissionQueue.shift();
+    const admission =
+      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+        ? undefined
+        : this.buildingAdmissionQueue.shift();
     if (admission) {
       this.buildingRenderer.activateTile(
         admission.key,
@@ -835,15 +1072,31 @@ export class SemanticCivilizationSystem {
     if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (
+      !this.buildingRenderingSuppressed &&
+      !this.buildingLifecycleFrozen &&
       this.generatedRefreshDirty &&
       this.buildingAdmissionQueue.length === 0 &&
       nowMs - this.lastBuildingMutationMs >= 300
     ) {
       if (this.buildingSpatialIndexDirty) this.rebuildBuildingSpatialIndex();
+      const queueStartedAt = performance.now();
+      this.generatedProfile.quietWindowEligible += 1;
+      this.generatedProfile.wavesStarted += 1;
+      this.generatedWaveActive = true;
+      if (this.generatedDirtySinceMs !== null) {
+        this.generatedProfile.dirtyWaitTotalMs += queueStartedAt - this.generatedDirtySinceMs;
+        this.generatedDirtySinceMs = null;
+      }
       this.generatedRefreshQueue = [...this.roadFeatures.keys()];
+      this.generatedProfile.roadQueueBuilds += 1;
+      this.generatedProfile.roadFeaturesQueued += this.generatedRefreshQueue.length;
+      this.generatedProfile.roadQueueBuildMs += performance.now() - queueStartedAt;
       this.generatedRefreshDirty = false;
     }
-    const generatedKey = this.generatedRefreshQueue.shift();
+    const generatedKey =
+      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+        ? undefined
+        : this.generatedRefreshQueue.shift();
     if (generatedKey) this.refreshGeneratedBuildings(generatedKey);
     if (this.profilingEnabled) profile.generated = performance.now() - stageStartedAt;
     const coverageChanged =
@@ -853,6 +1106,8 @@ export class SemanticCivilizationSystem {
       nowMs - this.lastRepresentationEvaluationMs >= 125;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (
+      !this.buildingRenderingSuppressed &&
+      !this.buildingLifecycleFrozen &&
       this.osmCoverage &&
       (coverageChanged || representationTimerDue) &&
       this.representationQueue.length === 0
@@ -869,7 +1124,10 @@ export class SemanticCivilizationSystem {
       }
     }
     if (this.profilingEnabled) profile.representationScan = performance.now() - stageStartedAt;
-    const representation = admission ? undefined : this.representationQueue.shift();
+    const representation =
+      admission || this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+        ? undefined
+        : this.representationQueue.shift();
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (representation) {
       this.buildingRenderer.activateTile(
@@ -910,6 +1168,12 @@ export class SemanticCivilizationSystem {
       trafficWeight: isolate("trafficWeight", "traffic-only"),
       localLightInteractionWeight: isolate("localLightInteractionWeight", "local-spill-only")
     };
+    if (this.worldPerformanceIsolation === "no-building-emission") {
+      renderState.buildingProxyWeight = 0;
+      renderState.buildingAggregateWeight = 0;
+      renderState.floorWeight = 0;
+      renderState.windowWeight = 0;
+    }
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
     const budget = frame.renderBudget;
     const renderersStartedAt = stageStartedAt;
@@ -920,37 +1184,46 @@ export class SemanticCivilizationSystem {
           ? "metric"
           : "surface"
     );
-    this.roadRenderer.update(renderState, renderState.regionalEmission, budget);
+    this.roadRenderer.update(renderState, renderState.regionalEmission, budget, {
+      altitudeMeters: frame.altitudeMeters,
+      speedMetersPerSecond: frame.navigation?.groundSpeedMetersPerSecond
+    });
     if (this.profilingEnabled) profile.roadRenderer = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
-    this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
-    this.buildingRenderer.setRepresentationRadii({
-      massingRadius: budget?.buildingMassingRadius ?? 140_000,
-      structuralRadius: budget?.buildingStructuralRadius ?? 48_000,
-      fullGeometryRadius: budget?.buildingFullGeometryRadius ?? 8_000
-    });
-    this.buildingRenderer.setRepresentationCaps({
-      maxMassingInstances: budget?.maxMassingInstances ?? 40_000,
-      maxStructuralBuildings: budget?.maxStructuralBuildings ?? 4_000,
-      maxFullBuildings: budget?.maxFullBuildings ?? 1_000,
-      maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
-    });
-    this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
+    if (!this.buildingRenderingSuppressed) {
+      this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
+      this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
+      this.buildingRenderer.setRepresentationRadii({
+        massingRadius: budget?.buildingMassingRadius ?? 140_000,
+        structuralRadius: budget?.buildingStructuralRadius ?? 48_000,
+        fullGeometryRadius: budget?.buildingFullGeometryRadius ?? 8_000
+      });
+      this.buildingRenderer.setRepresentationCaps({
+        maxMassingInstances: budget?.maxMassingInstances ?? 40_000,
+        maxStructuralBuildings: budget?.maxStructuralBuildings ?? 4_000,
+        maxFullBuildings: budget?.maxFullBuildings ?? 1_000,
+        maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
+      });
+      this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
+    }
     if (this.profilingEnabled) profile.buildingBudget = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    this.buildingRenderer.updateNight({
-      ...renderState,
-      // The frame budget may thin *detail*, but it must not be able to darken
-      // the city: the proxy and aggregate terms below the detail tiers are what
-      // the budget falls back onto, so they are left at full ladder strength.
-      buildingProxyWeight: renderState.buildingProxyWeight,
-      buildingAggregateWeight: renderState.buildingAggregateWeight,
-      floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
-      windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
-    });
+    if (!this.buildingRenderingSuppressed) {
+      this.buildingRenderer.updateNight({
+        ...renderState,
+        // The frame budget may thin *detail*, but it must not be able to darken
+        // the city: the proxy and aggregate terms below the detail tiers are what
+        // the budget falls back onto, so they are left at full ladder strength.
+        buildingProxyWeight: renderState.buildingProxyWeight,
+        buildingAggregateWeight: renderState.buildingAggregateWeight,
+        floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
+        windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
+      });
+    }
     if (this.profilingEnabled) profile.buildingNight = performance.now() - stageStartedAt;
-    this.osmNight?.update(renderState);
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
+    if (!this.buildingRenderingSuppressed) this.osmNight?.update(renderState);
+    if (this.profilingEnabled) profile.osmBuildingNight = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
 
     const roadsVisible = [
@@ -970,50 +1243,72 @@ export class SemanticCivilizationSystem {
       this.debugMode
     );
     const trafficVisible = ["final", "traffic-only"].includes(this.debugMode);
-    const proceduralVisible = [
-      "final",
-      "building-footprints",
-      "building-massing",
-      "building-structural",
-      "building-full",
-      "procedural-only",
-      "building-proxy-only",
-      "aggregate-only",
-      "floors-only",
-      "windows-only",
-      "local-spill-only",
-      "no-lighting",
-      "fallback-only"
-    ].includes(this.debugMode);
-    const premiumVisible = [
-      "final",
-      "premium-only",
-      "aggregate-only",
-      "floors-only",
-      "windows-only",
-      "local-spill-only",
-      "no-lighting"
-    ].includes(this.debugMode);
+    const proceduralVisible =
+      !this.buildingRenderingSuppressed &&
+      [
+        "final",
+        "building-footprints",
+        "building-massing",
+        "building-structural",
+        "building-full",
+        "procedural-only",
+        "building-proxy-only",
+        "aggregate-only",
+        "floors-only",
+        "windows-only",
+        "local-spill-only",
+        "no-lighting",
+        "fallback-only"
+      ].includes(this.debugMode);
+    const premiumVisible =
+      !this.buildingRenderingSuppressed &&
+      this.worldPerformanceIsolation !== "massing-only" &&
+      [
+        "final",
+        "premium-only",
+        "aggregate-only",
+        "floors-only",
+        "windows-only",
+        "local-spill-only",
+        "no-lighting"
+      ].includes(this.debugMode);
+    // Render-only isolation flags. Declared before their first use: a
+    // temporal-dead-zone reference here throws every frame and silently kills
+    // the whole update loop, which presents as a frozen, black world.
+    const iso = this.worldPerformanceIsolation;
+    const NB = iso.startsWith("nb");
+    const osmRenderOff = ["osm-render-off", "both-render-off"].includes(iso) || NB;
+    const proceduralRenderOff = ["procedural-render-off", "both-render-off"].includes(iso) || NB;
+    const noRoadAll = iso === "nb5-no-road-visuals";
     this.roadRenderer.setVisibility(
-      roadsVisible,
-      roadLightsVisible,
-      roadGlowVisible,
-      trafficVisible
+      roadsVisible && !(noRoadAll || iso === "nb1-no-road-surface"),
+      roadLightsVisible && !(noRoadAll || iso === "nb4-no-road-lights"),
+      roadGlowVisible && !(noRoadAll || iso === "nb2-no-road-glow"),
+      trafficVisible && !(noRoadAll || iso === "nb3-no-traffic")
     );
+    // Render-only isolation: the semantic streamer, admission, ranking and
+    // generated-fill work all continue; only the draw is withheld.
+    const drawProcedural = proceduralVisible && !proceduralRenderOff;
     this.buildingRenderer.setVisibility(
-      proceduralVisible,
-      proceduralVisible,
-      ["final", "obstruction-lights-only"].includes(this.debugMode)
+      drawProcedural,
+      drawProcedural,
+      drawProcedural &&
+        ["final", "obstruction-lights-only"].includes(this.debugMode) &&
+        this.worldPerformanceIsolation !== "massing-only"
     );
     this.buildingRenderer.setTierVisibility({
       massing:
-        proceduralVisible && !["building-structural", "building-full"].includes(this.debugMode),
+        drawProcedural && !["building-structural", "building-full"].includes(this.debugMode),
       structural:
-        proceduralVisible && !["building-massing", "building-full"].includes(this.debugMode),
+        drawProcedural &&
+        this.worldPerformanceIsolation !== "massing-only" &&
+        !["building-massing", "building-full"].includes(this.debugMode),
       full:
-        proceduralVisible && !["building-massing", "building-structural"].includes(this.debugMode)
+        drawProcedural &&
+        this.worldPerformanceIsolation !== "massing-only" &&
+        !["building-massing", "building-structural"].includes(this.debugMode)
     });
-    if (this.osmBuildings) this.osmBuildings.show = premiumVisible;
+    if (this.osmBuildings) this.osmBuildings.show = premiumVisible && !osmRenderOff;
     if (this.profilingEnabled) {
       profile.visibility = performance.now() - stageStartedAt;
       profile.renderers = performance.now() - renderersStartedAt;
@@ -1025,13 +1320,36 @@ export class SemanticCivilizationSystem {
     return this.frameProfileValue;
   }
 
+  /** O(1) lifecycle attribution snapshots for moving benchmark capture. */
+  get attributionTelemetry() {
+    return {
+      isolationMode: this.worldPerformanceIsolation,
+      roadStream: this.roads.lifecycleTelemetry,
+      buildingStream: this.buildings.lifecycleTelemetry,
+      roadRenderer: this.roadRenderer.attributionTelemetry,
+      buildingRenderer: this.buildingRenderer.lifecycleTelemetry,
+      buildingChunks: this.buildingRenderer.chunkLifecycleTelemetry
+    };
+  }
+
   /** Per-frame queue pressure without the full telemetry snapshot's resident-map scans. */
   get queueTelemetry(): SemanticCivilizationQueueTelemetry {
+    const lamp = this.roadRenderer.lampStabilityTelemetry;
     return {
       roadTilesPending: this.roads.queueDepth.pending,
+      roadActivationsPending: this.roads.queueDepth.activationPending,
       roadRenderBatchesPending: this.roadRenderer.rebuildQueueDepth,
       buildingTilesPending: this.buildings.queueDepth.pending,
-      buildingChunksPending: this.buildingRenderer.queueDepth.pendingChunks
+      buildingActivationsPending: this.buildings.queueDepth.activationPending,
+      buildingAdmissionsPending: this.buildingAdmissionQueue.length,
+      buildingRepresentationsPending: this.representationQueue.length,
+      buildingChunksPending: this.buildingRenderer.queueDepth.pendingChunks,
+      lampPhysicalPlanChanges: lamp.physicalPlanChanges,
+      lampDensityChanges: lamp.densityChanges,
+      lampTileAdmissions: lamp.tileAdmissions,
+      lampTileRemovals: lamp.tileRemovals,
+      lampEmergencyTierChanges: lamp.emergencyTierChanges,
+      lampGuardTier: lamp.guardTier
     };
   }
 
@@ -1127,6 +1445,7 @@ export class SemanticCivilizationSystem {
     };
     const availabilityStats = this.availability?.stats;
     return {
+      worldPerformanceIsolation: this.worldPerformanceIsolation,
       worldRevision: this.manifest.worldRevision,
       coverageMode: this.manifest.coverageMode ?? "indexed-static",
       availability: availabilityStats && {
@@ -1187,6 +1506,39 @@ export class SemanticCivilizationSystem {
       roadLightInstances: roadRender.roadLightInstances,
       generatedLampInstances: roadRender.generatedLampInstances,
       visibleLampInstances: roadRender.visibleLampInstances,
+      candidateLampFixtures: roadRender.candidateLampFixtures,
+      selectedLampFixtures: roadRender.selectedLampFixtures,
+      materializedLampBillboards: roadRender.materializedLampBillboards,
+      visibleLampBillboards: roadRender.visibleLampBillboards,
+      connectorLampCandidates: roadRender.connectorLampCandidates,
+      connectorLampSelected: roadRender.connectorLampSelected,
+      connectorLampMaterialized: roadRender.connectorLampMaterialized,
+      connectorLampVisible: roadRender.connectorLampVisible,
+      lampCollections: roadRender.lampCollections,
+      destroyedLampCollections: roadRender.destroyedLampCollections,
+      sceneLampPrimitiveOwners: roadRender.sceneLampPrimitiveOwners,
+      lampHorizonTiles: roadRender.lampHorizonTiles,
+      lampMaterializedTiles: roadRender.lampMaterializedTiles,
+      lampSkippedTiles: roadRender.lampSkippedTiles,
+      lampInstanceBudget: roadRender.lampInstanceBudget,
+      lampGuardTier: roadRender.lampGuardTier,
+      lampGuardTierScale: roadRender.lampGuardTierScale,
+      lampEmergencyTierChanges: roadRender.lampEmergencyTierChanges,
+      lampEstimatedFixtures: roadRender.lampEstimatedFixtures,
+      lampTriggerEligibility: roadRender.lampTriggerEligibility,
+      lampTriggerBudget: roadRender.lampTriggerBudget,
+      lampTriggerTileCount: roadRender.lampTriggerTileCount,
+      lampDensityChanges: roadRender.lampDensityChanges,
+      lampPhysicalPlanChanges: roadRender.lampPhysicalPlanChanges,
+      lampTileAdmissions: roadRender.lampTileAdmissions,
+      lampTileRemovals: roadRender.lampTileRemovals,
+      lampAltitudeBand: roadRender.lampAltitudeBand,
+      lampSpeedBand: roadRender.lampSpeedBand,
+      lampPrewarmMeters: roadRender.lampPrewarmMeters,
+      lampPlanPasses: roadRender.lampPlanPasses,
+      lampPlanSkippedThrottle: roadRender.lampPlanSkippedThrottle,
+      lampPlanSkippedStationary: roadRender.lampPlanSkippedStationary,
+      roadRebuildQueueDepth: roadRender.roadRebuildQueueDepth,
       eligibleLitRoads: roadRender.eligibleLitRoads,
       roadGlowSegments: roadRender.roadGlowSegments,
       visibleRoadGlowSegments: roadRender.visibleRoadGlowSegments,
@@ -1319,51 +1671,165 @@ export class SemanticCivilizationSystem {
   }
 
   private scheduleGeneratedRefresh(): void {
+    this.generatedProfile.buildingMutations += 1;
+    if (this.generatedRefreshQueue.length > 0) {
+      // Every mutation throws away work already queued. This is the starvation
+      // mechanism: under constant mutation a wave can never finish draining.
+      this.generatedProfile.queueClears += 1;
+      this.generatedProfile.pendingKeysDropped += this.generatedRefreshQueue.length;
+      if (this.generatedWaveActive) {
+        this.generatedProfile.wavesSuperseded += 1;
+        this.generatedWaveActive = false;
+      }
+    }
+    if (this.generatedDirtySinceMs === null) this.generatedDirtySinceMs = performance.now();
     this.generatedRefreshDirty = true;
     this.generatedRefreshQueue.length = 0;
   }
 
   private refreshGeneratedBuildings(key: string): void {
+    if (this.buildingRenderingSuppressed) return;
     const roadTile = this.roadFeatures.get(key);
     if (!roadTile) return;
     const bounds = roadTileBounds(roadTile);
     if (!bounds) return;
-    const localReal = this.localBuildingsForBounds(bounds);
+    if (!this.seenRoadTiles.has(roadTile)) {
+      this.seenRoadTiles.add(roadTile);
+      this.uniqueRoadTileObjects += 1;
+      this.roadTileObjectsByKey.set(key, (this.roadTileObjectsByKey.get(key) ?? 0) + 1);
+    }
+    const localLookupStartedAt = performance.now();
+    // Broad population signal only. The geometric obstacle set is now resolved
+    // per candidate instead of handing this whole array to the generator.
+    const localRealCount = this.localBuildingsForBounds(bounds).length;
+    this.generatedProfile.localLookupMs += performance.now() - localLookupStartedAt;
+    this.generatedProfile.localRealMatched += localRealCount;
     const totalReal = this.buildings.graph.buildingCount;
+    const fallbackStartedAt = performance.now();
     const roadSupportedPopulation =
       roadTile.segments.length >= 180 ? Math.min(10_000, roadTile.segments.length * 12) : 0;
     const generated = roadAwareFallbackBuildings(roadTile, {
       populationDensity:
         totalReal < 25 ? roadSupportedPopulation : Math.min(25_000, totalReal * 1.5),
-      realBuildingCount: localReal.length,
-      realBuildings: localReal,
-      maximumBuildings: localReal.length === 0 ? 96 : localReal.length < 20 ? 48 : 16,
+      realBuildingCount: localRealCount,
+      // Preserve the old candidate universe exactly: the generator may only see
+      // authoritative buildings that the previous road-bounds selection would
+      // also have included, so G1 changes discovery cost and nothing else.
+      queryRealBuildings: (candidateBounds) =>
+        this.queryObstacleCandidates(candidateBounds).filter((building) =>
+          buildingIntersectsBounds(building, bounds)
+        ),
+      maximumBuildings: localRealCount === 0 ? 96 : localRealCount < 20 ? 48 : 16,
       // The generator independently rejects bridge/tunnel/indoor corridors and
       // known-footprint cells. Dedicated hydrology/slope/airport masks are not
       // available in the Cesium semantic runtime, so keep the fill deliberately
       // bounded rather than pretending those authorities exist here.
       placementAllowed: () => true
     });
+    const fallbackElapsed = performance.now() - fallbackStartedAt;
+    this.generatedProfile.fallbackGenerationMs += fallbackElapsed;
+    if (this.fallbackSamples.length < 5_000) this.fallbackSamples.push(fallbackElapsed);
+    this.generatedProfile.refreshes += 1;
+    this.generatedProfile.generatedCreated += generated.length;
     this.generatedBuildings.set(key, generated);
+    const activationStartedAt = performance.now();
     this.buildingRenderer.activateTile(
       `generated:${key}`,
       { buildings: generated, parts: [] },
       false
     );
-    if (this.generatedRefreshQueue.length === 0) this.lastBuildingMutationMs = performance.now();
+    this.generatedProfile.rendererActivationMs += performance.now() - activationStartedAt;
+    if (this.generatedRefreshQueue.length === 0) {
+      if (this.generatedWaveActive) {
+        this.generatedProfile.wavesCompleted += 1;
+        this.generatedWaveActive = false;
+      }
+      this.lastBuildingMutationMs = performance.now();
+    }
+  }
+
+  private static obstacleCellKeys(
+    minLongitude: number,
+    minLatitude: number,
+    maxLongitude: number,
+    maxLatitude: number
+  ): string[] {
+    const cell = 0.002;
+    const keys: string[] = [];
+    const minX = Math.floor(minLongitude / cell);
+    const maxX = Math.floor(maxLongitude / cell);
+    const minY = Math.floor(minLatitude / cell);
+    const maxY = Math.floor(maxLatitude / cell);
+    for (let x = minX; x <= maxX; x += 1) {
+      for (let y = minY; y <= maxY; y += 1) keys.push(`${x}:${y}`);
+    }
+    return keys;
+  }
+
+  /** Complete bbox-overlap candidate set for one generated placement. */
+  private queryObstacleCandidates(bounds: {
+    minLongitude: number;
+    minLatitude: number;
+    maxLongitude: number;
+    maxLatitude: number;
+  }): SemanticBuilding[] {
+    const seen = new Set<SemanticBuilding>();
+    for (const key of SemanticCivilizationSystem.obstacleCellKeys(
+      bounds.minLongitude,
+      bounds.minLatitude,
+      bounds.maxLongitude,
+      bounds.maxLatitude
+    )) {
+      const bucket = this.buildingObstacleIndex.get(key);
+      if (!bucket) continue;
+      for (const building of bucket) seen.add(building);
+    }
+    return [...seen];
   }
 
   private rebuildBuildingSpatialIndex(): void {
+    const rebuildStartedAt = performance.now();
+    let scanned = 0;
     this.buildingSpatialIndex.clear();
+    this.buildingObstacleIndex.clear();
     for (const building of this.buildings.graph.values()) {
+      scanned += 1;
       const point = building.footprint.polygons[0]?.outer[0];
       if (!point) continue;
       const cell = `${Math.floor(point.longitude * 100)}:${Math.floor(point.latitude * 100)}`;
       const buildings = this.buildingSpatialIndex.get(cell) ?? [];
       buildings.push(building);
       this.buildingSpatialIndex.set(cell, buildings);
+      // Same authoritative population, filed by full footprint extent so
+      // candidate-local queries cannot miss a large overlapping building.
+      let minLongitude = Infinity;
+      let minLatitude = Infinity;
+      let maxLongitude = -Infinity;
+      let maxLatitude = -Infinity;
+      for (const polygon of building.footprint.polygons) {
+        for (const vertex of polygon.outer) {
+          if (vertex.longitude < minLongitude) minLongitude = vertex.longitude;
+          if (vertex.longitude > maxLongitude) maxLongitude = vertex.longitude;
+          if (vertex.latitude < minLatitude) minLatitude = vertex.latitude;
+          if (vertex.latitude > maxLatitude) maxLatitude = vertex.latitude;
+        }
+      }
+      if (minLongitude === Infinity) continue;
+      for (const obstacleCell of SemanticCivilizationSystem.obstacleCellKeys(
+        minLongitude,
+        minLatitude,
+        maxLongitude,
+        maxLatitude
+      )) {
+        const bucket = this.buildingObstacleIndex.get(obstacleCell);
+        if (bucket) bucket.push(building);
+        else this.buildingObstacleIndex.set(obstacleCell, [building]);
+      }
     }
     this.buildingSpatialIndexDirty = false;
+    this.generatedProfile.indexRebuilds += 1;
+    this.generatedProfile.indexBuildingsScanned += scanned;
+    this.generatedProfile.indexRebuildMs += performance.now() - rebuildStartedAt;
   }
 
   private localBuildingsForBounds(
