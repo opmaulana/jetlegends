@@ -6,3 +6,4 @@ export * from "./RoadNightLighting";
 export * from "./RoadTrafficSystem";
 export * from "./RoadGraphStreamer";
 export * from "./ProceduralRoadRenderer";
+export * from "./RoadRelevancePolicy";

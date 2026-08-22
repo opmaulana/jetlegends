@@ -30,12 +30,15 @@ import {
 } from "../world/buildings/BuildingSpatialIndex";
 import { localCountArm, readLocalCountArmFromStorage } from "../world/buildings/LocalCountArm";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
-import {
-  buildingActivationLog,
-  buildingActivationProfile
-} from "../world/buildings/BuildingGraph";
+import { buildingActivationLog, buildingActivationProfile } from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
-import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
+import {
+  ProceduralRoadRenderer,
+  RoadGraphStreamer,
+  type RoadGraphTile,
+  type RoadRelevanceTelemetry
+} from "../world/roads";
+import { WorldRelevanceField, type WorldRelevanceTelemetry } from "../world/relevance";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 import {
@@ -70,6 +73,8 @@ export interface SemanticCivilizationFrame {
 
 export interface SemanticCivilizationTelemetry {
   worldPerformanceIsolation: WorldPerformanceIsolation;
+  worldRelevance: Readonly<WorldRelevanceTelemetry>;
+  roadRelevance: Readonly<RoadRelevanceTelemetry>;
   /** Global-addressable identity; undefined for indexed-static packs. */
   worldRevision?: string;
   coverageMode: string;
@@ -243,6 +248,7 @@ export interface CivilizationFrameProfile {
   generated: number;
   representationScan: number;
   representationApply: number;
+  worldRelevance: number;
   roadRenderer: number;
   buildingBudget: number;
   buildingNight: number;
@@ -550,6 +556,7 @@ export class SemanticCivilizationSystem {
   private readonly hydroRenderer: CesiumHydroRenderer;
   private readonly regionalEvidence: RegionalEvidenceStreamer;
   private readonly roadRenderer: ProceduralRoadRenderer;
+  private readonly worldRelevance: WorldRelevanceField;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
   private readonly night = new NightLightingSystem();
   private readonly osmNight?: OsmBuildingsNightShader;
@@ -576,12 +583,11 @@ export class SemanticCivilizationSystem {
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
   private generatedRefreshQueue: string[] = [];
   private generatedRefreshDirty = false;
-  private readonly buildingIndexArmInit = (
-    readBuildingIndexArmFromStorage(),
+  private readonly buildingIndexArmInit =
+    (readBuildingIndexArmFromStorage(),
     readLocalCountArmFromStorage(),
     readRegionalFastPathArmFromStorage(),
-    true
-  );
+    true);
   private readonly buildingIndex = new BuildingSpatialIndex();
   /**
    * Obstacle-query index for generated-building placement.
@@ -646,7 +652,9 @@ export class SemanticCivilizationSystem {
   get generatedFillProfile(): Readonly<Record<string, number>> {
     const sorted = [...this.fallbackSamples].sort((left, right) => left - right);
     const at = (fraction: number): number =>
-      sorted.length === 0 ? 0 : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
+      sorted.length === 0
+        ? 0
+        : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
     return {
       ...this.generatedProfile,
       residentRoadFeatures: this.roadFeatures.size,
@@ -715,6 +723,7 @@ export class SemanticCivilizationSystem {
     generated: 0,
     representationScan: 0,
     representationApply: 0,
+    worldRelevance: 0,
     roadRenderer: 0,
     buildingBudget: 0,
     buildingNight: 0,
@@ -807,7 +816,8 @@ export class SemanticCivilizationSystem {
         worldRevision: manifest.worldRevision
       });
     }
-    this.roadRenderer = new ProceduralRoadRenderer(viewer);
+    this.worldRelevance = new WorldRelevanceField(viewer.scene.globe.ellipsoid);
+    this.roadRenderer = new ProceduralRoadRenderer(viewer, this.worldRelevance);
     this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
     if (
       osmBuildings &&
@@ -1238,6 +1248,17 @@ export class SemanticCivilizationSystem {
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
     const budget = frame.renderBudget;
     const renderersStartedAt = stageStartedAt;
+    this.worldRelevance.update(
+      WorldRelevanceField.viewStateFromCamera(
+        this.viewer.camera,
+        frame.altitudeMeters ?? 0,
+        frame.navigation?.groundSpeedMetersPerSecond ?? 0,
+        frame.navigation?.headingDegrees
+      ),
+      nowMs
+    );
+    if (this.profilingEnabled) profile.worldRelevance = performance.now() - stageStartedAt;
+    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     this.roadRenderer.setRepresentation(
       this.debugMode === "roadgraph"
         ? "semantics"
@@ -1358,8 +1379,7 @@ export class SemanticCivilizationSystem {
         this.worldPerformanceIsolation !== "massing-only"
     );
     this.buildingRenderer.setTierVisibility({
-      massing:
-        drawProcedural && !["building-structural", "building-full"].includes(this.debugMode),
+      massing: drawProcedural && !["building-structural", "building-full"].includes(this.debugMode),
       structural:
         drawProcedural &&
         this.worldPerformanceIsolation !== "massing-only" &&
@@ -1388,6 +1408,8 @@ export class SemanticCivilizationSystem {
       roadStream: this.roads.lifecycleTelemetry,
       buildingStream: this.buildings.lifecycleTelemetry,
       roadRenderer: this.roadRenderer.attributionTelemetry,
+      worldRelevance: this.worldRelevance.telemetry,
+      roadRelevance: this.roadRenderer.relevanceTelemetry,
       buildingRenderer: this.buildingRenderer.lifecycleTelemetry,
       buildingChunks: this.buildingRenderer.chunkLifecycleTelemetry
     };
@@ -1507,6 +1529,8 @@ export class SemanticCivilizationSystem {
     const availabilityStats = this.availability?.stats;
     return {
       worldPerformanceIsolation: this.worldPerformanceIsolation,
+      worldRelevance: this.worldRelevance.telemetry,
+      roadRelevance: this.roadRenderer.relevanceTelemetry,
       worldRevision: this.manifest.worldRevision,
       coverageMode: this.manifest.coverageMode ?? "indexed-static",
       availability: availabilityStats && {
@@ -1895,9 +1919,7 @@ export class SemanticCivilizationSystem {
    * The +/-1 guard cells and the inclusive bounds comparisons are reproduced
    * unchanged; this replaces traversal with aggregation and nothing else.
    */
-  private countBuildingsForBounds(
-    bounds: NonNullable<ReturnType<typeof roadTileBounds>>
-  ): number {
+  private countBuildingsForBounds(bounds: NonNullable<ReturnType<typeof roadTileBounds>>): number {
     const startedAt = performance.now();
     // Classify a cell as interior only when it is unambiguously interior: a
     // borderline call falls through to the exact predicate, which is always

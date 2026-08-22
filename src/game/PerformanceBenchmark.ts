@@ -121,6 +121,7 @@ export interface PerformanceBenchmarkFrame {
   visibleRoadGlowSegments?: number;
   roadGlowVertices?: number;
   roadGlowPrimitives?: number;
+  roadCheapCorridorCollections?: number;
   roadSurfacePrimitives?: number;
   roadShoulderPrimitives?: number;
   roadMarkingPrimitives?: number;
@@ -227,6 +228,7 @@ export interface PerformanceBenchmarkResult {
   visibleRoadGlowSegments: number;
   roadGlowVertices: number;
   roadGlowPrimitives: number;
+  roadCheapCorridorCollections: number;
   roadSurfacePrimitives: number;
   roadShoulderPrimitives: number;
   roadMarkingPrimitives: number;
@@ -724,6 +726,9 @@ export function summarizePerformanceBenchmark(
     ),
     roadGlowVertices: Math.round(average(frames.map((frame) => frame.roadGlowVertices ?? 0))),
     roadGlowPrimitives: Math.round(average(frames.map((frame) => frame.roadGlowPrimitives ?? 0))),
+    roadCheapCorridorCollections: Math.round(
+      average(frames.map((frame) => frame.roadCheapCorridorCollections ?? 0))
+    ),
     roadSurfacePrimitives: Math.round(
       average(frames.map((frame) => frame.roadSurfacePrimitives ?? 0))
     ),

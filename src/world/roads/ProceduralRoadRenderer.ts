@@ -24,6 +24,11 @@ import {
   type Viewer
 } from "cesium";
 import type { NightLightingState } from "../night";
+import {
+  WORLD_RELEVANCE_BANDS,
+  type WorldRelevanceBand,
+  type WorldRelevanceField
+} from "../relevance";
 import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
 import {
   getWorldPerfIsolationAtBoot,
@@ -72,6 +77,12 @@ import {
   type RoadTrafficStream
 } from "./RoadTrafficSystem";
 import type { RoadClass, RoadGraphTile, RoadSegment, RoadSurface } from "./RoadGraph";
+import {
+  readWorldRelevanceRoadArm,
+  roadSegmentVisibleInPolicy,
+  roadVisualPolicyForBand,
+  type WorldRelevanceRoadArm
+} from "./RoadRelevancePolicy";
 
 export {
   LAMP_ALTITUDE_PROFILES,
@@ -169,6 +180,8 @@ export const LAMP_PLAN_INTERVAL_MS = 500;
 export const LAMP_PLAN_MOVE_METERS = 400;
 /** A jump this large is a teleport/rebase and re-plans immediately, throttle or not. */
 export const LAMP_PLAN_REBASE_METERS = 20_000;
+/** Small visual-only materialization budget; semantic readiness never waits on it. */
+export const ROAD_VISUAL_PROMOTION_BUDGET_MS = 2;
 
 interface RenderedRoadTile {
   key: string;
@@ -181,6 +194,8 @@ interface RenderedRoadTile {
   bridges?: PolylineCollection;
   lights?: BillboardCollection;
   glow?: GroundPolylinePrimitive;
+  /** One cheap scene owner for MID/PREDICTIVE/BACKGROUND network continuity. */
+  cheapCorridor?: PolylineCollection;
   traffic?: BillboardCollection;
   semantics?: GroundPolylinePrimitive;
   trafficStreams: readonly RoadTrafficStream[];
@@ -197,6 +212,7 @@ interface RenderedRoadTile {
   eligibleLitRoads: number;
   glowSegments: number;
   glowVertices: number;
+  cheapCorridorSegments: number;
   glowAnchors: Cartesian3[];
   /** Tile centroid in ECEF, for lamp-horizon distance. Computed once. */
   centerECEF: Cartesian3;
@@ -204,6 +220,10 @@ interface RenderedRoadTile {
   tileRadiusMeters: number;
   nearDetail: boolean;
   trafficDetail: boolean;
+  relevanceBand: WorldRelevanceBand;
+  materializedRelevanceBand: WorldRelevanceBand;
+  lastTierTransitionMs: number;
+  lastTransitionReason: string;
   /** Reasons accumulated since this tile was last rebuilt. */
   pendingRebuildReasons: number;
   /** How many times this tile has been rebuilt, for repeat-rate analysis. */
@@ -348,6 +368,7 @@ export interface RoadRepresentationTelemetry extends Record<string, number> {
   bridgeCollections: number;
   semanticPrimitives: number;
   glowPrimitives: number;
+  cheapCorridorCollections: number;
   lampCollections: number;
   trafficCollections: number;
   farSurfaceSegments: number;
@@ -358,6 +379,7 @@ export interface RoadRepresentationTelemetry extends Record<string, number> {
   semanticSegments: number;
   glowSegments: number;
   glowVertices: number;
+  cheapCorridorSegments: number;
   connectorJunctions: number;
   connectorJunctionTriangles: number;
   lampBillboards: number;
@@ -365,6 +387,23 @@ export interface RoadRepresentationTelemetry extends Record<string, number> {
   trafficHeadlights: number;
   trafficTaillights: number;
   trafficBillboards: number;
+}
+
+export interface RoadRelevanceTelemetry {
+  readonly arm: WorldRelevanceRoadArm;
+  batchesByBand: Record<WorldRelevanceBand, number>;
+  primitiveOwnersByBand: Record<WorldRelevanceBand, number>;
+  expensivePrimitiveOwnersByBand: Record<WorldRelevanceBand, number>;
+  cheapPrimitiveOwnersByBand: Record<WorldRelevanceBand, number>;
+  visualUnitsByBand: Record<WorldRelevanceBand, number>;
+  promotions: number;
+  demotions: number;
+  promotionQueueDepth: number;
+  promotionQueuePeak: number;
+  promotionMs: number;
+  demotionMs: number;
+  transitionMs: number;
+  tierTransitionCounts: Record<string, number>;
 }
 
 export interface RoadTrafficWorkTelemetry extends Record<string, number> {
@@ -554,6 +593,10 @@ const ROAD_ATTRIBUTION_CLASSES = [
   "residential-local"
 ] as const satisfies readonly RoadAttributionClass[];
 
+const WORLD_RELEVANCE_RANK = Object.fromEntries(
+  WORLD_RELEVANCE_BANDS.map((band, index) => [band, index])
+) as Record<WorldRelevanceBand, number>;
+
 function roadAttributionClass(roadClass: RoadClass): RoadAttributionClass {
   switch (roadClass) {
     case "motorway":
@@ -589,6 +632,13 @@ function emptyRoadClassAttribution(): RoadClassAttributionTelemetry {
   };
 }
 
+function emptyBandCounts(): Record<WorldRelevanceBand, number> {
+  return Object.fromEntries(WORLD_RELEVANCE_BANDS.map((band) => [band, 0])) as Record<
+    WorldRelevanceBand,
+    number
+  >;
+}
+
 function residentRoadClassAttribution(tile: RoadGraphTile): RoadClassAttributionTelemetry {
   const telemetry = emptyRoadClassAttribution();
   for (const segment of tile.segments) {
@@ -615,6 +665,7 @@ function emptyRepresentationTelemetry(): RoadRepresentationTelemetry {
     bridgeCollections: 0,
     semanticPrimitives: 0,
     glowPrimitives: 0,
+    cheapCorridorCollections: 0,
     lampCollections: 0,
     trafficCollections: 0,
     farSurfaceSegments: 0,
@@ -625,6 +676,7 @@ function emptyRepresentationTelemetry(): RoadRepresentationTelemetry {
     semanticSegments: 0,
     glowSegments: 0,
     glowVertices: 0,
+    cheapCorridorSegments: 0,
     connectorJunctions: 0,
     connectorJunctionTriangles: 0,
     lampBillboards: 0,
@@ -730,6 +782,7 @@ const ROAD_REPRESENTATION_KEYS = [
   "bridgeCollections",
   "semanticPrimitives",
   "glowPrimitives",
+  "cheapCorridorCollections",
   "lampCollections",
   "trafficCollections",
   "farSurfaceSegments",
@@ -740,6 +793,7 @@ const ROAD_REPRESENTATION_KEYS = [
   "semanticSegments",
   "glowSegments",
   "glowVertices",
+  "cheapCorridorSegments",
   "connectorJunctions",
   "connectorJunctionTriangles",
   "lampBillboards",
@@ -950,11 +1004,12 @@ export function pavementColour(
 }
 
 /** Night light spill baked into pavement colour. */
-export function pavementSpill(
-  nightFactor: number,
-  localLightInteractionWeight: number
-): number {
+export function pavementSpill(nightFactor: number, localLightInteractionWeight: number): number {
   return nightFactor * localLightInteractionWeight * 0.3;
+}
+
+function clampRoadAlpha(value: number): number {
+  return Math.max(0, Math.min(1, value));
 }
 
 export function headlightAlpha(nightFactor: number, trafficWeight: number): number {
@@ -983,6 +1038,8 @@ export class ProceduralRoadRenderer {
   private readonly isolation: Readonly<RoadPerformanceIsolationConfig>;
   private readonly attributionEnabled: boolean;
   private readonly attribution: RoadAttributionTelemetry;
+  private readonly worldRelevanceArm: WorldRelevanceRoadArm;
+  readonly relevanceTelemetry: RoadRelevanceTelemetry;
   /** Resident road tiles currently inside the individual-fixture horizon. */
   private lampHorizonTiles = 0;
   /** Resident road tiles deliberately materialising no individual fixtures. */
@@ -1094,7 +1151,9 @@ export class ProceduralRoadRenderer {
   private state?: NightLightingState;
   private budget?: CivilizationRenderBudget;
   private settlementIntensity = 0;
-  private readonly armInitialised = (readRoadArmFromStorage(), readLightingSplitFromStorage(), true);
+  private currentAltitudeMeters = 0;
+  private readonly armInitialised =
+    (readRoadArmFromStorage(), readLightingSplitFromStorage(), true);
   private readonly trafficSystem = new RoadTrafficSystem();
   private lastTrafficUpdateMs = performance.now();
   private lastTrafficVisualUpdateMs = 0;
@@ -1116,7 +1175,10 @@ export class ProceduralRoadRenderer {
     import.meta.env.DEV &&
     new URLSearchParams(window.location.search).get("forceRoadNightVisibility") === "1";
 
-  constructor(private readonly viewer: Viewer) {
+  constructor(
+    private readonly viewer: Viewer,
+    private readonly worldRelevance?: WorldRelevanceField
+  ) {
     const params =
       import.meta.env.DEV && typeof window !== "undefined"
         ? new URLSearchParams(window.location.search)
@@ -1134,6 +1196,23 @@ export class ProceduralRoadRenderer {
         params?.get("roadAttribution") === "1"
       );
     this.attribution = createRoadAttributionTelemetry(this.isolationMode, this.isolation);
+    this.worldRelevanceArm = readWorldRelevanceRoadArm();
+    this.relevanceTelemetry = {
+      arm: this.worldRelevanceArm,
+      batchesByBand: emptyBandCounts(),
+      primitiveOwnersByBand: emptyBandCounts(),
+      expensivePrimitiveOwnersByBand: emptyBandCounts(),
+      cheapPrimitiveOwnersByBand: emptyBandCounts(),
+      visualUnitsByBand: emptyBandCounts(),
+      promotions: 0,
+      demotions: 0,
+      promotionQueueDepth: 0,
+      promotionQueuePeak: 0,
+      promotionMs: 0,
+      demotionMs: 0,
+      transitionMs: 0,
+      tierTransitionCounts: {}
+    };
   }
 
   get rebuildQueueDepth(): number {
@@ -1237,6 +1316,7 @@ export class ProceduralRoadRenderer {
       bridgeCollections: Number(!!tile.bridges),
       semanticPrimitives: Number(!!tile.semantics),
       glowPrimitives: Number(!!tile.glow),
+      cheapCorridorCollections: Number(!!tile.cheapCorridor),
       lampCollections: Number(!!tile.lights),
       trafficCollections: Number(!!tile.traffic),
       farSurfaceSegments: tile.farSurfaceSegments,
@@ -1247,6 +1327,7 @@ export class ProceduralRoadRenderer {
       semanticSegments: tile.semanticSegments,
       glowSegments: tile.glowSegments,
       glowVertices: tile.glowVertices,
+      cheapCorridorSegments: tile.cheapCorridorSegments,
       connectorJunctions: tile.connectorJunctions,
       connectorJunctionTriangles: tile.connectorJunctionTriangles,
       lampBillboards: tile.materializedLampFixtures + tile.materializedConnectorLamps,
@@ -1357,6 +1438,7 @@ export class ProceduralRoadRenderer {
       if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
       if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
       if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
+      if (tile.cheapCorridor) this.viewer.scene.primitives.remove(tile.cheapCorridor);
     }
     if (tile.lights) {
       this.viewer.scene.primitives.remove(tile.lights);
@@ -1373,12 +1455,14 @@ export class ProceduralRoadRenderer {
       tile.nearSurface = undefined;
       tile.markings = undefined;
       tile.bridges = undefined;
+      tile.cheapCorridor = undefined;
       tile.semantics = undefined;
       tile.farSurfaceSegments = 0;
       tile.nearSurfaceSegments = 0;
       tile.shoulderSegments = 0;
       tile.markingSegments = 0;
       tile.bridgeSegments = 0;
+      tile.cheapCorridorSegments = 0;
     }
     tile.lights = undefined;
     tile.glow = undefined;
@@ -1434,6 +1518,7 @@ export class ProceduralRoadRenderer {
       if (tile.bridges) tile.bridges.show = roads;
       if (tile.lights) tile.lights.show = lights;
       if (tile.glow) tile.glow.show = glow;
+      if (tile.cheapCorridor) tile.cheapCorridor.show = roads || glow;
       if (tile.traffic) tile.traffic.show = traffic;
       if (tile.semantics) tile.semantics.show = roads && this.representation === "semantics";
     }
@@ -1465,6 +1550,7 @@ export class ProceduralRoadRenderer {
       eligibleLitRoads: 0,
       glowSegments: 0,
       glowVertices: 0,
+      cheapCorridorSegments: 0,
       glowAnchors: [],
       trafficStreams: [],
       centerECEF: roadTileCenterECEF(tile),
@@ -1473,9 +1559,13 @@ export class ProceduralRoadRenderer {
       // first band evaluation, so it never materializes far detail on arrival.
       nearDetail: false,
       trafficDetail: false,
-    pendingRebuildReasons: 0,
-    rebuildCount: 0,
-    geometryBuilt: false,
+      relevanceBand: "OUTSIDE",
+      materializedRelevanceBand: "OUTSIDE",
+      lastTierTransitionMs: 0,
+      lastTransitionReason: "new-tile",
+      pendingRebuildReasons: 0,
+      rebuildCount: 0,
+      geometryBuilt: false,
       materializedNearDetail: false,
       materializedTrafficDetail: false,
       lampDensity: 0,
@@ -1523,6 +1613,7 @@ export class ProceduralRoadRenderer {
     this.removeTileRepresentations(tile);
     this.recordResidentRoadClasses(tile, "removed");
     this.rebuildQueue.delete(key);
+    this.worldRelevance?.release(key);
     this.tiles.delete(key);
     this.lampTileRemovals += 1;
     if (this.attributionEnabled) {
@@ -1536,6 +1627,148 @@ export class ProceduralRoadRenderer {
       this.attribution.current.rebuildQueueDepth = this.rebuildQueue.size;
     }
     this.recordTiming("tileRemovalMs", this.attributionNow() - startedMs);
+  }
+
+  private evaluateVisualRelevance(nowMs: number): void {
+    const bandEllipsoid = this.viewer.scene.globe.ellipsoid;
+    const bandCartographic = Cartographic.fromCartesian(
+      this.viewer.camera.positionWC,
+      bandEllipsoid
+    );
+    Cartesian3.fromRadians(
+      bandCartographic.longitude,
+      bandCartographic.latitude,
+      0,
+      bandEllipsoid,
+      this.visualBandPosition
+    );
+    for (const bucket of this.trafficBandPopulation) {
+      bucket.tiles = 0;
+      bucket.segments = 0;
+      bucket.activeStreams = 0;
+      bucket.billboards = 0;
+    }
+    for (const band of WORLD_RELEVANCE_BANDS) {
+      this.relevanceTelemetry.batchesByBand[band] = 0;
+      this.relevanceTelemetry.primitiveOwnersByBand[band] = 0;
+      this.relevanceTelemetry.expensivePrimitiveOwnersByBand[band] = 0;
+      this.relevanceTelemetry.cheapPrimitiveOwnersByBand[band] = 0;
+      this.relevanceTelemetry.visualUnitsByBand[band] = 0;
+    }
+    let promotionQueueDepth = 0;
+    for (const tile of this.tiles.values()) {
+      Cartesian3.subtract(tile.centerECEF, this.visualBandPosition, this.visibilityOffset);
+      const distanceToTile = distanceToTileMeters(
+        Cartesian3.magnitude(this.visibilityOffset),
+        tile.tileRadiusMeters
+      );
+      const bucket = this.trafficBandPopulation[trafficBandIndex(distanceToTile)];
+      bucket.tiles += 1;
+      bucket.segments += tile.data.segments.length;
+      bucket.activeStreams += tile.trafficStreams.length;
+      bucket.billboards += tile.traffic?.length ?? 0;
+
+      const previousBand = tile.relevanceBand;
+      const relevanceBand =
+        this.worldRelevanceArm === "relevance" && this.worldRelevance
+          ? this.worldRelevance.stableBandFor(
+              tile.key,
+              { center: tile.centerECEF, radiusMeters: tile.tileRadiusMeters },
+              nowMs
+            )
+          : "CORE";
+      if (relevanceBand !== previousBand) {
+        const promotion = WORLD_RELEVANCE_RANK[relevanceBand] < WORLD_RELEVANCE_RANK[previousBand];
+        if (promotion) this.relevanceTelemetry.promotions += 1;
+        else this.relevanceTelemetry.demotions += 1;
+        const transition = `${previousBand}->${relevanceBand}`;
+        this.relevanceTelemetry.tierTransitionCounts[transition] =
+          (this.relevanceTelemetry.tierTransitionCounts[transition] ?? 0) + 1;
+        tile.relevanceBand = relevanceBand;
+        tile.lastTierTransitionMs = nowMs;
+        tile.lastTransitionReason = promotion ? "view-promotion" : "view-demotion";
+      }
+
+      const policy = roadVisualPolicyForBand(relevanceBand, this.currentAltitudeMeters);
+      const near =
+        this.worldRelevanceArm === "relevance"
+          ? policy.tier === "FULL" && roadNearDetailState(distanceToTile, tile.nearDetail)
+          : roadNearDetailBand.enabled
+            ? roadNearDetailState(distanceToTile, tile.nearDetail)
+            : true;
+      const traffic =
+        roadTrafficDetailState(distanceToTile, tile.trafficDetail) &&
+        (this.worldRelevanceArm === "legacy" || policy.traffic);
+      if (near !== tile.nearDetail) {
+        this.visualBandStats.bandTransitions += 1;
+        if (near) this.visualBandStats.nearDetailAdmissions += 1;
+        else this.visualBandStats.nearDetailRemovals += 1;
+        tile.nearDetail = near;
+      }
+      if (traffic !== tile.trafficDetail) {
+        this.visualBandStats.bandTransitions += 1;
+        if (traffic) this.visualBandStats.trafficAdmissions += 1;
+        else this.visualBandStats.trafficRemovals += 1;
+        tile.trafficDetail = traffic;
+      }
+
+      this.relevanceTelemetry.batchesByBand[relevanceBand] += 1;
+      const materializedBand = tile.materializedRelevanceBand;
+      const expensiveOwners =
+        Number(!!tile.surface) +
+        Number(!!tile.shoulders) +
+        Number(!!tile.nearSurface) +
+        Number(!!tile.markings) +
+        Number(!!tile.bridges) +
+        Number(!!tile.semantics) +
+        Number(!!tile.glow) +
+        Number(!!tile.lights) +
+        Number(!!tile.traffic);
+      const cheapOwners = Number(!!tile.cheapCorridor);
+      this.relevanceTelemetry.expensivePrimitiveOwnersByBand[materializedBand] += expensiveOwners;
+      this.relevanceTelemetry.cheapPrimitiveOwnersByBand[materializedBand] += cheapOwners;
+      this.relevanceTelemetry.primitiveOwnersByBand[materializedBand] +=
+        expensiveOwners + cheapOwners;
+      this.relevanceTelemetry.visualUnitsByBand[materializedBand] += tile.renderedSegments;
+      if (
+        this.rebuildQueue.has(tile.key) &&
+        WORLD_RELEVANCE_RANK[relevanceBand] < WORLD_RELEVANCE_RANK[materializedBand]
+      ) {
+        promotionQueueDepth += 1;
+      }
+    }
+    this.relevanceTelemetry.promotionQueueDepth = promotionQueueDepth;
+    this.relevanceTelemetry.promotionQueuePeak = Math.max(
+      this.relevanceTelemetry.promotionQueuePeak,
+      promotionQueueDepth
+    );
+  }
+
+  private nextRebuildKey(): string | undefined {
+    if (this.worldRelevanceArm !== "relevance" || !this.worldRelevance) {
+      return this.rebuildQueue.values().next().value as string | undefined;
+    }
+    let nextKey: string | undefined;
+    let bestPriority = Number.POSITIVE_INFINITY;
+    for (const key of this.rebuildQueue) {
+      const tile = this.tiles.get(key);
+      if (!tile) continue;
+      // Current-view holes first, then guard continuity, then predictive/far.
+      // Any missing visual batch outranks refinement of geometry that is already
+      // present, so repeated lamp/emission refreshes cannot starve the cheap
+      // continuity frontier. Semantic preparation remains fully independent.
+      const priority =
+        (WORLD_RELEVANCE_RANK[tile.relevanceBand] + (tile.geometryBuilt ? 10 : 0)) * 1_000_000_000 +
+        this.worldRelevance.scoreFor({
+          center: tile.centerECEF,
+          radiusMeters: tile.tileRadiusMeters
+        });
+      if (priority < bestPriority) {
+        bestPriority = priority;
+        nextKey = key;
+      }
+    }
+    return nextKey;
   }
 
   update(
@@ -1552,6 +1785,7 @@ export class ProceduralRoadRenderer {
     this.state = state;
     this.budget = budget;
     this.settlementIntensity = Math.max(0, Math.min(1, settlementIntensity));
+    this.currentAltitudeMeters = Math.max(0, physicalState?.altitudeMeters ?? 0);
     const nowMs = performance.now();
     if (this.isolation.traffic) {
       const trafficSystemStartedMs = this.attributionNow();
@@ -1573,6 +1807,7 @@ export class ProceduralRoadRenderer {
     const emissionBand = Math.round(
       Math.min(1, Math.max(this.settlementIntensity, state.regionalEmission)) * 5
     );
+    this.evaluateVisualRelevance(nowMs);
     // Decide which tiles may own individual fixtures before deciding what needs
     // rebuilding, so a tile that just crossed the horizon is queued this frame.
     // Must be the *same* predicate the fixture build uses. An allocation gate
@@ -1587,55 +1822,6 @@ export class ProceduralRoadRenderer {
       nowMs
     );
     const lampBand = this.forceNightVisibility ? 0 : this.lastLampAltitudeBand;
-    // Evaluate visual bands before the rebuild sweep so a tile that just
-    // crossed a boundary is queued in the same frame, matching how lamp
-    // horizon admission is decided ahead of its own rebuild trigger.
-    const bandEllipsoid = this.viewer.scene.globe.ellipsoid;
-    const bandCartographic = Cartographic.fromCartesian(
-      this.viewer.camera.positionWC,
-      bandEllipsoid
-    );
-    Cartesian3.fromRadians(
-      bandCartographic.longitude,
-      bandCartographic.latitude,
-      0,
-      bandEllipsoid,
-      this.visualBandPosition
-    );
-    for (const bucket of this.trafficBandPopulation) {
-      bucket.tiles = 0;
-      bucket.segments = 0;
-      bucket.activeStreams = 0;
-      bucket.billboards = 0;
-    }
-    for (const tile of this.tiles.values()) {
-      Cartesian3.subtract(tile.centerECEF, this.visualBandPosition, this.visibilityOffset);
-      const distanceToTile = distanceToTileMeters(
-        Cartesian3.magnitude(this.visibilityOffset),
-        tile.tileRadiusMeters
-      );
-      const bucket = this.trafficBandPopulation[trafficBandIndex(distanceToTile)];
-      bucket.tiles += 1;
-      bucket.segments += tile.data.segments.length;
-      bucket.activeStreams += tile.trafficStreams.length;
-      bucket.billboards += tile.traffic?.length ?? 0;
-      const near = roadNearDetailBand.enabled
-        ? roadNearDetailState(distanceToTile, tile.nearDetail)
-        : true;
-      const traffic = roadTrafficDetailState(distanceToTile, tile.trafficDetail);
-      if (near !== tile.nearDetail) {
-        this.visualBandStats.bandTransitions += 1;
-        if (near) this.visualBandStats.nearDetailAdmissions += 1;
-        else this.visualBandStats.nearDetailRemovals += 1;
-        tile.nearDetail = near;
-      }
-      if (traffic !== tile.trafficDetail) {
-        this.visualBandStats.bandTransitions += 1;
-        if (traffic) this.visualBandStats.trafficAdmissions += 1;
-        else this.visualBandStats.trafficRemovals += 1;
-        tile.trafficDetail = traffic;
-      }
-    }
     const surfaceRefresh = this.isolation.surfaces;
     const nightRefresh = this.isolation.surfaces || this.isolation.glow;
     const emissionRefresh = this.isolation.glow || this.isolation.lamps || this.isolation.traffic;
@@ -1643,7 +1829,9 @@ export class ProceduralRoadRenderer {
       const ratio = mppDriftRatio(tile.lastMpp, state.groundMetresPerPixel);
       const visualBandChanged =
         (surfaceRefresh && tile.nearDetail !== tile.materializedNearDetail) ||
-        (this.isolation.traffic && tile.trafficDetail !== tile.materializedTrafficDetail);
+        (this.isolation.traffic && tile.trafficDetail !== tile.materializedTrafficDetail) ||
+        (this.worldRelevanceArm === "relevance" &&
+          tile.relevanceBand !== tile.materializedRelevanceBand);
       // Classify every trigger that fires, not just the first: a rebuild caused
       // by three simultaneous causes is a different problem from three rebuilds.
       let reasons = 0;
@@ -1677,11 +1865,13 @@ export class ProceduralRoadRenderer {
         this.rebuildQueue.add(key);
       }
     }
-    // One expensive terrain-primitive rebuild per rendered frame. Night/LOD
-    // transitions therefore refine progressively instead of synchronizing all
-    // resident road tiles into the same long frame.
-    const nextKey = this.rebuildQueue.values().next().value as string | undefined;
-    if (nextKey) {
+    // Always complete the highest-priority hole. Cheap corridor work may then
+    // continue while the small time budget remains; expensive CORE promotion
+    // naturally consumes the frame's allowance by itself.
+    const promotionStartedMs = performance.now();
+    for (let completed = 0; completed < 8; completed += 1) {
+      const nextKey = this.nextRebuildKey();
+      if (!nextKey) break;
       this.rebuildQueue.delete(nextKey);
       const tile = this.tiles.get(nextKey);
       if (tile) {
@@ -1692,7 +1882,7 @@ export class ProceduralRoadRenderer {
           selectRebuildMode(
             tile.pendingRebuildReasons,
             tile.geometryBuilt,
-            tile.bridgeSegments > 0
+            tile.bridgeSegments > 0 || !!tile.cheapCorridor
           ) === "lighting";
         if (lightingOnly) this.lightingRefreshStats.lightingRefreshAttempts += 1;
         const startedMs = this.attributionNow();
@@ -1716,6 +1906,7 @@ export class ProceduralRoadRenderer {
           this.lightingRefreshStats.geometryBuildMs += elapsed;
         }
       }
+      if (performance.now() - promotionStartedMs >= ROAD_VISUAL_PROMOTION_BUDGET_MS) break;
     }
     if (this.isolation.traffic && nowMs - this.lastTrafficVisualUpdateMs >= 100) {
       this.lastTrafficVisualUpdateMs = nowMs;
@@ -1744,9 +1935,8 @@ export class ProceduralRoadRenderer {
       // The benchmark publishes its result at capture end. Recording that
       // transition here is what anchors the window: the result carries a
       // duration but no timestamps, so without this the span cannot be placed.
-      benchmarkResultPresent: (
-        globalThis as { __worldPerfBenchmarkResult?: unknown }
-      ).__worldPerfBenchmarkResult
+      benchmarkResultPresent: (globalThis as { __worldPerfBenchmarkResult?: unknown })
+        .__worldPerfBenchmarkResult
         ? 1
         : 0
     };
@@ -1826,6 +2016,7 @@ export class ProceduralRoadRenderer {
         Number(!!tile.lights) +
         Number(!!tile.glow) +
         Number(!!tile.traffic) +
+        Number(!!tile.cheapCorridor) +
         Number(!!tile.semantics);
     }
     return {
@@ -1894,11 +2085,7 @@ export class ProceduralRoadRenderer {
    * lighting representations. It is selected solely from the reason bitmask, so
    * any reason that can change geometry still takes the full path (§10).
    */
-  private rebuild(
-    tile: RenderedRoadTile,
-    mpp: number,
-    mode: "full" | "lighting" = "full"
-  ): void {
+  private rebuild(tile: RenderedRoadTile, mpp: number, mode: "full" | "lighting" = "full"): void {
     // Bridge polylines bake the same night spill into a PolylineCollection
     // material, which has no per-instance attribute to update. Rather than let
     // them freeze at stale brightness, a tile carrying bridges takes the full
@@ -1923,6 +2110,28 @@ export class ProceduralRoadRenderer {
     const glowInstances: GeometryInstance[] = [];
     const glowColors = new Map<string, Color>();
     const bridges = this.isolation.bridges ? new PolylineCollection() : undefined;
+    const desiredRelevanceBand = tile.relevanceBand ?? "CORE";
+    const relevancePolicy = roadVisualPolicyForBand(
+      desiredRelevanceBand,
+      this.currentAltitudeMeters
+    );
+    const relevanceDriven = this.worldRelevanceArm === "relevance";
+    const previousMaterializedBand = tile.materializedRelevanceBand ?? "CORE";
+    const cheapCorridor =
+      relevanceDriven && relevancePolicy.tier === "CORRIDOR" ? new PolylineCollection() : undefined;
+    const cheapCorridorNightStrength =
+      (this.forceNightVisibility ? 1 : (this.state?.nightFactor ?? 0)) *
+      ((this.state?.majorRoadGlowWeight ?? 0) + (this.state?.localRoadGlowWeight ?? 0));
+    // Cesium batches equal material uniforms into one command, but each
+    // Polyline must own its Material: sharing one instance makes collection
+    // teardown destroy it repeatedly. A single exact colour keeps the material
+    // ids equal without violating that ownership contract.
+    const cheapCorridorColor =
+      cheapCorridorNightStrength > 0.04
+        ? Color.fromCssColorString("#ffc06b").withAlpha(
+            clampRoadAlpha(0.3 + cheapCorridorNightStrength * 0.48)
+          )
+        : Color.fromCssColorString("#55585a").withAlpha(0.82);
     const visible = new Set<string>();
     const quality = this.state?.quality ?? "high";
     const budget = this.budget;
@@ -1934,6 +2143,7 @@ export class ProceduralRoadRenderer {
     let eligibleLitRoads = 0;
     let glowSegments = 0;
     let glowVertices = 0;
+    let cheapCorridorSegments = 0;
     let farSurfaceSegments = 0;
     let nearSurfaceSegments = 0;
     let shoulderSegments = 0;
@@ -1982,6 +2192,9 @@ export class ProceduralRoadRenderer {
           continue;
         const flags = activeRoadFlags(segment);
         if (flags.has("tunnel") || flags.has("indoor")) continue;
+        if (relevanceDriven && !roadSegmentVisibleInPolicy(segment, relevancePolicy)) {
+          continue;
+        }
         const classTelemetry = this.attributionEnabled
           ? tile.classCounts[roadAttributionClass(segment.roadClass)]
           : undefined;
@@ -2005,6 +2218,25 @@ export class ProceduralRoadRenderer {
           roadSurfaceAt(segment),
           spill
         );
+        if (cheapCorridor) {
+          const isBridge = flags.has("bridge");
+          const level = segment.levelRules?.[0]?.value ?? 1;
+          const height = isBridge ? Math.max(1, level) * 3.5 : 0;
+          cheapCorridor.add({
+            positions: this.surfaceLinePositions(segment, height),
+            width: 1.5,
+            material: Material.fromType(Material.ColorType, { color: cheapCorridorColor })
+          });
+          cheapCorridorSegments += 1;
+          farSurfaceSegments += 1;
+          if (isBridge) bridgeSegments += 1;
+          if (classTelemetry) {
+            classTelemetry.surfaceSegments += 1;
+            if (cheapCorridorNightStrength > 0.04) classTelemetry.glowSegments += 1;
+          }
+          renderedTriangles += ribbonTriangles;
+          continue;
+        }
         // Must follow `color`: reading it above is a temporal dead zone that
         // throws on every lighting refresh, aborting rebuild() after teardown
         // and stripping the tile. Execution still falls through, because
@@ -2071,7 +2303,8 @@ export class ProceduralRoadRenderer {
                   (this.forceNightVisibility
                     ? 1
                     : this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight) *
-                  (0.58 + this.state.atmosphericScatter * 0.14)
+                  (0.58 + this.state.atmosphericScatter * 0.14) *
+                  (relevanceDriven && relevancePolicy.tier === "CONTINUITY" ? 0.7 : 1)
               );
               glowColors.set(profile.family, glowColor);
             }
@@ -2126,6 +2359,7 @@ export class ProceduralRoadRenderer {
           const surface = roadSurfaceAt(segment);
           if (
             this.isolation.shoulders &&
+            (!relevanceDriven || relevancePolicy.shoulders) &&
             ultraRoadDetail &&
             (budget?.roadShoulderDetail ?? 1) > 0.62 &&
             ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass)
@@ -2154,6 +2388,7 @@ export class ProceduralRoadRenderer {
           renderedTriangles += ribbonTriangles;
           if (
             this.isolation.markings &&
+            (!relevanceDriven || relevancePolicy.markings) &&
             (budget?.roadMarkingDetail ?? 1) > 0.42 &&
             width >= 6 &&
             ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
@@ -2202,7 +2437,12 @@ export class ProceduralRoadRenderer {
     let connectorTopologyMs = 0;
     let junctionGeometryMs = 0;
     // Junction pavement is geometry core; a lighting change cannot alter it.
-    if (this.isolation.connectors && this.isolation.surfaces && !lightingOnly) {
+    if (
+      this.isolation.connectors &&
+      this.isolation.surfaces &&
+      (!relevanceDriven || relevancePolicy.connectors) &&
+      !lightingOnly
+    ) {
       const topologyStartedMs = this.attributionNow();
       // Junction pavement comes only from explicit RoadGraph connectors. A
       // geometric crossing with no connector remains two independent levels.
@@ -2330,6 +2570,10 @@ export class ProceduralRoadRenderer {
       tile.bridges = bridges;
       this.viewer.scene.primitives.add(bridges);
     } else destroyPrimitive(bridges);
+    if (cheapCorridor && cheapCorridor.length > 0 && !lightingOnly) {
+      tile.cheapCorridor = cheapCorridor;
+      this.viewer.scene.primitives.add(cheapCorridor);
+    } else destroyPrimitive(cheapCorridor);
     const primitiveAdmissionMs = this.attributionNow() - primitiveAdmissionStartedMs;
     if (rebuildPhases) rebuildPhases.primitiveAdmissionMs = primitiveAdmissionMs;
     this.recordRebuildPhase("primitiveAdmissionMs", primitiveAdmissionMs);
@@ -2343,6 +2587,7 @@ export class ProceduralRoadRenderer {
     // strength everywhere lamps have not begun.
     if (
       this.isolation.lamps &&
+      (!relevanceDriven || relevancePolicy.lamps) &&
       state &&
       (this.forceNightVisibility || individualLampsEligible(state))
     ) {
@@ -2415,7 +2660,12 @@ export class ProceduralRoadRenderer {
     // has nothing to sample or mutate for it. Stream identity is deterministic
     // from tile data and the shared simulation clock, so re-entry resumes at
     // the correct phase rather than restarting at segment origins.
-    if (this.isolation.traffic && state && tile.trafficDetail) {
+    if (
+      this.isolation.traffic &&
+      state &&
+      tile.trafficDetail &&
+      (!relevanceDriven || relevancePolicy.traffic)
+    ) {
       const maximum = Math.max(
         0,
         Math.floor((budget?.maxTrafficInstances ?? 1_200) / Math.max(1, this.tiles.size))
@@ -2506,6 +2756,7 @@ export class ProceduralRoadRenderer {
     tile.eligibleLitRoads = eligibleLitRoads;
     tile.glowSegments = glowSegments;
     tile.glowVertices = glowVertices;
+    tile.cheapCorridorSegments = cheapCorridorSegments;
     tile.glowAnchors = glowAnchors;
     // Geometry-core counters describe primitives that a lighting refresh did
     // not touch. Overwriting them with this pass's zeros would under-report the
@@ -2532,6 +2783,7 @@ export class ProceduralRoadRenderer {
     // these are already equal, but the guard keeps ownership explicit.
     if (!lightingOnly) {
       tile.materializedNearDetail = tile.nearDetail;
+      tile.materializedRelevanceBand = desiredRelevanceBand;
       tile.geometryBuilt = true;
     }
     tile.materializedTrafficDetail = tile.trafficDetail;
@@ -2543,6 +2795,16 @@ export class ProceduralRoadRenderer {
       true
     );
     const rebuildMs = this.attributionNow() - rebuildStartedMs;
+    if (!lightingOnly && desiredRelevanceBand !== previousMaterializedBand) {
+      this.relevanceTelemetry.transitionMs += rebuildMs;
+      if (
+        WORLD_RELEVANCE_RANK[desiredRelevanceBand] < WORLD_RELEVANCE_RANK[previousMaterializedBand]
+      ) {
+        this.relevanceTelemetry.promotionMs += rebuildMs;
+      } else {
+        this.relevanceTelemetry.demotionMs += rebuildMs;
+      }
+    }
     // A tile that has never been built is a first materialization however it
     // reached the queue; that distinction is the whole R-C1 vs R-C2 question.
     const loggedReasons =
@@ -2686,6 +2948,22 @@ export class ProceduralRoadRenderer {
       const previousRoad = tile.selectedLampFixtures;
       const previousConnectors = tile.selectedConnectorLamps;
       const previousHorizon = tile.lampsInHorizon;
+      if (
+        this.worldRelevanceArm === "relevance" &&
+        !roadVisualPolicyForBand(tile.relevanceBand, this.currentAltitudeMeters).lamps
+      ) {
+        tile.lampsInHorizon = false;
+        tile.lampBandIndex = -1;
+        tile.lampDensity = 0;
+        tile.selectedLampFixtures = 0;
+        tile.selectedConnectorLamps = 0;
+        tile.lampDisplayRadius = 0;
+        skipped += 1;
+        if (previousHorizon || previousDensity > 0 || previousRoad > 0 || previousConnectors > 0) {
+          changed = true;
+        }
+        continue;
+      }
       Cartesian3.subtract(tile.centerECEF, this.lampPlanPosition, this.visibilityOffset);
       const distance = Cartesian3.magnitude(this.visibilityOffset);
       const within = lampHorizonState(distance, admissionRadius, tile.lampsInHorizon);

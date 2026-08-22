@@ -2208,6 +2208,7 @@ export class Game {
       markingPrimitives: number;
       bridgeCollections: number;
       glowPrimitives: number;
+      cheapCorridorCollections: number;
       glowSegments: number;
       glowVertices: number;
       connectorJunctions: number;
@@ -2254,6 +2255,8 @@ export class Game {
       }
 
       const road = attribution.roadRenderer;
+      const relevance = attribution.roadRelevance;
+      const field = attribution.worldRelevance;
       churnCounters["road.tileAdmissions"] = road.cumulative.tileAdmissions;
       churnCounters["road.tileRemovals"] = road.cumulative.tileRemovals;
       churnCounters["road.connectorAdmissions"] = road.cumulative.connectorAdmissions;
@@ -2272,6 +2275,13 @@ export class Game {
       churnCounters["road.timing.tileActivationMs"] = road.timingTotals.tileActivationMs;
       churnCounters["road.timing.tileRemovalMs"] = road.timingTotals.tileRemovalMs;
       churnCounters["road.timing.roadUpdateMs"] = road.timingTotals.roadUpdateMs;
+      churnCounters["relevance.fieldUpdates"] = field.fieldUpdates;
+      churnCounters["relevance.fieldUpdateMs"] = field.fieldUpdateMs;
+      churnCounters["relevance.promotions"] = relevance.promotions;
+      churnCounters["relevance.demotions"] = relevance.demotions;
+      churnCounters["relevance.promotionMs"] = relevance.promotionMs;
+      churnCounters["relevance.demotionMs"] = relevance.demotionMs;
+      churnCounters["relevance.transitionMs"] = relevance.transitionMs;
       addNumbers("road.timing.rebuild", road.timingTotals.rebuildPhases);
       for (const [roadClass, built] of Object.entries(road.classes.built)) {
         addNumbers(`road.class.${roadClass}.built`, built);
@@ -2453,6 +2463,7 @@ export class Game {
         roadGlowVertices:
           worldAttribution.roadCurrent?.glowVertices ?? civilization?.roadGlowVertices ?? 0,
         roadGlowPrimitives: worldAttribution.roadCurrent?.glowPrimitives ?? 0,
+        roadCheapCorridorCollections: worldAttribution.roadCurrent?.cheapCorridorCollections ?? 0,
         roadSurfacePrimitives:
           (worldAttribution.roadCurrent?.farSurfacePrimitives ?? 0) +
           (worldAttribution.roadCurrent?.nearSurfacePrimitives ?? 0),
