@@ -29,6 +29,11 @@ import {
   readBuildingIndexArmFromStorage
 } from "../world/buildings/BuildingSpatialIndex";
 import { localCountArm, readLocalCountArmFromStorage } from "../world/buildings/LocalCountArm";
+import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
+import {
+  buildingActivationLog,
+  buildingActivationProfile
+} from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
@@ -574,6 +579,7 @@ export class SemanticCivilizationSystem {
   private readonly buildingIndexArmInit = (
     readBuildingIndexArmFromStorage(),
     readLocalCountArmFromStorage(),
+    readRegionalFastPathArmFromStorage(),
     true
   );
   private readonly buildingIndex = new BuildingSpatialIndex();
@@ -892,6 +898,7 @@ export class SemanticCivilizationSystem {
     this.buildings = new BuildingGraphStreamer(
       manifest,
       (tile, mutation) => {
+        const callbackStartedAt = performance.now();
         const baseKey = semanticTileKey(tile.address);
         const jobs = this.buildingRenderingSuppressed
           ? []
@@ -909,9 +916,24 @@ export class SemanticCivilizationSystem {
         // Mirror the authoritative graph delta exactly. Deriving the population
         // from tile features or per-tile accepted lists diverges from
         // graph.values(), which is the population the generator has always seen.
+        const afterAdmissionPrep = performance.now();
         this.buildingIndex.applyMutation(mutation);
+        const afterIndexDelta = performance.now();
         this.syncBuildingIndexStats();
         this.scheduleGeneratedRefresh();
+        const finishedCallback = performance.now();
+        buildingActivationProfile.admissionPrepMs += afterAdmissionPrep - callbackStartedAt;
+        buildingActivationProfile.indexDeltaMs += afterIndexDelta - afterAdmissionPrep;
+        buildingActivationProfile.accountingMs += finishedCallback - afterIndexDelta;
+        buildingActivationProfile.admissionJobs += jobs.length;
+        buildingActivationProfile.callbackMs += finishedCallback - callbackStartedAt;
+        const activationEntry = buildingActivationLog[buildingActivationLog.length - 1];
+        if (activationEntry) {
+          activationEntry.admissionPrepMs = +(afterAdmissionPrep - callbackStartedAt).toFixed(2);
+          activationEntry.indexDeltaMs = +(afterIndexDelta - afterAdmissionPrep).toFixed(2);
+          activationEntry.accountingMs = +(finishedCallback - afterIndexDelta).toFixed(2);
+          activationEntry.admissionJobs = jobs.length;
+        }
       },
       (tile, mutation) => {
         const baseKey = semanticTileKey(tile.address);

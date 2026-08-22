@@ -115,6 +115,57 @@ export interface BuildingGraphMutation {
   ops: { kind: "add" | "remove"; building: SemanticBuilding }[];
 }
 
+/**
+ * Capture-local decomposition of one synchronous tile activation.
+ *
+ * Coarse phase timers only - no per-building performance.now(). A dense tile
+ * activation was measured at 80-160 ms with the activation budget already at
+ * one tile per frame, so the cost is inside a single tile and this is where it
+ * has to be located.
+ */
+export const buildingActivationProfile = {
+  activations: 0,
+  selfClearMs: 0,
+  partGroupingMs: 0,
+  filterTransformMs: 0,
+  mapMutationMs: 0,
+  blueprintMs: 0,
+  totalMs: 0,
+  sourceBuildings: 0,
+  sourceParts: 0,
+  footprintValidParts: 0,
+  byParentGroups: 0,
+  accepted: 0,
+  rejected: 0,
+  transformedObjects: 0,
+  replacements: 0,
+  freshAdds: 0,
+  selfClearRemovals: 0,
+  opAdds: 0,
+  opRemoves: 0,
+  footprintVertices: 0,
+  admissionPrepMs: 0,
+  indexDeltaMs: 0,
+  accountingMs: 0,
+  callbackMs: 0,
+  admissionJobs: 0,
+  centroidMs: 0,
+  characterSampleMs: 0,
+  blueprintBuildMs: 0
+};
+
+/** Bounded log of the most recent activations, newest last. */
+export const buildingActivationLog: Record<string, number | string>[] = [];
+
+// DEV probe handle. A dynamic import from the console yields a separate module
+// instance whose counters are always zero, so the live objects are published.
+if (import.meta.env.DEV && typeof globalThis !== "undefined") {
+  (globalThis as { __JL_ACTIVATION__?: unknown }).__JL_ACTIVATION__ = {
+    profile: buildingActivationProfile,
+    log: buildingActivationLog
+  };
+}
+
 export class BuildingGraph {
   private readonly tiles = new Map<string, readonly SemanticBuilding[]>();
   private readonly buildings = new Map<string, SemanticBuilding>();
@@ -124,37 +175,98 @@ export class BuildingGraph {
   constructor(private readonly regionalCharacter?: RegionalCharacterField) {}
 
   activateTile(key: string, tile: BuildingGraphTile): BuildingGraphMutation {
+    const profile = buildingActivationProfile;
+    const startedAt = performance.now();
     const mutation = this.deactivateTile(key);
+    const selfClearRemovals = mutation.ops.length;
+    const afterSelfClear = performance.now();
     const byParent = new Map<string, SemanticBuildingPart[]>();
+    let footprintValidParts = 0;
     for (const part of tile.parts) {
       if (!isBuildingFootprint(part.footprint)) continue;
+      footprintValidParts += 1;
       this.parts.set(part.id, part);
       const collection = byParent.get(part.buildingId) ?? [];
       collection.push(part);
       byParent.set(part.buildingId, collection);
     }
+    const afterGrouping = performance.now();
     const accepted = tile.buildings.filter(isSemanticBuilding).map((building) => ({
       ...building,
       parts: building.parts ?? byParent.get(building.id)
     }));
+    const afterTransform = performance.now();
     this.tiles.set(key, accepted);
+    let replacements = 0;
+    let vertices = 0;
+    // Pass 1: authoritative map mutation and delta construction only.
     for (const building of accepted) {
       // `set` replaces any existing object under this id. The index must see
       // that as remove(previous) + add(current), because the two objects can
       // differ in footprint, resolved parts and archetype even though the
       // authoritative cardinality is unchanged.
       const previous = this.buildings.get(building.id);
-      if (previous) mutation.ops.push({ kind: "remove", building: previous });
+      if (previous) {
+        mutation.ops.push({ kind: "remove", building: previous });
+        replacements += 1;
+      }
       this.buildings.set(building.id, building);
       mutation.ops.push({ kind: "add", building });
+    }
+    const afterMapMutation = performance.now();
+    // Production control flow: interleaved, as before the attribution pass.
+    for (const building of accepted) {
       const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
-      const longitude = points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
-      const latitude = points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
+      const longitude =
+        points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
+      const latitude =
+        points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
       this.blueprints.set(
         building.id,
         buildingBlueprint(building, this.regionalCharacter?.sampleAt(latitude, longitude))
       );
+      vertices += points.length;
     }
+    const blueprintMs = performance.now() - afterMapMutation;
+    const finished = performance.now();
+    profile.activations += 1;
+    profile.selfClearMs += afterSelfClear - startedAt;
+    profile.partGroupingMs += afterGrouping - afterSelfClear;
+    profile.filterTransformMs += afterTransform - afterGrouping;
+    profile.blueprintMs += blueprintMs;
+    // Map mutation is the remainder of the per-building loop once blueprint
+    // construction is subtracted, plus tiles.set.
+    profile.mapMutationMs += afterMapMutation - afterTransform;
+    profile.totalMs += finished - startedAt;
+    profile.sourceBuildings += tile.buildings.length;
+    profile.sourceParts += tile.parts.length;
+    profile.footprintValidParts += footprintValidParts;
+    profile.byParentGroups += byParent.size;
+    profile.accepted += accepted.length;
+    profile.rejected += tile.buildings.length - accepted.length;
+    profile.transformedObjects += accepted.length;
+    profile.replacements += replacements;
+    profile.freshAdds += accepted.length - replacements;
+    profile.selfClearRemovals += selfClearRemovals;
+    profile.opAdds += accepted.length;
+    profile.opRemoves += selfClearRemovals + replacements;
+    profile.footprintVertices += vertices;
+    buildingActivationLog.push({
+      key,
+      totalMs: +(finished - startedAt).toFixed(2),
+      selfClearMs: +(afterSelfClear - startedAt).toFixed(2),
+      partGroupingMs: +(afterGrouping - afterSelfClear).toFixed(2),
+      filterTransformMs: +(afterTransform - afterGrouping).toFixed(2),
+      blueprintMs: +blueprintMs.toFixed(2),
+      mapMutationMs: +(finished - afterTransform - blueprintMs).toFixed(2),
+      sourceBuildings: tile.buildings.length,
+      accepted: accepted.length,
+      parts: tile.parts.length,
+      vertices,
+      replacements,
+      ops: mutation.ops.length
+    });
+    if (buildingActivationLog.length > 400) buildingActivationLog.splice(0, 100);
     return mutation;
   }
 
