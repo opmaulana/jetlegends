@@ -7,3 +7,4 @@ export * from "./RoadTrafficSystem";
 export * from "./RoadGraphStreamer";
 export * from "./ProceduralRoadRenderer";
 export * from "./RoadRelevancePolicy";
+export * from "./RoadVisualBatch";

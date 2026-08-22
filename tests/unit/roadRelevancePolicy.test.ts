@@ -18,14 +18,14 @@ function segment(
 describe("road relevance representation policy", () => {
   it("progressively removes expensive detail across relevance bands", () => {
     expect(roadVisualPolicyForBand("CORE")).toMatchObject({
-      tier: "FULL",
+      tier: "FULL_METRIC",
       shoulders: true,
       markings: true,
       lamps: true,
       traffic: true
     });
     expect(roadVisualPolicyForBand("NEAR_GUARD")).toMatchObject({
-      tier: "CONTINUITY",
+      tier: "SURFACE",
       shoulders: false,
       markings: false,
       lamps: false,
@@ -37,7 +37,7 @@ describe("road relevance representation policy", () => {
       lamps: false,
       traffic: false
     });
-    expect(roadVisualPolicyForBand("BACKGROUND").tier).toBe("CORRIDOR");
+    expect(roadVisualPolicyForBand("BACKGROUND").tier).toBe("MAJOR_NETWORK");
     expect(roadVisualPolicyForBand("OUTSIDE").tier).toBe("NONE");
   });
 
@@ -72,7 +72,7 @@ describe("road relevance representation policy", () => {
     expect(roadSegmentVisibleInPolicy(segment("residential"), medium)).toBe(false);
 
     const cruise = roadVisualPolicyForBand("CORE", 9_144);
-    expect(cruise.tier).toBe("CORRIDOR");
+    expect(cruise.tier).toBe("MAJOR_NETWORK");
     expect(roadSegmentVisibleInPolicy(segment("primary"), cruise)).toBe(true);
     expect(roadSegmentVisibleInPolicy(segment("secondary"), cruise)).toBe(false);
   });

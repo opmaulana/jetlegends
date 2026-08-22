@@ -1,10 +1,9 @@
 import type { WorldRelevanceBand } from "../relevance";
 import type { RoadClass, RoadSegment } from "./RoadGraph";
-
-export type RoadVisualTier = "FULL" | "CONTINUITY" | "CORRIDOR" | "NONE";
+import type { RoadRepresentationTier } from "./RoadVisualBatch";
 
 export interface RoadVisualPolicy {
-  readonly tier: RoadVisualTier;
+  readonly tier: RoadRepresentationTier;
   readonly expensive: boolean;
   readonly connectors: boolean;
   readonly shoulders: boolean;
@@ -55,7 +54,7 @@ const MAJOR_ROADS = new Set<RoadClass>(["motorway", "trunk", "primary"]);
 
 const POLICIES: Readonly<Record<WorldRelevanceBand, RoadVisualPolicy>> = {
   CORE: {
-    tier: "FULL",
+    tier: "FULL_METRIC",
     expensive: true,
     connectors: true,
     shoulders: true,
@@ -65,7 +64,7 @@ const POLICIES: Readonly<Record<WorldRelevanceBand, RoadVisualPolicy>> = {
     corridorClasses: ALL_ROADS
   },
   NEAR_GUARD: {
-    tier: "CONTINUITY",
+    tier: "SURFACE",
     expensive: true,
     connectors: false,
     shoulders: false,
@@ -85,7 +84,7 @@ const POLICIES: Readonly<Record<WorldRelevanceBand, RoadVisualPolicy>> = {
     corridorClasses: STRUCTURAL_ROADS
   },
   PREDICTIVE: {
-    tier: "CORRIDOR",
+    tier: "MAJOR_NETWORK",
     expensive: false,
     connectors: false,
     shoulders: false,
@@ -95,7 +94,7 @@ const POLICIES: Readonly<Record<WorldRelevanceBand, RoadVisualPolicy>> = {
     corridorClasses: MAJOR_ROADS
   },
   BACKGROUND: {
-    tier: "CORRIDOR",
+    tier: "MAJOR_NETWORK",
     expensive: false,
     connectors: false,
     shoulders: false,

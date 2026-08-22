@@ -34,7 +34,10 @@ import { buildingActivationLog, buildingActivationProfile } from "../world/build
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import {
   ProceduralRoadRenderer,
+  ROAD_RENDER_BATCH_LIMITS,
   RoadGraphStreamer,
+  readRoadBatchingArm,
+  type RoadBatchingArm,
   type RoadGraphTile,
   type RoadRelevanceTelemetry
 } from "../world/roads";
@@ -290,13 +293,6 @@ function resolveOptionalEndpoint(
     : undefined;
 }
 
-// Cesium charges a command/model cost per render batch. The old 512 / 4k road
-// split turned the 14-tile Manhattan pack into hundreds of commands even after
-// every stream queue had settled. These limits remain comfortably bounded for
-// asynchronous ground-primitive construction while avoiding that command tax.
-const MAX_ROAD_SEGMENTS_PER_RENDER_BATCH = 1_024;
-const MAX_ROAD_VERTICES_PER_RENDER_BATCH = 8_000;
-
 // The instanced building GLB supports 8,192 identities. A parent with parts is
 // represented by those parts (not by parent + parts), so split by the actual
 // expanded render count and leave headroom below the builder's hard limit.
@@ -321,7 +317,11 @@ export function isPavedTransport(segment: RoadGraphTile["segments"][number]): bo
   return subtype === undefined || subtype === "road";
 }
 
-export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
+export function splitRoadRenderTiles(
+  tile: RoadGraphTile,
+  arm: RoadBatchingArm = readRoadBatchingArm()
+): RoadGraphTile[] {
+  const limits = ROAD_RENDER_BATCH_LIMITS[arm];
   const batches: RoadGraphTile[] = [];
   let segments: RoadGraphTile["segments"] = [];
   let vertices = 0;
@@ -344,8 +344,7 @@ export function splitRoadRenderTiles(tile: RoadGraphTile): RoadGraphTile[] {
     const segmentVertices = segment.geometry.length;
     if (
       segments.length > 0 &&
-      (segments.length >= MAX_ROAD_SEGMENTS_PER_RENDER_BATCH ||
-        vertices + segmentVertices > MAX_ROAD_VERTICES_PER_RENDER_BATCH)
+      (segments.length >= limits.maxSegments || vertices + segmentVertices > limits.maxVertices)
     )
       flush();
     segments = [...segments, segment];

@@ -83,6 +83,14 @@ import {
   roadVisualPolicyForBand,
   type WorldRelevanceRoadArm
 } from "./RoadRelevancePolicy";
+import {
+  ROAD_REPRESENTATION_TIERS,
+  canReuseRoadRepresentationTier,
+  readRoadBatchingArm,
+  type RoadBatchingArm,
+  type RoadRepresentationTier,
+  type RoadVisualBatchKind
+} from "./RoadVisualBatch";
 
 export {
   LAMP_ALTITUDE_PROFILES,
@@ -196,6 +204,8 @@ interface RenderedRoadTile {
   glow?: GroundPolylinePrimitive;
   /** One cheap scene owner for MID/PREDICTIVE/BACKGROUND network continuity. */
   cheapCorridor?: PolylineCollection;
+  /** Exact hierarchy carried by the retained cheap corridor owner. */
+  cheapCorridorTier?: "CORRIDOR" | "MAJOR_NETWORK";
   traffic?: BillboardCollection;
   semantics?: GroundPolylinePrimitive;
   trafficStreams: readonly RoadTrafficStream[];
@@ -222,6 +232,10 @@ interface RenderedRoadTile {
   trafficDetail: boolean;
   relevanceBand: WorldRelevanceBand;
   materializedRelevanceBand: WorldRelevanceBand;
+  materializedRepresentationTier: RoadRepresentationTier;
+  /** Static tiers prepared for visibility-only reuse across band transitions. */
+  retainedFullMetric: boolean;
+  retainedSurface: boolean;
   lastTierTransitionMs: number;
   lastTransitionReason: string;
   /** Reasons accumulated since this tile was last rebuilt. */
@@ -391,6 +405,7 @@ export interface RoadRepresentationTelemetry extends Record<string, number> {
 
 export interface RoadRelevanceTelemetry {
   readonly arm: WorldRelevanceRoadArm;
+  readonly batchingArm: RoadBatchingArm;
   batchesByBand: Record<WorldRelevanceBand, number>;
   primitiveOwnersByBand: Record<WorldRelevanceBand, number>;
   expensivePrimitiveOwnersByBand: Record<WorldRelevanceBand, number>;
@@ -404,6 +419,15 @@ export interface RoadRelevanceTelemetry {
   demotionMs: number;
   transitionMs: number;
   tierTransitionCounts: Record<string, number>;
+  batchesByTier: Record<RoadRepresentationTier, number>;
+  primitiveOwnersByTier: Record<RoadRepresentationTier, number>;
+  visualUnitsByTier: Record<RoadRepresentationTier, number>;
+  instancesByTier: Record<RoadRepresentationTier, number>;
+  verticesByTier: Record<RoadRepresentationTier, number>;
+  estimatedCommandsByTier: Record<RoadRepresentationTier, number>;
+  rebuildsByTier: Record<RoadRepresentationTier, number>;
+  ownersByType: Record<RoadVisualBatchKind, number>;
+  retainedTierSwaps: number;
 }
 
 export interface RoadTrafficWorkTelemetry extends Record<string, number> {
@@ -635,6 +659,33 @@ function emptyRoadClassAttribution(): RoadClassAttributionTelemetry {
 function emptyBandCounts(): Record<WorldRelevanceBand, number> {
   return Object.fromEntries(WORLD_RELEVANCE_BANDS.map((band) => [band, 0])) as Record<
     WorldRelevanceBand,
+    number
+  >;
+}
+
+const ROAD_VISUAL_BATCH_KINDS: readonly RoadVisualBatchKind[] = [
+  "surface-ground",
+  "near-surface-metric",
+  "shoulder-metric",
+  "marking-metric",
+  "connector-metric",
+  "bridge-elevated",
+  "glow-ground",
+  "corridor-ellipsoid",
+  "lamp-billboard",
+  "traffic-billboard"
+];
+
+function emptyTierCounts(): Record<RoadRepresentationTier, number> {
+  return Object.fromEntries(ROAD_REPRESENTATION_TIERS.map((tier) => [tier, 0])) as Record<
+    RoadRepresentationTier,
+    number
+  >;
+}
+
+function emptyOwnerTypeCounts(): Record<RoadVisualBatchKind, number> {
+  return Object.fromEntries(ROAD_VISUAL_BATCH_KINDS.map((kind) => [kind, 0])) as Record<
+    RoadVisualBatchKind,
     number
   >;
 }
@@ -1039,6 +1090,7 @@ export class ProceduralRoadRenderer {
   private readonly attributionEnabled: boolean;
   private readonly attribution: RoadAttributionTelemetry;
   private readonly worldRelevanceArm: WorldRelevanceRoadArm;
+  private readonly batchingArm: RoadBatchingArm;
   readonly relevanceTelemetry: RoadRelevanceTelemetry;
   /** Resident road tiles currently inside the individual-fixture horizon. */
   private lampHorizonTiles = 0;
@@ -1197,8 +1249,10 @@ export class ProceduralRoadRenderer {
       );
     this.attribution = createRoadAttributionTelemetry(this.isolationMode, this.isolation);
     this.worldRelevanceArm = readWorldRelevanceRoadArm();
+    this.batchingArm = readRoadBatchingArm();
     this.relevanceTelemetry = {
       arm: this.worldRelevanceArm,
+      batchingArm: this.batchingArm,
       batchesByBand: emptyBandCounts(),
       primitiveOwnersByBand: emptyBandCounts(),
       expensivePrimitiveOwnersByBand: emptyBandCounts(),
@@ -1211,7 +1265,16 @@ export class ProceduralRoadRenderer {
       promotionMs: 0,
       demotionMs: 0,
       transitionMs: 0,
-      tierTransitionCounts: {}
+      tierTransitionCounts: {},
+      batchesByTier: emptyTierCounts(),
+      primitiveOwnersByTier: emptyTierCounts(),
+      visualUnitsByTier: emptyTierCounts(),
+      instancesByTier: emptyTierCounts(),
+      verticesByTier: emptyTierCounts(),
+      estimatedCommandsByTier: emptyTierCounts(),
+      rebuildsByTier: emptyTierCounts(),
+      ownersByType: emptyOwnerTypeCounts(),
+      retainedTierSwaps: 0
     };
   }
 
@@ -1456,7 +1519,10 @@ export class ProceduralRoadRenderer {
       tile.markings = undefined;
       tile.bridges = undefined;
       tile.cheapCorridor = undefined;
+      tile.cheapCorridorTier = undefined;
       tile.semantics = undefined;
+      tile.retainedFullMetric = false;
+      tile.retainedSurface = false;
       tile.farSurfaceSegments = 0;
       tile.nearSurfaceSegments = 0;
       tile.shoulderSegments = 0;
@@ -1511,17 +1577,76 @@ export class ProceduralRoadRenderer {
     this.glowVisible = glow;
     this.trafficVisible = traffic;
     for (const tile of this.tiles.values()) {
-      if (tile.surface) tile.surface.show = roads;
-      if (tile.shoulders) tile.shoulders.show = roads;
-      if (tile.nearSurface) tile.nearSurface.show = roads;
-      if (tile.markings) tile.markings.show = roads;
-      if (tile.bridges) tile.bridges.show = roads;
-      if (tile.lights) tile.lights.show = lights;
-      if (tile.glow) tile.glow.show = glow;
-      if (tile.cheapCorridor) tile.cheapCorridor.show = roads || glow;
-      if (tile.traffic) tile.traffic.show = traffic;
-      if (tile.semantics) tile.semantics.show = roads && this.representation === "semantics";
+      this.applyTileRepresentationVisibility(tile);
     }
+  }
+
+  private applyTileRepresentationVisibility(tile: RenderedRoadTile): void {
+    const tier = tile.materializedRepresentationTier;
+    const policy = roadVisualPolicyForBand(
+      tile.materializedRelevanceBand,
+      this.currentAltitudeMeters
+    );
+    const full = tier === "FULL_METRIC";
+    const surface = full || tier === "SURFACE";
+    const corridor = tier === "CORRIDOR" || tier === "MAJOR_NETWORK";
+    if (tile.surface) tile.surface.show = surface && this.roadsVisible;
+    if (tile.nearSurface) tile.nearSurface.show = surface && this.roadsVisible;
+    if (tile.shoulders) tile.shoulders.show = full && this.roadsVisible;
+    if (tile.markings) tile.markings.show = full && this.roadsVisible;
+    if (tile.bridges) tile.bridges.show = surface && this.roadsVisible;
+    if (tile.glow) tile.glow.show = surface && this.glowVisible;
+    if (tile.cheapCorridor) {
+      tile.cheapCorridor.show =
+        corridor && tile.cheapCorridorTier === tier && (this.roadsVisible || this.glowVisible);
+    }
+    if (tile.lights) tile.lights.show = full && policy.lamps && this.lightsVisible;
+    if (tile.traffic) tile.traffic.show = full && policy.traffic && this.trafficVisible;
+    if (tile.semantics) {
+      tile.semantics.show = surface && this.roadsVisible && this.representation === "semantics";
+    }
+  }
+
+  private reuseRetainedRepresentation(tile: RenderedRoadTile): boolean {
+    if (this.batchingArm !== "batched") return false;
+    const desiredBand = tile.relevanceBand;
+    const desiredTier = roadVisualPolicyForBand(desiredBand, this.currentAltitudeMeters).tier;
+    if (desiredTier === tile.materializedRepresentationTier) {
+      tile.materializedRelevanceBand = desiredBand;
+      return true;
+    }
+    const reusable = canReuseRoadRepresentationTier(
+      {
+        fullMetric: tile.retainedFullMetric,
+        surface: tile.retainedSurface,
+        corridor: tile.cheapCorridorTier === "CORRIDOR" && !!tile.cheapCorridor,
+        majorNetwork: tile.cheapCorridorTier === "MAJOR_NETWORK" && !!tile.cheapCorridor
+      },
+      desiredTier
+    );
+    if (!reusable) return false;
+    const startedMs = performance.now();
+    const previousBand = tile.materializedRelevanceBand;
+    tile.materializedRelevanceBand = desiredBand;
+    tile.materializedRepresentationTier = desiredTier;
+    tile.materializedNearDetail = tile.nearDetail;
+    tile.materializedTrafficDetail = tile.trafficDetail;
+    this.applyTileRepresentationVisibility(tile);
+    // A retained static promotion may need fresh dynamic lighting, but never
+    // reconstructs its pavement/metric geometry.
+    if (desiredTier === "FULL_METRIC" || desiredTier === "SURFACE") {
+      tile.pendingRebuildReasons |= REBUILD_REASON.EMISSION_BAND;
+      this.rebuildQueue.add(tile.key);
+    }
+    const elapsedMs = performance.now() - startedMs;
+    this.relevanceTelemetry.retainedTierSwaps += 1;
+    this.relevanceTelemetry.transitionMs += elapsedMs;
+    if (WORLD_RELEVANCE_RANK[desiredBand] < WORLD_RELEVANCE_RANK[previousBand]) {
+      this.relevanceTelemetry.promotionMs += elapsedMs;
+    } else {
+      this.relevanceTelemetry.demotionMs += elapsedMs;
+    }
+    return true;
   }
 
   setRepresentation(representation: "surface" | "semantics" | "metric"): void {
@@ -1561,6 +1686,9 @@ export class ProceduralRoadRenderer {
       trafficDetail: false,
       relevanceBand: "OUTSIDE",
       materializedRelevanceBand: "OUTSIDE",
+      materializedRepresentationTier: "NONE",
+      retainedFullMetric: false,
+      retainedSurface: false,
       lastTierTransitionMs: 0,
       lastTransitionReason: "new-tile",
       pendingRebuildReasons: 0,
@@ -1655,6 +1783,17 @@ export class ProceduralRoadRenderer {
       this.relevanceTelemetry.cheapPrimitiveOwnersByBand[band] = 0;
       this.relevanceTelemetry.visualUnitsByBand[band] = 0;
     }
+    for (const tier of ROAD_REPRESENTATION_TIERS) {
+      this.relevanceTelemetry.batchesByTier[tier] = 0;
+      this.relevanceTelemetry.primitiveOwnersByTier[tier] = 0;
+      this.relevanceTelemetry.visualUnitsByTier[tier] = 0;
+      this.relevanceTelemetry.instancesByTier[tier] = 0;
+      this.relevanceTelemetry.verticesByTier[tier] = 0;
+      this.relevanceTelemetry.estimatedCommandsByTier[tier] = 0;
+    }
+    for (const kind of ROAD_VISUAL_BATCH_KINDS) {
+      this.relevanceTelemetry.ownersByType[kind] = 0;
+    }
     let promotionQueueDepth = 0;
     for (const tile of this.tiles.values()) {
       Cartesian3.subtract(tile.centerECEF, this.visualBandPosition, this.visibilityOffset);
@@ -1692,7 +1831,7 @@ export class ProceduralRoadRenderer {
       const policy = roadVisualPolicyForBand(relevanceBand, this.currentAltitudeMeters);
       const near =
         this.worldRelevanceArm === "relevance"
-          ? policy.tier === "FULL" && roadNearDetailState(distanceToTile, tile.nearDetail)
+          ? policy.tier === "FULL_METRIC" && roadNearDetailState(distanceToTile, tile.nearDetail)
           : roadNearDetailBand.enabled
             ? roadNearDetailState(distanceToTile, tile.nearDetail)
             : true;
@@ -1714,22 +1853,48 @@ export class ProceduralRoadRenderer {
 
       this.relevanceTelemetry.batchesByBand[relevanceBand] += 1;
       const materializedBand = tile.materializedRelevanceBand;
+      const surfaceOwner = Number(!!tile.surface?.show);
+      const nearSurfaceOwner = Number(!!tile.nearSurface?.show);
+      const shoulderOwner = Number(!!tile.shoulders?.show);
+      const markingOwner = Number(!!tile.markings?.show);
+      const bridgeOwner = Number(!!tile.bridges?.show);
+      const glowOwner = Number(!!tile.glow?.show);
+      const cheapOwners = Number(!!tile.cheapCorridor?.show);
+      const lampOwner = Number(!!tile.lights?.show);
+      const trafficOwner = Number(!!tile.traffic?.show);
+      this.relevanceTelemetry.ownersByType["surface-ground"] += surfaceOwner;
+      this.relevanceTelemetry.ownersByType["near-surface-metric"] += nearSurfaceOwner;
+      this.relevanceTelemetry.ownersByType["shoulder-metric"] += shoulderOwner;
+      this.relevanceTelemetry.ownersByType["marking-metric"] += markingOwner;
+      this.relevanceTelemetry.ownersByType["bridge-elevated"] += bridgeOwner;
+      this.relevanceTelemetry.ownersByType["glow-ground"] += glowOwner;
+      this.relevanceTelemetry.ownersByType["corridor-ellipsoid"] += cheapOwners;
+      this.relevanceTelemetry.ownersByType["lamp-billboard"] += lampOwner;
+      this.relevanceTelemetry.ownersByType["traffic-billboard"] += trafficOwner;
       const expensiveOwners =
-        Number(!!tile.surface) +
-        Number(!!tile.shoulders) +
-        Number(!!tile.nearSurface) +
-        Number(!!tile.markings) +
-        Number(!!tile.bridges) +
-        Number(!!tile.semantics) +
-        Number(!!tile.glow) +
-        Number(!!tile.lights) +
-        Number(!!tile.traffic);
-      const cheapOwners = Number(!!tile.cheapCorridor);
+        surfaceOwner +
+        nearSurfaceOwner +
+        shoulderOwner +
+        markingOwner +
+        bridgeOwner +
+        glowOwner +
+        lampOwner +
+        trafficOwner +
+        Number(!!tile.semantics?.show);
       this.relevanceTelemetry.expensivePrimitiveOwnersByBand[materializedBand] += expensiveOwners;
       this.relevanceTelemetry.cheapPrimitiveOwnersByBand[materializedBand] += cheapOwners;
       this.relevanceTelemetry.primitiveOwnersByBand[materializedBand] +=
         expensiveOwners + cheapOwners;
       this.relevanceTelemetry.visualUnitsByBand[materializedBand] += tile.renderedSegments;
+      const materializedTier = tile.materializedRepresentationTier;
+      const owners = expensiveOwners + cheapOwners;
+      this.relevanceTelemetry.batchesByTier[materializedTier] += 1;
+      this.relevanceTelemetry.primitiveOwnersByTier[materializedTier] += owners;
+      this.relevanceTelemetry.visualUnitsByTier[materializedTier] += tile.renderedSegments;
+      this.relevanceTelemetry.instancesByTier[materializedTier] +=
+        tile.renderedSegments + tile.materializedLampFixtures + tile.trafficStreams.length * 2;
+      this.relevanceTelemetry.verticesByTier[materializedTier] += tile.renderedVertices;
+      this.relevanceTelemetry.estimatedCommandsByTier[materializedTier] += owners;
       if (
         this.rebuildQueue.has(tile.key) &&
         WORLD_RELEVANCE_RANK[relevanceBand] < WORLD_RELEVANCE_RANK[materializedBand]
@@ -1827,6 +1992,9 @@ export class ProceduralRoadRenderer {
     const emissionRefresh = this.isolation.glow || this.isolation.lamps || this.isolation.traffic;
     for (const [key, tile] of this.tiles) {
       const ratio = mppDriftRatio(tile.lastMpp, state.groundMetresPerPixel);
+      if (tile.relevanceBand !== tile.materializedRelevanceBand) {
+        this.reuseRetainedRepresentation(tile);
+      }
       const visualBandChanged =
         (surfaceRefresh && tile.nearDetail !== tile.materializedNearDetail) ||
         (this.isolation.traffic && tile.trafficDetail !== tile.materializedTrafficDetail) ||
@@ -2117,8 +2285,25 @@ export class ProceduralRoadRenderer {
     );
     const relevanceDriven = this.worldRelevanceArm === "relevance";
     const previousMaterializedBand = tile.materializedRelevanceBand ?? "CORE";
+    const activeCorridorTier =
+      relevancePolicy.tier === "CORRIDOR" || relevancePolicy.tier === "MAJOR_NETWORK"
+        ? relevancePolicy.tier
+        : undefined;
+    // Corridor owners are retained only when they are the active tier. Eagerly
+    // preparing one beside every CORE owner reduced later transition CPU but
+    // added ~210 MB on the EGLL smoke route. FULL<->SURFACE and same-tier band
+    // changes still reuse their existing static owners without duplicate
+    // geometry; a future governor can explicitly opt into more retention if a
+    // measured memory budget permits it.
+    const retainedCorridorTier = !lightingOnly ? activeCorridorTier : undefined;
+    const retainedCorridorPolicy = retainedCorridorTier
+      ? roadVisualPolicyForBand(
+          retainedCorridorTier === "CORRIDOR" ? "MID_GUARD" : "BACKGROUND",
+          this.currentAltitudeMeters
+        )
+      : undefined;
     const cheapCorridor =
-      relevanceDriven && relevancePolicy.tier === "CORRIDOR" ? new PolylineCollection() : undefined;
+      relevanceDriven && retainedCorridorPolicy ? new PolylineCollection() : undefined;
     const cheapCorridorNightStrength =
       (this.forceNightVisibility ? 1 : (this.state?.nightFactor ?? 0)) *
       ((this.state?.majorRoadGlowWeight ?? 0) + (this.state?.localRoadGlowWeight ?? 0));
@@ -2192,15 +2377,14 @@ export class ProceduralRoadRenderer {
           continue;
         const flags = activeRoadFlags(segment);
         if (flags.has("tunnel") || flags.has("indoor")) continue;
-        if (relevanceDriven && !roadSegmentVisibleInPolicy(segment, relevancePolicy)) {
-          continue;
-        }
+        const activePolicyVisible =
+          !relevanceDriven || roadSegmentVisibleInPolicy(segment, relevancePolicy);
+        const retainedCorridorVisible =
+          !!retainedCorridorPolicy && roadSegmentVisibleInPolicy(segment, retainedCorridorPolicy);
+        if (!activePolicyVisible && !retainedCorridorVisible) continue;
         const classTelemetry = this.attributionEnabled
           ? tile.classCounts[roadAttributionClass(segment.roadClass)]
           : undefined;
-        if (classTelemetry) classTelemetry.renderedSegments += 1;
-        visible.add(segment.id);
-        renderedVertices += segment.geometry.length;
         const ribbonTriangles = Math.max(0, segment.geometry.length - 1) * 2;
         // Local light interaction: at very low altitude the carriageway is not
         // dark ground with lamps floating over it — it is a surface *lit by*
@@ -2218,7 +2402,7 @@ export class ProceduralRoadRenderer {
           roadSurfaceAt(segment),
           spill
         );
-        if (cheapCorridor) {
+        if (cheapCorridor && retainedCorridorVisible) {
           const isBridge = flags.has("bridge");
           const level = segment.levelRules?.[0]?.value ?? 1;
           const height = isBridge ? Math.max(1, level) * 3.5 : 0;
@@ -2228,12 +2412,20 @@ export class ProceduralRoadRenderer {
             material: Material.fromType(Material.ColorType, { color: cheapCorridorColor })
           });
           cheapCorridorSegments += 1;
-          farSurfaceSegments += 1;
-          if (isBridge) bridgeSegments += 1;
-          if (classTelemetry) {
-            classTelemetry.surfaceSegments += 1;
-            if (cheapCorridorNightStrength > 0.04) classTelemetry.glowSegments += 1;
+          if (activeCorridorTier) {
+            farSurfaceSegments += 1;
+            if (isBridge) bridgeSegments += 1;
+            if (classTelemetry) {
+              classTelemetry.surfaceSegments += 1;
+              if (cheapCorridorNightStrength > 0.04) classTelemetry.glowSegments += 1;
+            }
           }
+        }
+        if (!activePolicyVisible) continue;
+        if (classTelemetry) classTelemetry.renderedSegments += 1;
+        visible.add(segment.id);
+        renderedVertices += segment.geometry.length;
+        if (activeCorridorTier) {
           renderedTriangles += ribbonTriangles;
           continue;
         }
@@ -2304,7 +2496,7 @@ export class ProceduralRoadRenderer {
                     ? 1
                     : this.state.majorRoadGlowWeight + this.state.localRoadGlowWeight) *
                   (0.58 + this.state.atmosphericScatter * 0.14) *
-                  (relevanceDriven && relevancePolicy.tier === "CONTINUITY" ? 0.7 : 1)
+                  (relevanceDriven && relevancePolicy.tier === "SURFACE" ? 0.7 : 1)
               );
               glowColors.set(profile.family, glowColor);
             }
@@ -2572,6 +2764,8 @@ export class ProceduralRoadRenderer {
     } else destroyPrimitive(bridges);
     if (cheapCorridor && cheapCorridor.length > 0 && !lightingOnly) {
       tile.cheapCorridor = cheapCorridor;
+      tile.cheapCorridorTier = retainedCorridorTier;
+      cheapCorridor.show = !!activeCorridorTier && (this.roadsVisible || this.glowVisible);
       this.viewer.scene.primitives.add(cheapCorridor);
     } else destroyPrimitive(cheapCorridor);
     const primitiveAdmissionMs = this.attributionNow() - primitiveAdmissionStartedMs;
@@ -2784,7 +2978,12 @@ export class ProceduralRoadRenderer {
     if (!lightingOnly) {
       tile.materializedNearDetail = tile.nearDetail;
       tile.materializedRelevanceBand = desiredRelevanceBand;
+      tile.materializedRepresentationTier = relevancePolicy.tier;
+      tile.retainedFullMetric = relevancePolicy.tier === "FULL_METRIC";
+      tile.retainedSurface =
+        relevancePolicy.tier === "FULL_METRIC" || relevancePolicy.tier === "SURFACE";
       tile.geometryBuilt = true;
+      this.relevanceTelemetry.rebuildsByTier[relevancePolicy.tier] += 1;
     }
     tile.materializedTrafficDetail = tile.trafficDetail;
     this.setVisibility(
