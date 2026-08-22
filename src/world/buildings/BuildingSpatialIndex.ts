@@ -291,6 +291,29 @@ export class BuildingSpatialIndex {
     return this.locality.get(cell) ?? [];
   }
 
+  /** Population of one coarse cell without materializing its contents. */
+  localityBucketSize(cell: string): number {
+    return this.locality.get(cell)?.size ?? 0;
+  }
+
+  /**
+   * True when no authoritative building occupies more than one coarse cell.
+   *
+   * The interior-cell aggregation counts bucket cardinalities directly, which
+   * is only equivalent to the de-duplicated object query if this holds.
+   * DEV/test assertion, not a production path.
+   */
+  eachBuildingInExactlyOneLocalityCell(): boolean {
+    const seen = new Set<SemanticBuilding>();
+    for (const bucket of this.locality.values()) {
+      for (const building of bucket) {
+        if (seen.has(building)) return false;
+        seen.add(building);
+      }
+    }
+    return true;
+  }
+
   obstacleBucket(cell: string): Iterable<SemanticBuilding> | undefined {
     return this.obstacles.get(cell);
   }

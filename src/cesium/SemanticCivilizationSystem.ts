@@ -28,6 +28,7 @@ import {
   BuildingSpatialIndex,
   readBuildingIndexArmFromStorage
 } from "../world/buildings/BuildingSpatialIndex";
+import { localCountArm, readLocalCountArmFromStorage } from "../world/buildings/LocalCountArm";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
@@ -570,7 +571,11 @@ export class SemanticCivilizationSystem {
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
   private generatedRefreshQueue: string[] = [];
   private generatedRefreshDirty = false;
-  private readonly buildingIndexArmInit = (readBuildingIndexArmFromStorage(), true);
+  private readonly buildingIndexArmInit = (
+    readBuildingIndexArmFromStorage(),
+    readLocalCountArmFromStorage(),
+    true
+  );
   private readonly buildingIndex = new BuildingSpatialIndex();
   /**
    * Obstacle-query index for generated-building placement.
@@ -598,6 +603,15 @@ export class SemanticCivilizationSystem {
     indexBinsTouchedAdd: 0,
     indexBinsTouchedRemove: 0,
     indexMaintenanceMs: 0,
+    localCountQueries: 0,
+    localCountCellsVisited: 0,
+    localCountInteriorCells: 0,
+    localCountBoundaryCells: 0,
+    localCountInteriorBuildingsAggregated: 0,
+    localCountBoundaryBuildingsInspected: 0,
+    localCountMatches: 0,
+    localCountMs: 0,
+    localCountMismatches: 0,
     roadQueueBuildMs: 0,
     roadQueueBuilds: 0,
     roadFeaturesQueued: 0,
@@ -1726,7 +1740,18 @@ export class SemanticCivilizationSystem {
     const localLookupStartedAt = performance.now();
     // Broad population signal only. The geometric obstacle set is now resolved
     // per candidate instead of handing this whole array to the generator.
-    const localRealCount = this.localBuildingsForBounds(bounds).length;
+    // Only the count is consumed, so the aggregate query replaces materializing
+    // and de-duplicating up to ~200k identities per road tile.
+    const localRealCount = localCountArm.useLegacyQuery
+      ? this.localBuildingsForBounds(bounds).length
+      : this.countBuildingsForBounds(bounds);
+    if (localCountArm.verify) {
+      const reference = this.localBuildingsForBounds(bounds).length;
+      const candidate = localCountArm.useLegacyQuery
+        ? this.countBuildingsForBounds(bounds)
+        : localRealCount;
+      if (reference !== candidate) this.generatedProfile.localCountMismatches += 1;
+    }
     this.generatedProfile.localLookupMs += performance.now() - localLookupStartedAt;
     this.generatedProfile.localRealMatched += localRealCount;
     const totalReal = this.buildings.graph.buildingCount;
@@ -1831,6 +1856,79 @@ export class SemanticCivilizationSystem {
     // maintenance is reported by the indexBuildings{Added,Removed} counters.
     this.generatedProfile.indexBuildingsScanned = stats.fullRebuildBuildingsScanned;
     this.generatedProfile.indexRebuilds = stats.fullRebuilds;
+  }
+
+  /**
+   * Exact count of buildings the coarse population query would return.
+   *
+   * Identical result to `localBuildingsForBounds(bounds).length`, without
+   * building the matched array. A coarse cell holds a building because its
+   * first footprint vertex falls in that cell, so when the cell's whole extent
+   * lies inside the query bounds that vertex does too - and it is one of the
+   * vertices `buildingIntersectsBounds` tests. Every building in a fully
+   * interior cell therefore matches, and the cell contributes its cardinality
+   * without any per-building work. Cells straddling the boundary keep the exact
+   * predicate.
+   *
+   * The +/-1 guard cells and the inclusive bounds comparisons are reproduced
+   * unchanged; this replaces traversal with aggregation and nothing else.
+   */
+  private countBuildingsForBounds(
+    bounds: NonNullable<ReturnType<typeof roadTileBounds>>
+  ): number {
+    const startedAt = performance.now();
+    // Classify a cell as interior only when it is unambiguously interior: a
+    // borderline call falls through to the exact predicate, which is always
+    // correct, so the guard can only cost speed and never correctness.
+    const EPSILON = 1e-9;
+    let total = 0;
+    let cellsVisited = 0;
+    let interiorCells = 0;
+    let boundaryCells = 0;
+    let interiorAggregated = 0;
+    let boundaryInspected = 0;
+    const maxX = Math.floor(bounds.maxLongitude * 100) + 1;
+    const maxY = Math.floor(bounds.maxLatitude * 100) + 1;
+    for (let x = Math.floor(bounds.minLongitude * 100) - 1; x <= maxX; x += 1) {
+      const cellMinLongitude = x / 100;
+      const cellMaxLongitude = (x + 1) / 100;
+      const longitudeInterior =
+        cellMinLongitude - EPSILON >= bounds.minLongitude &&
+        cellMaxLongitude + EPSILON <= bounds.maxLongitude;
+      for (let y = Math.floor(bounds.minLatitude * 100) - 1; y <= maxY; y += 1) {
+        const cell = `${x}:${y}`;
+        const size = this.buildingIndex.localityBucketSize(cell);
+        if (size === 0) continue;
+        cellsVisited += 1;
+        const cellMinLatitude = y / 100;
+        const cellMaxLatitude = (y + 1) / 100;
+        const interior =
+          longitudeInterior &&
+          cellMinLatitude - EPSILON >= bounds.minLatitude &&
+          cellMaxLatitude + EPSILON <= bounds.maxLatitude;
+        if (interior) {
+          interiorCells += 1;
+          interiorAggregated += size;
+          total += size;
+          continue;
+        }
+        boundaryCells += 1;
+        for (const building of this.buildingIndex.localityBucket(cell)) {
+          boundaryInspected += 1;
+          if (buildingIntersectsBounds(building, bounds)) total += 1;
+        }
+      }
+    }
+    const profile = this.generatedProfile;
+    profile.localCountQueries += 1;
+    profile.localCountCellsVisited += cellsVisited;
+    profile.localCountInteriorCells += interiorCells;
+    profile.localCountBoundaryCells += boundaryCells;
+    profile.localCountInteriorBuildingsAggregated += interiorAggregated;
+    profile.localCountBoundaryBuildingsInspected += boundaryInspected;
+    profile.localCountMatches += total;
+    profile.localCountMs += performance.now() - startedAt;
+    return total;
   }
 
   private localBuildingsForBounds(
