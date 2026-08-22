@@ -149,6 +149,7 @@ export const buildingActivationProfile = {
   accountingMs: 0,
   callbackMs: 0,
   admissionJobs: 0,
+  lazyBlueprintBuilds: 0,
   centroidMs: 0,
   characterSampleMs: 0,
   blueprintBuildMs: 0
@@ -198,7 +199,7 @@ export class BuildingGraph {
     const afterTransform = performance.now();
     this.tiles.set(key, accepted);
     let replacements = 0;
-    let vertices = 0;
+    const vertices = 0;
     // Pass 1: authoritative map mutation and delta construction only.
     for (const building of accepted) {
       // `set` replaces any existing object under this id. The index must see
@@ -214,19 +215,14 @@ export class BuildingGraph {
       mutation.ops.push({ kind: "add", building });
     }
     const afterMapMutation = performance.now();
-    // Production control flow: interleaved, as before the attribution pass.
-    for (const building of accepted) {
-      const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
-      const longitude =
-        points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
-      const latitude =
-        points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
-      this.blueprints.set(
-        building.id,
-        buildingBlueprint(building, this.regionalCharacter?.sampleAt(latitude, longitude))
-      );
-      vertices += points.length;
-    }
+    // Blueprints are no longer built here. Activation constructed one per
+    // accepted building - ~700,000 per 20 s dense-London capture, ~87% of
+    // synchronous graph activation - and nothing consumed the result:
+    // blueprintFor() and blueprintValues() had no callers, and the only
+    // observable use was a count identical to buildingCount by construction.
+    // They are built on demand instead, so a future consumer pays for exactly
+    // what it asks for. The per-building centroid walk and the regional
+    // character sample existed solely to feed this and are gone with it.
     const blueprintMs = performance.now() - afterMapMutation;
     const finished = performance.now();
     profile.activations += 1;
@@ -305,16 +301,62 @@ export class BuildingGraph {
   get partCount(): number {
     return this.parts.size;
   }
+  /**
+   * Buildings that have a blueprint available.
+   *
+   * Reports the authoritative population rather than the memo size: every
+   * resident building can produce a blueprint on request, and this is the value
+   * the counter always carried, since the two maps were written and deleted
+   * under identical keys.
+   */
   get blueprintCount(): number {
+    return this.buildings.size;
+  }
+
+  /** Blueprints actually materialized so far, for diagnostics. */
+  get materializedBlueprintCount(): number {
     return this.blueprints.size;
   }
   values(): readonly SemanticBuilding[] {
     return [...this.buildings.values()];
   }
+  /**
+   * Blueprints for every resident building.
+   *
+   * Materializes any not yet built, so this is O(resident buildings) on first
+   * call and should not be used on a frame path. Retained because it describes
+   * the whole authoritative population; callers wanting one building should use
+   * blueprintFor().
+   */
   blueprintValues(): readonly BuildingBlueprint[] {
+    for (const id of this.buildings.keys()) this.blueprintFor(id);
     return [...this.blueprints.values()];
   }
+
+  /**
+   * Blueprint for one building, built on first request and memoised.
+   *
+   * Everything needed is already owned here - the authoritative building and
+   * the regional character field - so laziness costs no extra coupling. The
+   * memo is dropped with the building in deactivateTile(), which keeps the
+   * lifetime exactly as it was.
+   */
   blueprintFor(buildingId: string): BuildingBlueprint | undefined {
-    return this.blueprints.get(buildingId);
+    const memoised = this.blueprints.get(buildingId);
+    if (memoised) return memoised;
+    const building = this.buildings.get(buildingId);
+    if (!building) return undefined;
+    const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
+    const longitude =
+      points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
+    const latitude =
+      points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
+    const blueprint = buildingBlueprint(
+      building,
+      this.regionalCharacter?.sampleAt(latitude, longitude)
+    );
+    this.blueprints.set(buildingId, blueprint);
+    buildingActivationProfile.lazyBlueprintBuilds += 1;
+    return blueprint;
   }
 }
