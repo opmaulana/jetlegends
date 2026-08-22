@@ -64,8 +64,10 @@ describe("road render batching", () => {
 
     const wr1 = splitRoadRenderTiles(tile, "wr1");
     const batched = splitRoadRenderTiles(tile, "batched");
+    const persistent = splitRoadRenderTiles(tile, "persistent");
     expect(wr1).toHaveLength(3);
     expect(batched).toHaveLength(2);
+    expect(persistent).toEqual(batched);
     expect(batched.flatMap((batch) => batch.segments.map((road) => road.id))).toEqual(
       segments.map((road) => road.id)
     );

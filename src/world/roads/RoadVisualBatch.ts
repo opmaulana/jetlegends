@@ -1,4 +1,4 @@
-export type RoadBatchingArm = "wr1" | "batched";
+export type RoadBatchingArm = "wr1" | "batched" | "persistent";
 
 export type RoadRepresentationTier =
   | "FULL_METRIC"
@@ -36,7 +36,10 @@ export const ROAD_RENDER_BATCH_LIMITS: Readonly<Record<RoadBatchingArm, RoadRend
   // one owner but made immutable-primitive teardown 17x more expensive. The
   // 2,048/16k boundary retains local replacement safety while roughly halving
   // spatial owner fragmentation.
-  batched: { maxSegments: 2_048, maxVertices: 16_000 }
+  batched: { maxSegments: 2_048, maxVertices: 16_000 },
+  // C changes ownership lifetime only. Keeping B and C on the same payload
+  // boundary makes their runtime comparison causal.
+  persistent: { maxSegments: 2_048, maxVertices: 16_000 }
 };
 
 export type RoadVisualBatchKind =
@@ -113,9 +116,11 @@ export function readRoadBatchingArm(): RoadBatchingArm {
         : new URLSearchParams(window.location.search).get("roadBatchingArm");
     if (query === "A" || query === "wr1") return "wr1";
     if (query === "B" || query === "batched") return "batched";
+    if (query === "C" || query === "persistent") return "persistent";
     const stored = globalThis.localStorage?.getItem("jla.roadBatchingArm");
     if (stored === "A" || stored === "wr1") return "wr1";
     if (stored === "B" || stored === "batched") return "batched";
+    if (stored === "C" || stored === "persistent") return "persistent";
   } catch {
     // Storage is absent in tests and workers; retain the accepted WR1 default.
   }

@@ -8,3 +8,4 @@ export * from "./RoadGraphStreamer";
 export * from "./ProceduralRoadRenderer";
 export * from "./RoadRelevancePolicy";
 export * from "./RoadVisualBatch";
+export * from "./RoadRepresentationLifecycle";
