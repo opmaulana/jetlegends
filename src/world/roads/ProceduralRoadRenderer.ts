@@ -60,6 +60,13 @@ import {
   type RoadLampFixtureMetadata
 } from "./RoadLampLod";
 import {
+  distanceToTileMeters,
+  roadNearDetailState,
+  roadTrafficDetailState,
+  roadNearDetailBand,
+  readRoadArmFromStorage
+} from "./RoadVisualBand";
+import {
   createRoadTrafficStreams,
   RoadTrafficSystem,
   type RoadTrafficStream
@@ -99,6 +106,33 @@ export {
 } from "./RoadLampLod";
 
 /** Tile centroid in ECEF. Cheap average of segment vertices; computed once. */
+/** Worst-case distance from a tile's centroid to any of its vertices. */
+export function roadTileRadiusMeters(tile: RoadGraphTile): number {
+  let latitude = 0;
+  let longitude = 0;
+  let count = 0;
+  for (const segment of tile.segments) {
+    for (const point of segment.geometry) {
+      latitude += point.latitude;
+      longitude += point.longitude;
+      count += 1;
+    }
+  }
+  if (count === 0) return 0;
+  const centreLatitude = latitude / count;
+  const centreLongitude = longitude / count;
+  const cosLatitude = Math.cos((centreLatitude * Math.PI) / 180);
+  let radius = 0;
+  for (const segment of tile.segments) {
+    for (const point of segment.geometry) {
+      const dy = (point.latitude - centreLatitude) * 110_540;
+      const dx = (point.longitude - centreLongitude) * 111_320 * cosLatitude;
+      radius = Math.max(radius, Math.hypot(dx, dy));
+    }
+  }
+  return radius;
+}
+
 export function roadTileCenterECEF(tile: RoadGraphTile): Cartesian3 {
   let latitude = 0;
   let longitude = 0;
@@ -166,6 +200,19 @@ interface RenderedRoadTile {
   glowAnchors: Cartesian3[];
   /** Tile centroid in ECEF, for lamp-horizon distance. Computed once. */
   centerECEF: Cartesian3;
+  /** Visual-representation bands; see RoadVisualBand. */
+  tileRadiusMeters: number;
+  nearDetail: boolean;
+  trafficDetail: boolean;
+  /** Reasons accumulated since this tile was last rebuilt. */
+  pendingRebuildReasons: number;
+  /** How many times this tile has been rebuilt, for repeat-rate analysis. */
+  rebuildCount: number;
+  /** True once a full geometry build has completed for this tile. */
+  geometryBuilt: boolean;
+  /** What the current geometry was actually built for. */
+  materializedNearDetail: boolean;
+  materializedTrafficDetail: boolean;
   /** Fixture density this tile currently materialises, 0 = none. */
   lampDensity: number;
   /** Quantised `lampDensity`, so small drift never rebuilds. */
@@ -778,6 +825,138 @@ function roadLightSprite(): HTMLCanvasElement {
  * corridor still carries *moving* light, it is just not resolved into
  * individual vehicles. Descent resolves them rather than introducing them.
  */
+/**
+ * Fixed reporting bands for traffic population. Deliberately independent of the
+ * admission radii: if the ruler moved with the policy, a reduction could not be
+ * told apart from a re-labelling.
+ */
+/**
+ * Why a tile was admitted to the rebuild queue. A bitmask because several
+ * triggers routinely fire on the same frame, and knowing that a rebuild was
+ * caused by *both* an MPP step and a night-band step is what distinguishes
+ * "many independent causes" from "one cause we could stabilise".
+ */
+export const REBUILD_REASON = {
+  NEW_TILE: 1,
+  MPP_RATIO: 2,
+  NIGHT_BAND: 4,
+  LAMP_BAND: 8,
+  EMISSION_BAND: 16,
+  QUALITY_CHANGE: 32,
+  BUDGET_BAND: 64,
+  ROAD_VISUAL_BAND: 128
+} as const;
+
+export const REBUILD_REASON_NAMES = Object.keys(REBUILD_REASON) as (keyof typeof REBUILD_REASON)[];
+
+const TRAFFIC_DISTANCE_BANDS = [
+  { label: "0-4km", maxMeters: 4_000 },
+  { label: "4-6km", maxMeters: 6_000 },
+  { label: "6-8km", maxMeters: 8_000 },
+  { label: "8km+", maxMeters: Number.POSITIVE_INFINITY }
+] as const;
+
+function trafficBandIndex(distanceMeters: number): number {
+  for (let index = 0; index < TRAFFIC_DISTANCE_BANDS.length; index += 1) {
+    if (distanceMeters < TRAFFIC_DISTANCE_BANDS[index].maxMeters) return index;
+  }
+  return TRAFFIC_DISTANCE_BANDS.length - 1;
+}
+
+/** Geometry is rebuilt once apparent scale drifts past this ratio. */
+export const MPP_REBUILD_RATIO = 1.55;
+
+/**
+ * Apparent-scale drift between the MPP geometry was built at and the current
+ * MPP. Exported so the marker discipline is testable: a lighting refresh must
+ * not adopt the current MPP, or this ratio is reset and never fires.
+ */
+export function mppDriftRatio(lastMpp: number, currentMpp: number): number {
+  return Math.max(lastMpp, currentMpp) / Math.max(0.1, Math.min(lastMpp, currentMpp));
+}
+
+/** Lighting reasons that cannot alter road topology or LOD. */
+export const LIGHTING_ONLY_REASONS =
+  REBUILD_REASON.NIGHT_BAND | REBUILD_REASON.LAMP_BAND | REBUILD_REASON.EMISSION_BAND;
+
+/**
+ * Whether a queued tile may take the lighting-only path.
+ *
+ * Legal iff a valid geometry core already exists AND every active reason is a
+ * lighting reason. A mixed mask always takes the full path — there is no
+ * partial shortcut. Bridges force the full path because their colour lives in a
+ * PolylineCollection material with no per-instance attribute to update.
+ */
+export const lightingSplitEnabled = { enabled: true };
+
+/**
+ * Stage 1C is the production default and cannot be disabled outside DEV.
+ *
+ * The switch exists so a future performance pass can re-run the counterbalanced
+ * A/B that certified this change; letting a build ship where a stray
+ * localStorage key restores the monolithic rebuild would turn a benchmark
+ * control into user-facing policy.
+ */
+export function readLightingSplitFromStorage(): void {
+  if (!import.meta.env.DEV) {
+    lightingSplitEnabled.enabled = true;
+    return;
+  }
+  try {
+    const flag = globalThis.localStorage?.getItem("jla.lightingSplit");
+    if (flag === "off") lightingSplitEnabled.enabled = false;
+    else if (flag === "on") lightingSplitEnabled.enabled = true;
+  } catch {
+    // Storage is unavailable in tests and workers; the default stands.
+  }
+}
+
+export function selectRebuildMode(
+  reasons: number,
+  geometryBuilt: boolean,
+  hasBridgeSegments: boolean
+): "full" | "lighting" {
+  // Arm switch for the counterbalanced A/B only. Disabling it reproduces the
+  // Stage 1 monolithic rebuild exactly: every queued tile takes the full path.
+  if (!lightingSplitEnabled.enabled) return "full";
+  if (!geometryBuilt) return "full";
+  if (hasBridgeSegments) return "full";
+  if (reasons === 0) return "full";
+  if ((reasons & ~LIGHTING_ONLY_REASONS) !== 0) return "full";
+  return "lighting";
+}
+
+/**
+ * Baked pavement colour, including the night light-spill term.
+ *
+ * Shared verbatim by the full build and the in-place refresh so the two cannot
+ * drift: a refresh reproduces the exact RGBA a rebuild would have produced.
+ */
+export function pavementColour(
+  representation: "surface" | "semantics" | "metric",
+  isConstruction: boolean,
+  surface: RoadSurface,
+  spill: number
+): Color {
+  return (
+    representation === "metric"
+      ? Color.fromCssColorString("#00d9ff")
+      : isConstruction
+        ? Color.fromCssColorString("#8b6d39")
+        : SURFACE_COLORS[surface]
+  )
+    .brighten(spill, new Color())
+    .withAlpha(representation === "surface" ? 0.82 : 0.96);
+}
+
+/** Night light spill baked into pavement colour. */
+export function pavementSpill(
+  nightFactor: number,
+  localLightInteractionWeight: number
+): number {
+  return nightFactor * localLightInteractionWeight * 0.3;
+}
+
 export function headlightAlpha(nightFactor: number, trafficWeight: number): number {
   return (nightFactor > 0.2 ? 0.9 : 0.22) * (0.28 + 0.72 * Math.min(1, Math.max(0, trafficWeight)));
 }
@@ -832,10 +1011,90 @@ export class ProceduralRoadRenderer {
   private lampPrewarmMeters = 0;
   private readonly lastLampPlanPosition = new Cartesian3();
   private readonly lampPlanPosition = new Cartesian3();
+  private readonly visualBandPosition = new Cartesian3();
+  /** Band transition accounting, to detect a rebuild storm early. */
+  readonly visualBandStats = {
+    nearDetailAdmissions: 0,
+    nearDetailRemovals: 0,
+    trafficAdmissions: 0,
+    trafficRemovals: 0,
+    bandTransitions: 0
+  };
+  /**
+   * Per-distance-band traffic population, refreshed each frame in the band
+   * sweep. Bands are fixed at 0-4 / 4-6 / 6-8 / 8+ km so an A/B across
+   * different admission radii is still compared on the same ruler.
+   *
+   * `activeStreams` and `billboards` are non-zero only where a tile is
+   * materialized; `segments` is the road population carrying semantic traffic
+   * authority whether or not vehicles are drawn, which is what shows the
+   * network itself was not reduced.
+   */
+  readonly trafficBandPopulation = TRAFFIC_DISTANCE_BANDS.map((band) => ({
+    label: band.label,
+    tiles: 0,
+    segments: 0,
+    activeStreams: 0,
+    billboards: 0
+  }));
+  /**
+   * Structural work performed inside rebuild(). Monotonic; the benchmark reads
+   * it as a delta across the timed window rather than as a session total, so
+   * warmups, probes and earlier cells cannot contaminate a capture.
+   */
+  readonly rebuildWork = {
+    connectorTopologyMs: 0,
+    junctionGeometryMs: 0,
+    topologySegmentsScanned: 0,
+    geometrySegmentsScanned: 0,
+    connectorsVisited: 0
+  };
+  /**
+   * One entry per completed rebuild: when it happened, how long it took, which
+   * tile, and why it was queued. Capture-local distributions (P50/P95/P99, per
+   * tile repeat counts, reason histograms) are all derived from this by
+   * filtering on the timestamp window, so no reset handshake is needed.
+   */
+  readonly rebuildLog: {
+    t: number;
+    ms: number;
+    key: string;
+    reasons: number;
+    geometryMs: number;
+    repeat: number;
+    lighting: number;
+  }[] = [];
+  /**
+   * Periodic snapshot of every cumulative road counter, sampled from update()
+   * itself rather than from an external poller.
+   *
+   * A browser-side interval cannot win the race: the benchmark reloads the page
+   * and the timed capture begins ~16 s later, which is inside the round-trip
+   * latency of installing a poller from outside. Sampling here means the ring
+   * always spans the whole capture, so a window can be reconstructed after the
+   * fact by timestamp and the deltas are genuinely capture-local.
+   */
+  readonly telemetryRing: Record<string, number>[] = [];
+  private lastRingSampleMs = 0;
+  readonly rebuildReasonTriggers = REBUILD_REASON_NAMES.map(() => 0);
+  rebuildQueueAdmissions = 0;
+  readonly lightingRefreshStats = {
+    geometryBuildCount: 0,
+    lightingRefreshCount: 0,
+    geometryBuildMs: 0,
+    lightingRefreshMs: 0,
+    lightingEventsAvoidedGeometryRebuild: 0,
+    geometryObjectsReused: 0,
+    colourRefreshFailures: 0,
+    lightingRefreshAttempts: 0,
+    lightingRefreshFailures: 0,
+    geometryBuildFailures: 0
+  };
   private readonly rebuildQueue = new Set<string>();
   private state?: NightLightingState;
   private budget?: CivilizationRenderBudget;
   private settlementIntensity = 0;
+  private readonly armInitialised = (readRoadArmFromStorage(), readLightingSplitFromStorage(), true);
   private readonly trafficSystem = new RoadTrafficSystem();
   private lastTrafficUpdateMs = performance.now();
   private lastTrafficVisualUpdateMs = 0;
@@ -1039,40 +1298,102 @@ export class ProceduralRoadRenderer {
     }
   }
 
-  private removeTileRepresentations(tile: RenderedRoadTile): void {
+  /**
+   * Tear down tile representations.
+   *
+   * `scope: "lighting"` keeps the geometry core — pavement, shoulders,
+   * markings, junction pavement and bridges — because a night, emission or
+   * lamp band change cannot alter road topology or LOD. Only the lighting
+   * representations are released. Measurement: lighting-only repeats
+   * reconstructed 1,783 ms of identical geometry per 20 s capture, 57% of all
+   * road geometry work, at 53.9 ms per rebuild against 8.3 ms for a genuine
+   * first materialization.
+   */
+  /**
+   * Update a segment's baked pavement colour without touching its vertices.
+   *
+   * Pavement colour carries a night-light spill term, so a night or emission
+   * change genuinely alters it — freezing it would leave pavement at stale
+   * brightness. Cesium exposes per-instance attributes by id after a primitive
+   * is ready, which lets the colour change while the geometry is reused.
+   * Primitives still preparing asynchronously throw on lookup, so failures are
+   * swallowed: the tile is redrawn with correct colour when it next builds.
+   */
+  private refreshSegmentPavementColour(
+    tile: RenderedRoadTile,
+    segment: RoadSegment,
+    colour: Color
+  ): void {
+    const value = ColorGeometryInstanceAttribute.toValue(colour);
+    // Only the two pavement primitives bake the night spill term and key their
+    // instances by the bare segment id. Shoulders (#696967) and markings
+    // (yellow/white) are fixed colours under `:shoulder` / `:centerline` ids, so
+    // they neither need refreshing nor would match this lookup.
+    for (const primitive of [tile.nearSurface, tile.surface]) {
+      if (!primitive || !primitive.ready) continue;
+      try {
+        const attributes = primitive.getGeometryInstanceAttributes(segment.id);
+        if (attributes?.color) {
+          attributes.color = value;
+          this.lightingRefreshStats.geometryObjectsReused += 1;
+        }
+      } catch {
+        // Never silent: a swallowed failure here would leave pavement frozen at
+        // stale brightness, which is the exact defect this path must avoid.
+        this.lightingRefreshStats.colourRefreshFailures += 1;
+      }
+    }
+  }
+
+  private removeTileRepresentations(
+    tile: RenderedRoadTile,
+    scope: "all" | "lighting" = "all"
+  ): void {
     this.recordRepresentations(tile, "removed");
-    if (tile.surface) this.viewer.scene.groundPrimitives.remove(tile.surface);
-    if (tile.shoulders) this.viewer.scene.primitives.remove(tile.shoulders);
-    if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
-    if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
-    if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
+    const geometryCore = scope === "all";
+    if (geometryCore) {
+      if (tile.surface) this.viewer.scene.groundPrimitives.remove(tile.surface);
+      if (tile.shoulders) this.viewer.scene.primitives.remove(tile.shoulders);
+      if (tile.nearSurface) this.viewer.scene.primitives.remove(tile.nearSurface);
+      if (tile.markings) this.viewer.scene.primitives.remove(tile.markings);
+      if (tile.bridges) this.viewer.scene.primitives.remove(tile.bridges);
+    }
     if (tile.lights) {
       this.viewer.scene.primitives.remove(tile.lights);
       this.destroyedLampCollections += 1;
     }
     if (tile.glow) this.viewer.scene.groundPrimitives.remove(tile.glow);
     if (tile.traffic) this.viewer.scene.primitives.remove(tile.traffic);
-    if (tile.semantics) this.viewer.scene.groundPrimitives.remove(tile.semantics);
-    tile.surface = undefined;
-    tile.shoulders = undefined;
-    tile.nearSurface = undefined;
-    tile.markings = undefined;
-    tile.bridges = undefined;
+    if (geometryCore && tile.semantics) {
+      this.viewer.scene.groundPrimitives.remove(tile.semantics);
+    }
+    if (geometryCore) {
+      tile.surface = undefined;
+      tile.shoulders = undefined;
+      tile.nearSurface = undefined;
+      tile.markings = undefined;
+      tile.bridges = undefined;
+      tile.semantics = undefined;
+      tile.farSurfaceSegments = 0;
+      tile.nearSurfaceSegments = 0;
+      tile.shoulderSegments = 0;
+      tile.markingSegments = 0;
+      tile.bridgeSegments = 0;
+    }
     tile.lights = undefined;
     tile.glow = undefined;
     tile.traffic = undefined;
-    tile.semantics = undefined;
     tile.trafficStreams = [];
     tile.materializedLampFixtures = 0;
     tile.materializedConnectorLamps = 0;
-    tile.farSurfaceSegments = 0;
-    tile.nearSurfaceSegments = 0;
-    tile.shoulderSegments = 0;
-    tile.markingSegments = 0;
-    tile.bridgeSegments = 0;
-    tile.semanticSegments = 0;
-    tile.connectorJunctions = 0;
-    tile.connectorJunctionTriangles = 0;
+    // Geometry-owned: junction pavement and semantic lines survive a lighting
+    // refresh, so zeroing them here would leave them zero permanently — the
+    // end-of-rebuild restore is itself guarded to the full path.
+    if (geometryCore) {
+      tile.semanticSegments = 0;
+      tile.connectorJunctions = 0;
+      tile.connectorJunctionTriangles = 0;
+    }
     tile.glowSegments = 0;
     tile.glowVertices = 0;
     tile.glowAnchors = [];
@@ -1147,6 +1468,16 @@ export class ProceduralRoadRenderer {
       glowAnchors: [],
       trafficStreams: [],
       centerECEF: roadTileCenterECEF(tile),
+      tileRadiusMeters: roadTileRadiusMeters(tile),
+      // A newly admitted tile starts outside both bands and is promoted by the
+      // first band evaluation, so it never materializes far detail on arrival.
+      nearDetail: false,
+      trafficDetail: false,
+    pendingRebuildReasons: 0,
+    rebuildCount: 0,
+    geometryBuilt: false,
+      materializedNearDetail: false,
+      materializedTrafficDetail: false,
       lampDensity: 0,
       lastLampDensityBand: -1,
       lampBandIndex: -1,
@@ -1256,25 +1587,95 @@ export class ProceduralRoadRenderer {
       nowMs
     );
     const lampBand = this.forceNightVisibility ? 0 : this.lastLampAltitudeBand;
+    // Evaluate visual bands before the rebuild sweep so a tile that just
+    // crossed a boundary is queued in the same frame, matching how lamp
+    // horizon admission is decided ahead of its own rebuild trigger.
+    const bandEllipsoid = this.viewer.scene.globe.ellipsoid;
+    const bandCartographic = Cartographic.fromCartesian(
+      this.viewer.camera.positionWC,
+      bandEllipsoid
+    );
+    Cartesian3.fromRadians(
+      bandCartographic.longitude,
+      bandCartographic.latitude,
+      0,
+      bandEllipsoid,
+      this.visualBandPosition
+    );
+    for (const bucket of this.trafficBandPopulation) {
+      bucket.tiles = 0;
+      bucket.segments = 0;
+      bucket.activeStreams = 0;
+      bucket.billboards = 0;
+    }
+    for (const tile of this.tiles.values()) {
+      Cartesian3.subtract(tile.centerECEF, this.visualBandPosition, this.visibilityOffset);
+      const distanceToTile = distanceToTileMeters(
+        Cartesian3.magnitude(this.visibilityOffset),
+        tile.tileRadiusMeters
+      );
+      const bucket = this.trafficBandPopulation[trafficBandIndex(distanceToTile)];
+      bucket.tiles += 1;
+      bucket.segments += tile.data.segments.length;
+      bucket.activeStreams += tile.trafficStreams.length;
+      bucket.billboards += tile.traffic?.length ?? 0;
+      const near = roadNearDetailBand.enabled
+        ? roadNearDetailState(distanceToTile, tile.nearDetail)
+        : true;
+      const traffic = roadTrafficDetailState(distanceToTile, tile.trafficDetail);
+      if (near !== tile.nearDetail) {
+        this.visualBandStats.bandTransitions += 1;
+        if (near) this.visualBandStats.nearDetailAdmissions += 1;
+        else this.visualBandStats.nearDetailRemovals += 1;
+        tile.nearDetail = near;
+      }
+      if (traffic !== tile.trafficDetail) {
+        this.visualBandStats.bandTransitions += 1;
+        if (traffic) this.visualBandStats.trafficAdmissions += 1;
+        else this.visualBandStats.trafficRemovals += 1;
+        tile.trafficDetail = traffic;
+      }
+    }
     const surfaceRefresh = this.isolation.surfaces;
     const nightRefresh = this.isolation.surfaces || this.isolation.glow;
     const emissionRefresh = this.isolation.glow || this.isolation.lamps || this.isolation.traffic;
     for (const [key, tile] of this.tiles) {
-      const ratio =
-        Math.max(tile.lastMpp, state.groundMetresPerPixel) /
-        Math.max(0.1, Math.min(tile.lastMpp, state.groundMetresPerPixel));
-      const urgent =
-        (surfaceRefresh && ratio > 1.55) ||
-        (nightRefresh && nightBand !== tile.lastNightBand) ||
-        (emissionRefresh && emissionBand !== tile.lastEmissionBand) ||
-        (surfaceRefresh && state.quality !== tile.lastQuality) ||
-        (this.isolation.lamps &&
-          (lampBand !== tile.lastLampBand ||
-            lampDensityBand(tile.lampDensity) !== tile.lastLampDensityBand ||
-            tile.selectedLampFixtures !== tile.materializedLampFixtures ||
-            tile.selectedConnectorLamps !== tile.materializedConnectorLamps ||
-            (tile.lampFixtures?.semanticBand ?? -1) !== tile.materializedLampSemanticBand));
-      if (urgent) this.rebuildQueue.add(key);
+      const ratio = mppDriftRatio(tile.lastMpp, state.groundMetresPerPixel);
+      const visualBandChanged =
+        (surfaceRefresh && tile.nearDetail !== tile.materializedNearDetail) ||
+        (this.isolation.traffic && tile.trafficDetail !== tile.materializedTrafficDetail);
+      // Classify every trigger that fires, not just the first: a rebuild caused
+      // by three simultaneous causes is a different problem from three rebuilds.
+      let reasons = 0;
+      if (visualBandChanged) reasons |= REBUILD_REASON.ROAD_VISUAL_BAND;
+      if (surfaceRefresh && ratio > MPP_REBUILD_RATIO) reasons |= REBUILD_REASON.MPP_RATIO;
+      if (nightRefresh && nightBand !== tile.lastNightBand) reasons |= REBUILD_REASON.NIGHT_BAND;
+      if (emissionRefresh && emissionBand !== tile.lastEmissionBand) {
+        reasons |= REBUILD_REASON.EMISSION_BAND;
+      }
+      if (surfaceRefresh && state.quality !== tile.lastQuality) {
+        reasons |= REBUILD_REASON.QUALITY_CHANGE;
+      }
+      if (
+        this.isolation.lamps &&
+        (lampBand !== tile.lastLampBand ||
+          lampDensityBand(tile.lampDensity) !== tile.lastLampDensityBand ||
+          tile.selectedLampFixtures !== tile.materializedLampFixtures ||
+          tile.selectedConnectorLamps !== tile.materializedConnectorLamps ||
+          (tile.lampFixtures?.semanticBand ?? -1) !== tile.materializedLampSemanticBand)
+      ) {
+        reasons |= REBUILD_REASON.LAMP_BAND;
+      }
+      if (reasons !== 0) {
+        for (let bit = 0; bit < REBUILD_REASON_NAMES.length; bit += 1) {
+          if (reasons & (1 << bit)) this.rebuildReasonTriggers[bit] += 1;
+        }
+        // One queue admission however many triggers fired, and only counted
+        // when the tile was not already waiting.
+        if (!this.rebuildQueue.has(key)) this.rebuildQueueAdmissions += 1;
+        tile.pendingRebuildReasons |= reasons;
+        this.rebuildQueue.add(key);
+      }
     }
     // One expensive terrain-primitive rebuild per rendered frame. Night/LOD
     // transitions therefore refine progressively instead of synchronizing all
@@ -1283,7 +1684,38 @@ export class ProceduralRoadRenderer {
     if (nextKey) {
       this.rebuildQueue.delete(nextKey);
       const tile = this.tiles.get(nextKey);
-      if (tile) this.rebuild(tile, state.groundMetresPerPixel);
+      if (tile) {
+        // Lighting-only when every pending reason is a lighting band AND the
+        // tile already has geometry. Any other reason — first materialization,
+        // visual band, MPP, quality, budget — still reconstructs geometry (§10).
+        const lightingOnly =
+          selectRebuildMode(
+            tile.pendingRebuildReasons,
+            tile.geometryBuilt,
+            tile.bridgeSegments > 0
+          ) === "lighting";
+        if (lightingOnly) this.lightingRefreshStats.lightingRefreshAttempts += 1;
+        const startedMs = this.attributionNow();
+        try {
+          this.rebuild(tile, state.groundMetresPerPixel, lightingOnly ? "lighting" : "full");
+        } catch (error) {
+          // Fail closed. A thrown refresh previously advanced the success
+          // counters and left the tile stripped, which read as a 41% win.
+          if (lightingOnly) this.lightingRefreshStats.lightingRefreshFailures += 1;
+          else this.lightingRefreshStats.geometryBuildFailures += 1;
+          throw error;
+        }
+        // Success counters describe completed work only.
+        const elapsed = this.attributionNow() - startedMs;
+        if (lightingOnly) {
+          this.lightingRefreshStats.lightingRefreshCount += 1;
+          this.lightingRefreshStats.lightingEventsAvoidedGeometryRebuild += 1;
+          this.lightingRefreshStats.lightingRefreshMs += elapsed;
+        } else {
+          this.lightingRefreshStats.geometryBuildCount += 1;
+          this.lightingRefreshStats.geometryBuildMs += elapsed;
+        }
+      }
     }
     if (this.isolation.traffic && nowMs - this.lastTrafficVisualUpdateMs >= 100) {
       this.lastTrafficVisualUpdateMs = nowMs;
@@ -1296,6 +1728,42 @@ export class ProceduralRoadRenderer {
       this.attribution.current.rebuildQueueDepth = this.rebuildQueue.size;
     }
     this.recordTiming("roadUpdateMs", this.attributionNow() - updateStartedMs);
+    this.sampleTelemetryRing(nowMs);
+  }
+
+  /** ~4 Hz snapshot of cumulative counters; bounded so it cannot grow without limit. */
+  private sampleTelemetryRing(nowMs: number): void {
+    if (nowMs - this.lastRingSampleMs < 250) return;
+    this.lastRingSampleMs = nowMs;
+    const timing = this.attribution.timingTotals as Record<string, number>;
+    const sample: Record<string, number> = {
+      t: performance.now(),
+      rebuilds: this.attribution.cumulative.rebuilds,
+      queueAdmissions: this.rebuildQueueAdmissions,
+      connectorReferencesTraversed: this.attribution.cumulative.connectorReferencesTraversed,
+      // The benchmark publishes its result at capture end. Recording that
+      // transition here is what anchors the window: the result carries a
+      // duration but no timestamps, so without this the span cannot be placed.
+      benchmarkResultPresent: (
+        globalThis as { __worldPerfBenchmarkResult?: unknown }
+      ).__worldPerfBenchmarkResult
+        ? 1
+        : 0
+    };
+    for (const key of Object.keys(timing)) {
+      if (typeof timing[key] === "number") sample[key] = timing[key];
+    }
+    // rebuildPhases is nested under timingTotals, so the numeric-key copy above
+    // misses it; without these the decomposition stops at "rebuild is 85%".
+    const phases = this.attribution.timingTotals.rebuildPhases as Record<string, number>;
+    for (const key of Object.keys(phases)) sample[`phase_${key}`] = phases[key];
+    for (const [key, value] of Object.entries(this.rebuildWork)) sample[key] = value;
+    for (const [key, value] of Object.entries(this.lightingRefreshStats)) sample[key] = value;
+    for (let i = 0; i < this.rebuildReasonTriggers.length; i += 1) {
+      sample[`reason_${REBUILD_REASON_NAMES[i]}`] = this.rebuildReasonTriggers[i];
+    }
+    this.telemetryRing.push(sample);
+    if (this.telemetryRing.length > 800) this.telemetryRing.shift();
   }
 
   get stats(): ProceduralRoadStats {
@@ -1421,11 +1889,26 @@ export class ProceduralRoadRenderer {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
   }
 
-  private rebuild(tile: RenderedRoadTile, mpp: number): void {
+  /**
+   * @param mode "lighting" keeps the geometry core and refreshes only the
+   * lighting representations. It is selected solely from the reason bitmask, so
+   * any reason that can change geometry still takes the full path (§10).
+   */
+  private rebuild(
+    tile: RenderedRoadTile,
+    mpp: number,
+    mode: "full" | "lighting" = "full"
+  ): void {
+    // Bridge polylines bake the same night spill into a PolylineCollection
+    // material, which has no per-instance attribute to update. Rather than let
+    // them freeze at stale brightness, a tile carrying bridges takes the full
+    // path. Dense London measured zero bridge collections, so this costs
+    // nothing there while staying correct where bridges exist.
+    const lightingOnly = mode === "lighting";
     const rebuildStartedMs = this.attributionNow();
     const rebuildPhases = this.attributionEnabled ? emptyRebuildPhases() : undefined;
     const teardownStartedMs = this.attributionNow();
-    this.removeTileRepresentations(tile);
+    this.removeTileRepresentations(tile, lightingOnly ? "lighting" : "all");
     const teardownMs = this.attributionNow() - teardownStartedMs;
     if (rebuildPhases) rebuildPhases.teardownMs = teardownMs;
     this.recordRebuildPhase("teardownMs", teardownMs);
@@ -1468,6 +1951,8 @@ export class ProceduralRoadRenderer {
       color: Color,
       extraHeightMeters = 0
     ): boolean => {
+      // The whole point of lighting mode: no metric vertex reconstruction.
+      if (lightingOnly) return false;
       const geometry = this.metricRibbonGeometry(segment, widthMeters, extraHeightMeters);
       if (!geometry) return false;
       target.push(
@@ -1483,10 +1968,16 @@ export class ProceduralRoadRenderer {
     };
     if (this.isolation.surfaces || this.isolation.glow) {
       for (const segment of tile.data.segments) {
+        this.rebuildWork.geometrySegmentsScanned += 1;
         const width = resolveRoadWidth(segment);
-        const lod = roadLodFor(segment.roadClass, width, mpp);
+        // Apparent detail from ground MPP still describes the class hierarchy,
+        // but a tile outside the near band must not build metric ribbons,
+        // shoulders or markings for it. Demoting to the cheap ground-polyline
+        // branch keeps the road visible without the per-segment geometry.
+        const rawLod = roadLodFor(segment.roadClass, width, mpp);
+        const lod = rawLod === "near" && !tile.nearDetail ? "mid" : rawLod;
         if (lod === "hidden") continue;
-        if (this.representation === "metric" && lod !== "near") continue;
+        if (this.representation === "metric" && rawLod !== "near") continue;
         if (!roadSurfaceEnabledAt(segment.roadClass, mpp, quality, budget?.roadDetail ?? 1))
           continue;
         const flags = activeRoadFlags(segment);
@@ -1503,17 +1994,23 @@ export class ProceduralRoadRenderer {
         // those lamps. This is the only place the basemap-adjacent geometry
         // brightens at night, and it is bounded so the ground stays darker than
         // the fixtures that light it (§12).
-        const spill =
-          (this.state?.nightFactor ?? 0) * (this.state?.localLightInteractionWeight ?? 0) * 0.3;
-        const color = (
-          this.representation === "metric"
-            ? Color.fromCssColorString("#00d9ff")
-            : flags.has("construction")
-              ? Color.fromCssColorString("#8b6d39")
-              : SURFACE_COLORS[roadSurfaceAt(segment)]
-        )
-          .brighten(spill, new Color())
-          .withAlpha(this.representation === "surface" ? 0.82 : 0.96);
+        const spill = pavementSpill(
+          this.state?.nightFactor ?? 0,
+          this.state?.localLightInteractionWeight ?? 0
+        );
+
+        const color = pavementColour(
+          this.representation,
+          flags.has("construction"),
+          roadSurfaceAt(segment),
+          spill
+        );
+        // Must follow `color`: reading it above is a temporal dead zone that
+        // throws on every lighting refresh, aborting rebuild() after teardown
+        // and stripping the tile. Execution still falls through, because
+        // segments that take no pavement branch reach the night-dependent glow
+        // branch below.
+        if (lightingOnly) this.refreshSegmentPavementColour(tile, segment, color);
         if (this.representation === "semantics" && this.isolation.surfaces) {
           const semanticColor = Color.fromCssColorString(
             ["motorway", "trunk"].includes(segment.roadClass)
@@ -1678,7 +2175,7 @@ export class ProceduralRoadRenderer {
             }
             renderedTriangles += ribbonTriangles;
           }
-        } else {
+        } else if (!lightingOnly) {
           renderedTriangles += ribbonTriangles;
           surfaces.push(
             new GeometryInstance({
@@ -1702,11 +2199,16 @@ export class ProceduralRoadRenderer {
     if (rebuildPhases) rebuildPhases.roadGeometryMs = roadGeometryMs;
     this.recordRebuildPhase("roadGeometryMs", roadGeometryMs);
     const connectorsStartedMs = this.attributionNow();
-    if (this.isolation.connectors && this.isolation.surfaces) {
+    let connectorTopologyMs = 0;
+    let junctionGeometryMs = 0;
+    // Junction pavement is geometry core; a lighting change cannot alter it.
+    if (this.isolation.connectors && this.isolation.surfaces && !lightingOnly) {
+      const topologyStartedMs = this.attributionNow();
       // Junction pavement comes only from explicit RoadGraph connectors. A
       // geometric crossing with no connector remains two independent levels.
       const byConnector = new Map<string, RoadSegment[]>();
       for (const segment of tile.data.segments) {
+        this.rebuildWork.topologySegmentsScanned += 1;
         const flags = activeRoadFlags(segment);
         if (flags.has("bridge") || flags.has("tunnel") || flags.has("indoor")) continue;
         const level = segment.levelRules?.[0]?.value ?? 0;
@@ -1725,8 +2227,11 @@ export class ProceduralRoadRenderer {
           }
         }
       }
+      connectorTopologyMs = this.attributionNow() - topologyStartedMs;
+      const junctionStartedMs = this.attributionNow();
       for (const connector of tile.data.connectors) {
         const connected = byConnector.get(connector.id) ?? [];
+        this.rebuildWork.connectorsVisited += 1;
         if (connected.length < 2) continue;
         const radius = Math.max(...connected.map((segment) => resolveRoadWidth(segment) * 0.5));
         const geometry = this.metricJunctionGeometry(
@@ -1752,13 +2257,16 @@ export class ProceduralRoadRenderer {
         metricTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
         connectorJunctionTriangles += geometry.indices ? geometry.indices.length / 3 : 0;
       }
+      junctionGeometryMs = this.attributionNow() - junctionStartedMs;
     }
+    this.rebuildWork.connectorTopologyMs += connectorTopologyMs;
+    this.rebuildWork.junctionGeometryMs += junctionGeometryMs;
     const connectorsMs = this.attributionNow() - connectorsStartedMs;
     if (rebuildPhases) rebuildPhases.connectorsMs = connectorsMs;
     this.recordRebuildPhase("connectorsMs", connectorsMs);
 
     const primitiveAdmissionStartedMs = this.attributionNow();
-    if (semanticLines.length > 0) {
+    if (semanticLines.length > 0 && !lightingOnly) {
       tile.semantics = new GroundPolylinePrimitive({
         geometryInstances: semanticLines,
         appearance: new PolylineColorAppearance(),
@@ -1769,7 +2277,7 @@ export class ProceduralRoadRenderer {
       });
       this.viewer.scene.groundPrimitives.add(tile.semantics);
     }
-    if (surfaces.length > 0) {
+    if (surfaces.length > 0 && !lightingOnly) {
       tile.surface = new GroundPolylinePrimitive({
         geometryInstances: surfaces,
         appearance: new PolylineColorAppearance(),
@@ -1799,9 +2307,14 @@ export class ProceduralRoadRenderer {
       this.viewer.scene.primitives.add(primitive);
       return primitive;
     };
-    tile.shoulders = createMetricBatch(shoulders);
-    tile.nearSurface = createMetricBatch(nearSurfaces);
-    tile.markings = createMetricBatch(markings);
+    // Geometry-owned handles. In lighting mode these arrays are intentionally
+    // empty, so assigning would replace live primitives with undefined —
+    // orphaning them in the scene and collapsing the structural counters.
+    if (!lightingOnly) {
+      tile.shoulders = createMetricBatch(shoulders);
+      tile.nearSurface = createMetricBatch(nearSurfaces);
+      tile.markings = createMetricBatch(markings);
+    }
     if (glowInstances.length > 0) {
       tile.glow = new GroundPolylinePrimitive({
         geometryInstances: glowInstances,
@@ -1813,7 +2326,7 @@ export class ProceduralRoadRenderer {
       });
       this.viewer.scene.groundPrimitives.add(tile.glow);
     }
-    if (bridges && bridges.length > 0) {
+    if (bridges && bridges.length > 0 && !lightingOnly) {
       tile.bridges = bridges;
       this.viewer.scene.primitives.add(bridges);
     } else destroyPrimitive(bridges);
@@ -1897,7 +2410,12 @@ export class ProceduralRoadRenderer {
     this.recordRebuildPhase("lampsMs", lampsMs);
 
     const trafficStartedMs = this.attributionNow();
-    if (this.isolation.traffic && state) {
+    // Individual vehicles are bounded to their own band. Outside it the tile
+    // owns no billboard collection and no streams, so updateTrafficPositions
+    // has nothing to sample or mutate for it. Stream identity is deterministic
+    // from tile data and the shared simulation clock, so re-entry resumes at
+    // the correct phase rather than restarting at segment origins.
+    if (this.isolation.traffic && state && tile.trafficDetail) {
       const maximum = Math.max(
         0,
         Math.floor((budget?.maxTrafficInstances ?? 1_200) / Math.max(1, this.tiles.size))
@@ -1965,7 +2483,11 @@ export class ProceduralRoadRenderer {
     const trafficMs = this.attributionNow() - trafficStartedMs;
     if (rebuildPhases) rebuildPhases.trafficMs = trafficMs;
     this.recordRebuildPhase("trafficMs", trafficMs);
-    tile.lastMpp = mpp;
+    // Geometry-owned marker. A lighting refresh must not adopt the current MPP:
+    // doing so resets accumulated drift from the MPP the geometry was actually
+    // built at, so the ratio threshold could be reset indefinitely by unrelated
+    // night/lamp events and the geometry rebuild would never fire.
+    if (!lightingOnly) tile.lastMpp = mpp;
     tile.lastNightBand =
       this.forceNightVisibility ||
       ((state?.nightFactor ?? 0) > 0.2 &&
@@ -1976,25 +2498,43 @@ export class ProceduralRoadRenderer {
     tile.lastEmissionBand = Math.round(
       Math.min(1, Math.max(this.settlementIntensity, state?.regionalEmission ?? 0)) * 5
     );
-    tile.lastQuality = state?.quality ?? "high";
+    // Also geometry-owned: quality selects geometry detail.
+    if (!lightingOnly) tile.lastQuality = state?.quality ?? "high";
+    // Lamp density is lighting-owned and its representation was just refreshed.
     tile.lastLampDensityBand = lampDensityBand(tile.lampDensity);
-    tile.renderedSegments = visible.size;
-    tile.renderedVertices = renderedVertices;
-    tile.renderedTriangles = renderedTriangles;
-    tile.metricVertices = metricVertices;
-    tile.metricTriangles = metricTriangles;
+    // Glow is rebuilt in both modes, so its counters are always current.
     tile.eligibleLitRoads = eligibleLitRoads;
     tile.glowSegments = glowSegments;
     tile.glowVertices = glowVertices;
     tile.glowAnchors = glowAnchors;
-    tile.farSurfaceSegments = farSurfaceSegments;
-    tile.nearSurfaceSegments = nearSurfaceSegments;
-    tile.shoulderSegments = shoulderSegments;
-    tile.markingSegments = markingSegments;
-    tile.bridgeSegments = bridgeSegments;
-    tile.semanticSegments = semanticSegments;
-    tile.connectorJunctions = connectorJunctions;
-    tile.connectorJunctionTriangles = connectorJunctionTriangles;
+    // Geometry-core counters describe primitives that a lighting refresh did
+    // not touch. Overwriting them with this pass's zeros would under-report the
+    // resident world and, worse, zero `bridgeSegments` — which the lighting-mode
+    // guard reads — silently letting bridges freeze at stale brightness later.
+    if (!lightingOnly) {
+      tile.renderedSegments = visible.size;
+      tile.renderedVertices = renderedVertices;
+      tile.renderedTriangles = renderedTriangles;
+      tile.metricVertices = metricVertices;
+      tile.metricTriangles = metricTriangles;
+      tile.farSurfaceSegments = farSurfaceSegments;
+      tile.nearSurfaceSegments = nearSurfaceSegments;
+      tile.shoulderSegments = shoulderSegments;
+      tile.markingSegments = markingSegments;
+      tile.bridgeSegments = bridgeSegments;
+      tile.semanticSegments = semanticSegments;
+      tile.connectorJunctions = connectorJunctions;
+      tile.connectorJunctionTriangles = connectorJunctionTriangles;
+    }
+    // Record the bands this geometry was built for so the next frame can tell
+    // a genuine band crossing from an unchanged tile.
+    // Geometry-owned; lighting-only implies ROAD_VISUAL_BAND never fired, so
+    // these are already equal, but the guard keeps ownership explicit.
+    if (!lightingOnly) {
+      tile.materializedNearDetail = tile.nearDetail;
+      tile.geometryBuilt = true;
+    }
+    tile.materializedTrafficDetail = tile.trafficDetail;
     this.setVisibility(
       this.roadsVisible,
       this.lightsVisible,
@@ -2003,6 +2543,26 @@ export class ProceduralRoadRenderer {
       true
     );
     const rebuildMs = this.attributionNow() - rebuildStartedMs;
+    // A tile that has never been built is a first materialization however it
+    // reached the queue; that distinction is the whole R-C1 vs R-C2 question.
+    const loggedReasons =
+      tile.rebuildCount === 0
+        ? tile.pendingRebuildReasons | REBUILD_REASON.NEW_TILE
+        : tile.pendingRebuildReasons;
+    tile.rebuildCount += 1;
+    tile.pendingRebuildReasons = 0;
+    this.rebuildLog.push({
+      t: performance.now(),
+      ms: rebuildMs,
+      key: tile.key,
+      reasons: loggedReasons,
+      // Per-rebuild geometry cost, so redundant-geometry ms can be summed over
+      // an exact reason class instead of pro-rated from a repeat-count ratio.
+      geometryMs: rebuildPhases?.roadGeometryMs ?? 0,
+      repeat: tile.rebuildCount > 1 ? 1 : 0,
+      lighting: lightingOnly ? 1 : 0
+    });
+    if (this.rebuildLog.length > 8_000) this.rebuildLog.splice(0, 2_000);
     this.recordTiming("rebuildMs", rebuildMs);
     if (rebuildPhases) this.recordRebuildSample(tile, rebuildMs, rebuildPhases);
     this.recordRepresentations(tile, "built");
