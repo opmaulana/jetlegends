@@ -8,7 +8,13 @@ import {
   type SemanticWorldManifest,
   resolveCoverageMode
 } from "../semantic";
-import { BuildingGraph, isSemanticBuilding, type BuildingGraphTile } from "./BuildingGraph";
+import {
+  BuildingGraph,
+  isSemanticBuilding,
+  type BuildingGraphMutation,
+  type BuildingGraphTile,
+  type SemanticBuilding
+} from "./BuildingGraph";
 import { adaptPlanetaryBuildingTile } from "../semantic/PlanetaryTileAdapter";
 import type { RegionalCharacterField } from "../character/RegionalCharacterField";
 import type { SemanticGlobalCoverage } from "../semantic/SemanticGlobalCoverage";
@@ -20,8 +26,14 @@ export class BuildingGraphStreamer {
 
   constructor(
     manifest: SemanticWorldManifest,
-    onActivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
-    onDeactivate?: (tile: SemanticTileEnvelope<BuildingGraphTile>) => void,
+    onActivate?: (
+      tile: SemanticTileEnvelope<BuildingGraphTile>,
+      mutation: BuildingGraphMutation
+    ) => void,
+    onDeactivate?: (
+      tile: SemanticTileEnvelope<BuildingGraphTile>,
+      mutation: BuildingGraphMutation
+    ) => void,
     regionalCharacter?: RegionalCharacterField,
     coverage?: SemanticGlobalCoverage
   ) {
@@ -58,19 +70,25 @@ export class BuildingGraphStreamer {
         Array.isArray(tile.parts),
       onActivate: (tile) => {
         const baseKey = semanticTileKey(tile.address);
+        // Collect the authoritative deltas so a consumer index mirrors exactly
+        // what the graph's id map did, rather than re-deriving it from features.
+        const ops: BuildingGraphMutation["ops"] = [];
         const keys = tile.features.map((graphTile, featureIndex) => {
           const key = `${baseKey}:${featureIndex}`;
-          this.graph.activateTile(key, graphTile);
+          ops.push(...this.graph.activateTile(key, graphTile).ops);
           return key;
         });
         this.graphKeys.set(baseKey, keys);
-        onActivate?.(tile);
+        onActivate?.(tile, { ops });
       },
       onDeactivate: (tile) => {
         const baseKey = semanticTileKey(tile.address);
-        for (const key of this.graphKeys.get(baseKey) ?? []) this.graph.deactivateTile(key);
+        const ops: BuildingGraphMutation["ops"] = [];
+        for (const key of this.graphKeys.get(baseKey) ?? []) {
+          ops.push(...this.graph.deactivateTile(key).ops);
+        }
         this.graphKeys.delete(baseKey);
-        onDeactivate?.(tile);
+        onDeactivate?.(tile, { ops });
       }
     });
   }
@@ -89,6 +107,15 @@ export class BuildingGraphStreamer {
   get activeTileUrls(): readonly string[] {
     return this.streamer.activeTileUrls;
   }
+  /** Graph-accepted buildings for an activated tile, in graph tile order. */
+  acceptedBuildingsFor(baseKey: string): SemanticBuilding[] {
+    const out: SemanticBuilding[] = [];
+    for (const key of this.graphKeys.get(baseKey) ?? []) {
+      for (const building of this.graph.tileBuildings(key)) out.push(building);
+    }
+    return out;
+  }
+
   update(positions: readonly SemanticStreamPosition[], mpp: number, radius = 1): void {
     this.streamer.update(positions, mpp, radius);
   }

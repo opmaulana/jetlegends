@@ -100,7 +100,7 @@ function builtTile(ids: string[]) {
     trafficDetail: false,
     materializedNearDetail: true,
     materializedTrafficDetail: false,
-    pendingRebuildReasons: REBUILD_REASON.NIGHT_BAND,
+    pendingRebuildReasons: REBUILD_REASON.NIGHT_BAND as number,
     rebuildCount: 1,
     geometryBuilt: true,
     lastMpp: 1.0,

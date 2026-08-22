@@ -24,6 +24,10 @@ import {
   type SemanticBuilding,
   type SemanticBuildingPart
 } from "../world/buildings";
+import {
+  BuildingSpatialIndex,
+  readBuildingIndexArmFromStorage
+} from "../world/buildings/BuildingSpatialIndex";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import { ProceduralRoadRenderer, RoadGraphStreamer, type RoadGraphTile } from "../world/roads";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
@@ -566,7 +570,8 @@ export class SemanticCivilizationSystem {
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
   private generatedRefreshQueue: string[] = [];
   private generatedRefreshDirty = false;
-  private readonly buildingSpatialIndex = new Map<string, SemanticBuilding[]>();
+  private readonly buildingIndexArmInit = (readBuildingIndexArmFromStorage(), true);
+  private readonly buildingIndex = new BuildingSpatialIndex();
   /**
    * Obstacle-query index for generated-building placement.
    *
@@ -577,13 +582,22 @@ export class SemanticCivilizationSystem {
    * first vertex sits in a different cell. This index files each building into
    * every cell its footprint bounding box covers, so a bbox query is complete.
    */
-  private readonly buildingObstacleIndex = new Map<string, SemanticBuilding[]>();
-  private buildingSpatialIndexDirty = true;
+
   /** DEV decomposition of the generated-fill stage; cumulative per capture. */
   private readonly generatedProfile = {
     indexRebuildMs: 0,
     indexRebuilds: 0,
+    /** Buildings walked by a *full* rebuild only; incremental work is counted below. */
     indexBuildingsScanned: 0,
+    indexFullRebuilds: 0,
+    indexFullRebuildBuildingsScanned: 0,
+    indexTileAdds: 0,
+    indexTileRemoves: 0,
+    indexBuildingsAdded: 0,
+    indexBuildingsRemoved: 0,
+    indexBinsTouchedAdd: 0,
+    indexBinsTouchedRemove: 0,
+    indexMaintenanceMs: 0,
     roadQueueBuildMs: 0,
     roadQueueBuilds: 0,
     roadFeaturesQueued: 0,
@@ -863,7 +877,7 @@ export class SemanticCivilizationSystem {
     );
     this.buildings = new BuildingGraphStreamer(
       manifest,
-      (tile) => {
+      (tile, mutation) => {
         const baseKey = semanticTileKey(tile.address);
         const jobs = this.buildingRenderingSuppressed
           ? []
@@ -876,10 +890,16 @@ export class SemanticCivilizationSystem {
         );
         this.buildingAdmissionQueue.push(...jobs);
         this.lastBuildingMutationMs = performance.now();
-        this.buildingSpatialIndexDirty = true;
+        // Fold this tile into the persistent index instead of invalidating the
+        // whole thing: cost is now this tile's buildings, not every resident one.
+        // Mirror the authoritative graph delta exactly. Deriving the population
+        // from tile features or per-tile accepted lists diverges from
+        // graph.values(), which is the population the generator has always seen.
+        this.buildingIndex.applyMutation(mutation);
+        this.syncBuildingIndexStats();
         this.scheduleGeneratedRefresh();
       },
-      (tile) => {
+      (tile, mutation) => {
         const baseKey = semanticTileKey(tile.address);
         const keys = new Set(this.buildingRenderKeys.get(baseKey) ?? []);
         for (const key of keys) this.buildingRenderer.deactivateTile(key);
@@ -902,7 +922,8 @@ export class SemanticCivilizationSystem {
           for (const part of feature.parts) this.representationResolver.forget(part.id);
         }
         this.lastBuildingMutationMs = performance.now();
-        this.buildingSpatialIndexDirty = true;
+        this.buildingIndex.applyMutation(mutation);
+        this.syncBuildingIndexStats();
         this.scheduleGeneratedRefresh();
       },
       this.regionalCharacter,
@@ -1078,7 +1099,11 @@ export class SemanticCivilizationSystem {
       this.buildingAdmissionQueue.length === 0 &&
       nowMs - this.lastBuildingMutationMs >= 300
     ) {
-      if (this.buildingSpatialIndexDirty) this.rebuildBuildingSpatialIndex();
+      // No rebuild step: every authoritative tile is folded into the index when
+      // it activates and released when it deactivates, so the index is always
+      // current. The previous dirty-then-rescan path walked every resident
+      // building on each tile change.
+      this.syncBuildingIndexStats();
       const queueStartedAt = performance.now();
       this.generatedProfile.quietWindowEligible += 1;
       this.generatedProfile.wavesStarted += 1;
@@ -1631,7 +1656,7 @@ export class SemanticCivilizationSystem {
     this.roadFeatureKeys.clear();
     this.roadFeatures.clear();
     this.generatedBuildings.clear();
-    this.buildingSpatialIndex.clear();
+    this.buildingIndex.clear();
     this.generatedRefreshQueue.length = 0;
     this.attributionElement.remove();
   }
@@ -1780,56 +1805,32 @@ export class SemanticCivilizationSystem {
       bounds.maxLongitude,
       bounds.maxLatitude
     )) {
-      const bucket = this.buildingObstacleIndex.get(key);
+      const bucket = this.buildingIndex.obstacleBucket(key);
       if (!bucket) continue;
       for (const building of bucket) seen.add(building);
     }
     return [...seen];
   }
 
-  private rebuildBuildingSpatialIndex(): void {
-    const rebuildStartedAt = performance.now();
-    let scanned = 0;
-    this.buildingSpatialIndex.clear();
-    this.buildingObstacleIndex.clear();
-    for (const building of this.buildings.graph.values()) {
-      scanned += 1;
-      const point = building.footprint.polygons[0]?.outer[0];
-      if (!point) continue;
-      const cell = `${Math.floor(point.longitude * 100)}:${Math.floor(point.latitude * 100)}`;
-      const buildings = this.buildingSpatialIndex.get(cell) ?? [];
-      buildings.push(building);
-      this.buildingSpatialIndex.set(cell, buildings);
-      // Same authoritative population, filed by full footprint extent so
-      // candidate-local queries cannot miss a large overlapping building.
-      let minLongitude = Infinity;
-      let minLatitude = Infinity;
-      let maxLongitude = -Infinity;
-      let maxLatitude = -Infinity;
-      for (const polygon of building.footprint.polygons) {
-        for (const vertex of polygon.outer) {
-          if (vertex.longitude < minLongitude) minLongitude = vertex.longitude;
-          if (vertex.longitude > maxLongitude) maxLongitude = vertex.longitude;
-          if (vertex.latitude < minLatitude) minLatitude = vertex.latitude;
-          if (vertex.latitude > maxLatitude) maxLatitude = vertex.latitude;
-        }
-      }
-      if (minLongitude === Infinity) continue;
-      for (const obstacleCell of SemanticCivilizationSystem.obstacleCellKeys(
-        minLongitude,
-        minLatitude,
-        maxLongitude,
-        maxLatitude
-      )) {
-        const bucket = this.buildingObstacleIndex.get(obstacleCell);
-        if (bucket) bucket.push(building);
-        else this.buildingObstacleIndex.set(obstacleCell, [building]);
-      }
-    }
-    this.buildingSpatialIndexDirty = false;
-    this.generatedProfile.indexRebuilds += 1;
-    this.generatedProfile.indexBuildingsScanned += scanned;
-    this.generatedProfile.indexRebuildMs += performance.now() - rebuildStartedAt;
+  /**
+   * Mirror the index's own counters into the generated profile so a capture
+   * reports maintenance cost without the index needing to know about profiling.
+   */
+  private syncBuildingIndexStats(): void {
+    const stats = this.buildingIndex.stats;
+    this.generatedProfile.indexFullRebuilds = stats.fullRebuilds;
+    this.generatedProfile.indexFullRebuildBuildingsScanned = stats.fullRebuildBuildingsScanned;
+    this.generatedProfile.indexTileAdds = stats.tileAdds;
+    this.generatedProfile.indexTileRemoves = stats.tileRemoves;
+    this.generatedProfile.indexBuildingsAdded = stats.buildingsAdded;
+    this.generatedProfile.indexBuildingsRemoved = stats.buildingsRemoved;
+    this.generatedProfile.indexBinsTouchedAdd = stats.binsTouchedAdd;
+    this.generatedProfile.indexBinsTouchedRemove = stats.binsTouchedRemove;
+    this.generatedProfile.indexMaintenanceMs = stats.maintenanceMs;
+    // Retained meaning: buildings walked by a *full* rescan. Incremental
+    // maintenance is reported by the indexBuildings{Added,Removed} counters.
+    this.generatedProfile.indexBuildingsScanned = stats.fullRebuildBuildingsScanned;
+    this.generatedProfile.indexRebuilds = stats.fullRebuilds;
   }
 
   private localBuildingsForBounds(
@@ -1846,7 +1847,7 @@ export class SemanticCivilizationSystem {
         y <= Math.floor(bounds.maxLatitude * 100) + 1;
         y += 1
       ) {
-        for (const building of this.buildingSpatialIndex.get(`${x}:${y}`) ?? []) {
+        for (const building of this.buildingIndex.localityBucket(`${x}:${y}`)) {
           if (buildingIntersectsBounds(building, bounds)) result.set(building.id, building);
         }
       }

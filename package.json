@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "lint": "eslint .",
+    "typecheck": "tsc -b",
     "format": "prettier --write .",
     "audio:build": "node scripts/audio/build-audio-assets.mjs",
     "data:airports": "node scripts/build-airport-catalog.mjs /private/tmp/jl-airports.csv /private/tmp/jl-runways.csv public/data/airports.json",

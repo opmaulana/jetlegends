@@ -1735,7 +1735,7 @@ export class ProceduralRoadRenderer {
   private sampleTelemetryRing(nowMs: number): void {
     if (nowMs - this.lastRingSampleMs < 250) return;
     this.lastRingSampleMs = nowMs;
-    const timing = this.attribution.timingTotals as Record<string, number>;
+    const timing = this.attribution.timingTotals as unknown as Record<string, number>;
     const sample: Record<string, number> = {
       t: performance.now(),
       rebuilds: this.attribution.cumulative.rebuilds,

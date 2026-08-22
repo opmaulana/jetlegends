@@ -100,6 +100,21 @@ export function isSemanticBuilding(building: SemanticBuilding): boolean {
   );
 }
 
+/**
+ * Exact authoritative population change produced by one graph mutation.
+ *
+ * Ordered rather than grouped: a tile activation can remove an id and re-add it
+ * under a new object in the same call, and a replacement is precisely
+ * remove(previous) then add(current). An {added, removed} grouping would lose
+ * that ordering and let a consumer apply them in the wrong sequence.
+ *
+ * Produced by the same operation that mutates `buildings`, so a consumer index
+ * cannot drift from the authority it mirrors.
+ */
+export interface BuildingGraphMutation {
+  ops: { kind: "add" | "remove"; building: SemanticBuilding }[];
+}
+
 export class BuildingGraph {
   private readonly tiles = new Map<string, readonly SemanticBuilding[]>();
   private readonly buildings = new Map<string, SemanticBuilding>();
@@ -108,8 +123,8 @@ export class BuildingGraph {
 
   constructor(private readonly regionalCharacter?: RegionalCharacterField) {}
 
-  activateTile(key: string, tile: BuildingGraphTile): void {
-    this.deactivateTile(key);
+  activateTile(key: string, tile: BuildingGraphTile): BuildingGraphMutation {
+    const mutation = this.deactivateTile(key);
     const byParent = new Map<string, SemanticBuildingPart[]>();
     for (const part of tile.parts) {
       if (!isBuildingFootprint(part.footprint)) continue;
@@ -124,7 +139,14 @@ export class BuildingGraph {
     }));
     this.tiles.set(key, accepted);
     for (const building of accepted) {
+      // `set` replaces any existing object under this id. The index must see
+      // that as remove(previous) + add(current), because the two objects can
+      // differ in footprint, resolved parts and archetype even though the
+      // authoritative cardinality is unchanged.
+      const previous = this.buildings.get(building.id);
+      if (previous) mutation.ops.push({ kind: "remove", building: previous });
       this.buildings.set(building.id, building);
+      mutation.ops.push({ kind: "add", building });
       const points = building.footprint.polygons.flatMap((polygon) => polygon.outer.slice(0, -1));
       const longitude = points.reduce((sum, point) => sum + point.longitude, 0) / Math.max(1, points.length);
       const latitude = points.reduce((sum, point) => sum + point.latitude, 0) / Math.max(1, points.length);
@@ -133,15 +155,36 @@ export class BuildingGraph {
         buildingBlueprint(building, this.regionalCharacter?.sampleAt(latitude, longitude))
       );
     }
+    return mutation;
   }
 
-  deactivateTile(key: string): void {
+  /**
+   * Buildings this tile actually contributed, after validity filtering and part
+   * resolution. The generated fallback's spatial index must be fed from this,
+   * not from raw tile features: the graph dedupes ids across overlapping tiles
+   * and drops entries failing isSemanticBuilding, so raw features would inflate
+   * the authoritative population the generator sees.
+   */
+  tileBuildings(key: string): readonly SemanticBuilding[] {
+    return this.tiles.get(key) ?? [];
+  }
+
+  deactivateTile(key: string): BuildingGraphMutation {
+    const ops: BuildingGraphMutation["ops"] = [];
     for (const building of this.tiles.get(key) ?? []) {
-      this.buildings.delete(building.id);
+      // Report the object the authoritative map actually held, which may be a
+      // different instance if another tile replaced this id. Deleting by id
+      // regardless of which tile currently owns it is existing behaviour and is
+      // deliberately mirrored, not corrected, here.
+      const authoritative = this.buildings.get(building.id);
+      if (authoritative && this.buildings.delete(building.id)) {
+        ops.push({ kind: "remove", building: authoritative });
+      }
       this.blueprints.delete(building.id);
       for (const part of building.parts ?? []) this.parts.delete(part.id);
     }
     this.tiles.delete(key);
+    return { ops };
   }
 
   get buildingCount(): number {
