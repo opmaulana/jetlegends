@@ -488,6 +488,10 @@ export function splitBuildingAdmissions(
 
 function tilesetRenderStatistics(tileset?: Cesium3DTileset): CesiumRenderStatistics {
   if (!tileset) return {};
+  // A hidden tileset stops being traversed, so Cesium leaves its per-pass counters frozen at
+  // whatever they held when it was last drawn. Reporting that stale figure makes a switched-off
+  // layer look like it is still rendering. Nothing is selected while hidden, so say zero.
+  if (!tileset.show) return {};
   // Cesium's own 3D Tiles inspector reads this per-pass counter. It is not in
   // the public TypeScript surface, so the narrow adapter keeps the dependency
   // explicit and gives zeroes if a Cesium upgrade changes the field.
@@ -1072,11 +1076,17 @@ export class SemanticCivilizationSystem {
           this.roadFeatures.set(featureKey, feature);
           return splitRoadRenderTiles(feature).map((renderTile, batchIndex) => {
             const renderKey = `${featureKey}:render:${batchIndex}`;
-            this.roadRenderer.activateTile(
-              renderKey,
-              renderTile,
-              this.night.state.groundMetresPerPixel
-            );
+            // A cleared road layer must stay cleared. Tiles keep arriving as the aircraft
+            // moves, and activating them here would rebuild the very representations the
+            // switch just released. The semantic tile is still recorded above, so re-enabling
+            // re-admits it without refetching.
+            if (this.renderLayers.overtureRoads) {
+              this.roadRenderer.activateTile(
+                renderKey,
+                renderTile,
+                this.night.state.groundMetresPerPixel
+              );
+            }
             return renderKey;
           });
         });
