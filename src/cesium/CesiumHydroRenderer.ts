@@ -181,11 +181,21 @@ export class CesiumHydroRenderer {
     for (const key of [...this.lakes.keys()]) this.remove(this.lakes, key);
   }
 
-  /** Player layer switches. Subtractive: a tier already hidden by range stays hidden. */
+  /**
+   * Player layer switches.
+   *
+   * Switching a kind off releases its primitives outright rather than hiding them, so "off"
+   * means the geometry is gone. Its tiles stay resident in the hydrology streamer, so switching
+   * back on re-admits them on the next residency pass.
+   */
   setLayerVisibility(input: { rivers: boolean; lakes: boolean }): void {
     if (input.rivers === this.riversEnabled && input.lakes === this.lakesEnabled) return;
+    const riversDisabled = this.riversEnabled && !input.rivers;
+    const lakesDisabled = this.lakesEnabled && !input.lakes;
     this.riversEnabled = input.rivers;
     this.lakesEnabled = input.lakes;
+    if (riversDisabled) for (const key of [...this.rivers.keys()]) this.remove(this.rivers, key);
+    if (lakesDisabled) for (const key of [...this.lakes.keys()]) this.remove(this.lakes, key);
     this.refreshVisibility();
   }
 

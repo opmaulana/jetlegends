@@ -3464,6 +3464,12 @@ export class ProceduralRoadRenderer {
     };
   }
 
+  /** Release every rendered road representation, keeping the renderer alive for re-admission. */
+  clearAll(): void {
+    for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
+    if (usesPersistentRoadOwnership(this.batchingArm)) this.retirementQueue.drainAll();
+  }
+
   destroy(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
     if (usesPersistentRoadOwnership(this.batchingArm)) this.retirementQueue.drainAll();

@@ -84,6 +84,10 @@ export class RoadGraphStreamer {
   get lifecycleTelemetry(): SemanticTileStreamerLifecycleTelemetry {
     return this.streamer.lifecycleTelemetry;
   }
+  /** Resident road tiles, so a render layer can be re-admitted after being cleared. */
+  get activeTiles(): readonly SemanticTileEnvelope<RoadGraphTile>[] {
+    return this.streamer.activeTiles;
+  }
   get activeTileUrls(): readonly string[] {
     return this.streamer.activeTileUrls;
   }

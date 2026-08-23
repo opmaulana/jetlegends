@@ -983,6 +983,17 @@ export class ProceduralBuildingRenderer {
     return this.simple.lifecycleTelemetry;
   }
 
+  /**
+   * Release every rendered representation without tearing the renderer down.
+   *
+   * Used when a player switches the whole Overture city off: hiding it would leave every chunk
+   * resident on the GPU, which is not what "off" should mean. Re-enabling re-admits from the
+   * resident semantic tiles, so nothing is lost - only the render products are discarded.
+   */
+  clearAll(): void {
+    for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
+  }
+
   destroy(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
     this.simple.destroy();

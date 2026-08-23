@@ -804,9 +804,100 @@ export class SemanticCivilizationSystem {
    */
   private renderLayers: RenderLayerState = defaultRenderLayers();
 
-  /** Replace the live layer switchboard. Cheap; safe to call every frame. */
+  /**
+   * True while the player has the Overture city switched off.
+   *
+   * Gates ADMISSION, not just visibility: residency keeps re-admitting resident tiles every
+   * frame, so a visibility-only switch would rebuild the chunks it just released and the city
+   * would never actually clear.
+   */
+  private get buildingLayerOff(): boolean {
+    return !this.renderLayers.overtureBuildings;
+  }
+
+  /**
+   * Replace the live layer switchboard.
+   *
+   * Switching a world layer off RELEASES its render products rather than hiding them, because
+   * "off" should mean the geometry is gone, not merely invisible. Switching it back on re-admits
+   * from the resident semantic tiles, so nothing has to be re-fetched or re-decoded: the
+   * semantic graph, streaming and admission never stopped.
+   */
   setRenderLayers(layers: RenderLayerState): void {
+    const previous = this.renderLayers;
     this.renderLayers = layers;
+
+    // Any building-layer change rebuilds the city's render products. A tier lives inside the
+    // same chunk bookkeeping as its siblings, so releasing one tier selectively would mean
+    // hand-maintaining per-tier counts; clearing and re-admitting reuses the paths that
+    // residency already exercises every frame and cannot drift.
+    const buildingLayerKeys = [
+      "overtureBuildings",
+      "buildingMassing",
+      "buildingStructural",
+      "buildingFull",
+      "buildingObstruction"
+    ] as const;
+    const buildingLayersChanged = buildingLayerKeys.some((key) => previous[key] !== layers[key]);
+    if (buildingLayersChanged) {
+      this.buildingRenderer.clearAll();
+      this.buildingAdmissionQueue.length = 0;
+      this.representationQueue.length = 0;
+      this.buildingRenderKeys.clear();
+      // Re-admit unless the whole city is off, in which case there is nothing to draw.
+      if (layers.overtureBuildings) this.requeueBuildingAdmissions();
+    }
+
+    if (previous.overtureRoads && !layers.overtureRoads) {
+      this.roadRenderer.clearAll();
+      this.roadRenderKeys.clear();
+    } else if (!previous.overtureRoads && layers.overtureRoads) {
+      this.requeueRoadAdmissions();
+    }
+
+    if (previous.osmBuildings && !layers.osmBuildings && this.osmBuildings) {
+      // `show = false` alone keeps every selected tile resident on the GPU. Trimming releases
+      // the ones the tileset is no longer drawing.
+      this.osmBuildings.trimLoadedTiles();
+    }
+  }
+
+  /** Re-admit every resident building tile after the layer was cleared. */
+  private requeueBuildingAdmissions(): void {
+    for (const tile of this.buildings.activeTiles) {
+      const baseKey = semanticTileKey(tile.address);
+      const keys: string[] = [];
+      for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
+        const jobs = splitBuildingAdmissionsCached(
+          baseKey,
+          tile.features[featureIndex],
+          featureIndex,
+          this.includeBuildingPartsInRenderAdmissions(tile.features[featureIndex])
+        );
+        for (const job of jobs) keys.push(job.key);
+        this.buildingAdmissionQueue.push(...jobs);
+      }
+      this.buildingRenderKeys.set(baseKey, keys);
+    }
+  }
+
+  /** Re-admit every resident road tile after the layer was cleared. */
+  private requeueRoadAdmissions(): void {
+    for (const tile of this.roads.activeTiles) {
+      const baseKey = semanticTileKey(tile.address);
+      const keys = tile.features.flatMap((feature: RoadGraphTile, featureIndex: number) =>
+        splitRoadRenderTiles(feature).map((renderTile, batchIndex) => {
+          const renderKey = `${baseKey}:${featureIndex}:render:${batchIndex}`;
+          this.roadRenderer.activateTile(
+            renderKey,
+            renderTile,
+            this.night.state.groundMetresPerPixel
+          );
+          return renderKey;
+        })
+      );
+      this.roadRenderKeys.set(baseKey, keys);
+    }
   }
   /** Immutable per-page diagnostic configuration; never exposed as a gameplay option. */
   private readonly worldPerformanceIsolation: WorldPerformanceIsolation;
@@ -1248,7 +1339,7 @@ export class SemanticCivilizationSystem {
     const nowMs = performance.now();
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     const admission =
-      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen || this.buildingLayerOff
         ? undefined
         : this.buildingAdmissionQueue.shift();
     if (admission) {
@@ -1270,6 +1361,7 @@ export class SemanticCivilizationSystem {
     if (
       !this.buildingRenderingSuppressed &&
       !this.buildingLifecycleFrozen &&
+      !this.buildingLayerOff &&
       this.generatedRefreshDirty &&
       this.buildingAdmissionQueue.length === 0 &&
       nowMs - this.lastBuildingMutationMs >= 300
@@ -1299,7 +1391,7 @@ export class SemanticCivilizationSystem {
       this.generatedRefreshDirty = false;
     }
     const generatedKey =
-      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen || this.buildingLayerOff
         ? undefined
         : this.generatedRefreshQueue.shift();
     if (generatedKey) this.refreshGeneratedBuildings(generatedKey);
@@ -1335,7 +1427,10 @@ export class SemanticCivilizationSystem {
     }
     if (this.profilingEnabled) profile.representationScan = performance.now() - stageStartedAt;
     const representation =
-      admission || this.buildingRenderingSuppressed || this.buildingLifecycleFrozen
+      admission ||
+      this.buildingRenderingSuppressed ||
+      this.buildingLifecycleFrozen ||
+      this.buildingLayerOff
         ? undefined
         : this.representationQueue.shift();
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
