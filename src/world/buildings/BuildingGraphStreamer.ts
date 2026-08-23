@@ -6,7 +6,8 @@ import {
   type SemanticTileStreamerLifecycleTelemetry,
   type SemanticTileStreamerStats,
   type SemanticWorldManifest,
-  resolveCoverageMode
+  resolveCoverageMode,
+  supportsCompiledUrbanTiles
 } from "../semantic";
 import {
   BuildingGraph,
@@ -18,9 +19,11 @@ import {
 import { adaptPlanetaryBuildingTile } from "../semantic/PlanetaryTileAdapter";
 import type { RegionalCharacterField } from "../character/RegionalCharacterField";
 import type { SemanticGlobalCoverage } from "../semantic/SemanticGlobalCoverage";
+import type { UrbanMode } from "../urban/UrbanTypes";
 
 export class BuildingGraphStreamer {
   readonly graph: BuildingGraph;
+  readonly effectiveUrbanMode: UrbanMode;
   private readonly streamer: SemanticTileStreamer<BuildingGraphTile>;
   private readonly graphKeys = new Map<string, string[]>();
 
@@ -35,9 +38,12 @@ export class BuildingGraphStreamer {
       mutation: BuildingGraphMutation
     ) => void,
     regionalCharacter?: RegionalCharacterField,
-    coverage?: SemanticGlobalCoverage
+    coverage?: SemanticGlobalCoverage,
+    urbanMode: UrbanMode = "legacy"
   ) {
     this.graph = new BuildingGraph(regionalCharacter);
+    this.effectiveUrbanMode =
+      urbanMode !== "legacy" && supportsCompiledUrbanTiles(manifest) ? urbanMode : "legacy";
     this.streamer = new SemanticTileStreamer<BuildingGraphTile>({
       kind: "buildings",
       endpoint: manifest.buildings,
@@ -59,7 +65,10 @@ export class BuildingGraphStreamer {
         : {}),
       adaptEnvelope:
         resolveCoverageMode(manifest) === "global-addressable"
-          ? (envelope) => adaptPlanetaryBuildingTile(envelope as never)
+          ? (envelope) =>
+              adaptPlanetaryBuildingTile(envelope as never, {
+                urbanMode: this.effectiveUrbanMode
+              })
           : undefined,
       tileState: coverage?.tileState,
       onLazyMiss: coverage?.onLazyMiss,

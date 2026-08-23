@@ -112,6 +112,8 @@ export interface SemanticWorldManifest {
    */
   worldRevision?: string;
   compilerVersion?: string;
+  /** Compiler-produced building semantics carried by this immutable revision. */
+  urbanCompilerVersion?: string;
   /** Zoom levels the compiler will accept work for under global coverage. */
   supportedLevels?: readonly number[];
 }
@@ -123,6 +125,23 @@ export function resolveCoverageMode(manifest: SemanticWorldManifest): SemanticCo
 
 export function isGlobalAddressable(manifest: SemanticWorldManifest): boolean {
   return resolveCoverageMode(manifest) === "global-addressable";
+}
+
+/** Fail-closed capability check: runtime flags cannot reinterpret a c1/regional pack as c2. */
+export function supportsCompiledUrbanTiles(
+  manifest: Pick<
+    SemanticWorldManifest,
+    "compilerVersion" | "urbanCompilerVersion" | "worldRevision" | "coverageMode"
+  >
+): boolean {
+  const compiler = /^c(\d+)$/.exec(manifest.compilerVersion ?? "");
+  return Boolean(
+    compiler &&
+    manifest.coverageMode === "global-addressable" &&
+    Number(compiler[1]) >= 2 &&
+    manifest.urbanCompilerVersion === "u1" &&
+    manifest.worldRevision?.endsWith(`-${manifest.compilerVersion}`)
+  );
 }
 
 export const OPTIONAL_SEMANTIC_TILE_KINDS = [
@@ -151,6 +170,9 @@ export interface SemanticTileEnvelope<T> {
   address: SemanticTileAddress;
   overtureRelease: string;
   generatedAt: string;
+  /** Present only on compiler-canonical c2 building tiles. */
+  urbanCompilerVersion?: string;
+  urbanMode?: "compiled-basic";
   features: readonly T[];
 }
 
@@ -226,11 +248,24 @@ export function assertCompatibleManifest(value: unknown): asserts value is Seman
       throw new Error("Semantic availability endpoint needs a positive maximumBatch.");
     }
     if (!manifest.worldRevision) {
-      throw new Error("A global-addressable semantic manifest requires an immutable worldRevision.");
+      throw new Error(
+        "A global-addressable semantic manifest requires an immutable worldRevision."
+      );
     }
     if (!Array.isArray(manifest.supportedLevels) || manifest.supportedLevels.length === 0) {
       throw new Error("A global-addressable semantic manifest requires supportedLevels.");
     }
+  }
+  const compilerRevision = /^c(\d+)$/.exec(manifest.compilerVersion ?? "");
+  const requiresUrbanMarker = Boolean(compilerRevision && Number(compilerRevision[1]) >= 2);
+  if (
+    (requiresUrbanMarker || manifest.urbanCompilerVersion !== undefined) &&
+    !supportsCompiledUrbanTiles(manifest)
+  ) {
+    throw new Error(
+      "Compiled urban semantics require global-addressable coverage, urbanCompilerVersion u1, " +
+        "and a matching c2+ world revision."
+    );
   }
 }
 

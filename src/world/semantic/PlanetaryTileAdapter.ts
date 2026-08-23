@@ -4,9 +4,11 @@ import type {
   BuildingFootprint,
   BuildingGraphTile,
   BuildingPolygon,
-  SemanticBuilding
+  SemanticBuilding,
+  SemanticBuildingPart
 } from "../buildings/BuildingGraph";
 import type { SourceIdentity, SemanticTileEnvelope } from "./SemanticWorld";
+import type { UrbanBuildingDescriptor, UrbanMode } from "../urban";
 
 /**
  * Bind the planetary compiler's tile schema to the runtime graph schema.
@@ -74,6 +76,8 @@ export interface PlanetaryConnectorFeature {
 
 export interface PlanetaryBuildingFeature {
   id: string;
+  name?: string | null;
+  names?: { primary?: string | null } | null;
   subtype?: string | null;
   class?: string | null;
   height?: number | null;
@@ -87,6 +91,25 @@ export interface PlanetaryBuildingFeature {
   geometry?: { type?: string; coordinates?: unknown } | null;
   source?: readonly SourceIdentity[];
   authoritative?: boolean;
+  authorityTile?: string;
+  hasParts?: boolean;
+  parts?: readonly PlanetaryBuildingPartFeature[];
+  urban?: UrbanBuildingDescriptor;
+}
+
+export interface PlanetaryBuildingPartFeature {
+  id: string;
+  buildingId?: string | null;
+  height?: number | null;
+  minHeight?: number | null;
+  numFloors?: number | null;
+  roofShape?: string | null;
+  roofMaterial?: string | null;
+  roofColor?: string | null;
+  facadeMaterial?: string | null;
+  facadeColor?: string | null;
+  geometry?: { type?: string; coordinates?: unknown } | null;
+  source?: readonly SourceIdentity[];
 }
 
 function transportSubtype(value: string | null | undefined): TransportSubtype {
@@ -179,6 +202,67 @@ function archetypeFor(value: string | null | undefined): BuildingArchetype {
   return "unknown";
 }
 
+function isCompiledUrbanDescriptor(
+  value: unknown,
+  sourceId: string
+): value is UrbanBuildingDescriptor {
+  if (!value || typeof value !== "object") return false;
+  const descriptor = value as Partial<UrbanBuildingDescriptor>;
+  const finiteFields = [
+    descriptor.longitude,
+    descriptor.latitude,
+    descriptor.heightMeters,
+    descriptor.footprintWidthMeters,
+    descriptor.footprintDepthMeters,
+    descriptor.headingRadians,
+    descriptor.footprintAreaSquareMeters,
+    descriptor.importance,
+    descriptor.facadeSeed,
+    descriptor.windowSeed,
+    descriptor.detailSeed
+  ];
+  return (
+    descriptor.descriptorVersion === 1 &&
+    descriptor.sourceId === sourceId &&
+    finiteFields.every(Number.isFinite) &&
+    typeof descriptor.buildingClass === "string" &&
+    typeof descriptor.morphology === "string" &&
+    typeof descriptor.archetype === "string" &&
+    typeof descriptor.geometryPath === "string" &&
+    ["simple", "irregular", "courtyard", "multipart"].includes(String(descriptor.footprintClass)) &&
+    Number.isInteger(descriptor.variant) &&
+    Number.isInteger(descriptor.materialProfile) &&
+    Number.isInteger(descriptor.facadeProfile) &&
+    Number.isInteger(descriptor.roofProfile) &&
+    Number.isInteger(descriptor.districtProfile) &&
+    Number.isInteger(descriptor.flags)
+  );
+}
+
+function assertCompiledUrbanFeatures(
+  features: readonly PlanetaryBuildingFeature[],
+  address: SemanticTileEnvelope<PlanetaryBuildingFeature>["address"]
+): void {
+  const currentTile = `${address.z}/${address.x}/${address.y}`;
+  for (const feature of features) {
+    const id = String(feature.id ?? "");
+    if (
+      !id ||
+      typeof feature.authoritative !== "boolean" ||
+      !/^\d+\/\d+\/\d+$/.test(feature.authorityTile ?? "") ||
+      feature.authoritative !== (feature.authorityTile === currentTile) ||
+      !isCompiledUrbanDescriptor(feature.urban, id)
+    ) {
+      throw new Error(`Invalid compiled-urban building feature ${id || "<missing-id>"}.`);
+    }
+    for (const part of feature.parts ?? []) {
+      if (!part.id || String(part.buildingId ?? "") !== id) {
+        throw new Error(`Invalid compiled-urban part on building ${id}.`);
+      }
+    }
+  }
+}
+
 /**
  * One graph tile per planetary roads envelope.
  *
@@ -232,15 +316,72 @@ export function adaptPlanetaryRoadTile(
 }
 
 export function adaptPlanetaryBuildingTile(
-  envelope: SemanticTileEnvelope<PlanetaryBuildingFeature>
+  envelope: SemanticTileEnvelope<PlanetaryBuildingFeature>,
+  options: { urbanMode?: UrbanMode } = {}
 ): BuildingGraphTile[] {
   const buildings: SemanticBuilding[] = [];
+  const parts: SemanticBuildingPart[] = [];
+  const compiledBasic = (options.urbanMode ?? "legacy") !== "legacy";
+  if (
+    compiledBasic &&
+    (envelope.urbanCompilerVersion !== "u1" || envelope.urbanMode !== "compiled-basic")
+  ) {
+    throw new Error("Compiled-urban runtime received an unmarked or incompatible building tile.");
+  }
+  if (compiledBasic) assertCompiledUrbanFeatures(envelope.features ?? [], envelope.address);
   for (const feature of envelope.features ?? []) {
     const footprint = footprintFor(feature.geometry);
-    if (!footprint || !feature.id) continue;
+    if (!footprint || !feature.id) {
+      if (compiledBasic) {
+        throw new Error(
+          `Invalid compiled-urban footprint on building ${String(feature.id ?? "<missing-id>")}.`
+        );
+      }
+      continue;
+    }
+    const name = String(feature.name ?? feature.names?.primary ?? "").trim();
+    const buildingParts = compiledBasic
+      ? (feature.parts ?? [])
+          .map((part): SemanticBuildingPart | undefined => {
+            const partFootprint = footprintFor(part.geometry);
+            if (!part.id || !partFootprint) {
+              throw new Error(`Invalid compiled-urban footprint on part ${String(part.id)}.`);
+            }
+            return {
+              id: String(part.id),
+              buildingId: String(part.buildingId ?? feature.id),
+              footprint: partFootprint,
+              sources: part.source ?? feature.source ?? [],
+              ...(Number.isFinite(part.height) && (part.height as number) >= 0
+                ? { heightMeters: part.height as number }
+                : {}),
+              ...(Number.isInteger(part.numFloors) && (part.numFloors as number) > 0
+                ? { numFloors: part.numFloors as number }
+                : {}),
+              ...(Number.isFinite(part.minHeight) && (part.minHeight as number) >= 0
+                ? { minHeightMeters: part.minHeight as number }
+                : {}),
+              ...(part.facadeMaterial ? { facadeMaterial: part.facadeMaterial } : {}),
+              ...(part.facadeColor ? { facadeColor: part.facadeColor } : {}),
+              ...(part.roofShape
+                ? {
+                    roof: {
+                      shape: supportedRoofShape(part.roofShape),
+                      ...(part.roofMaterial ? { material: part.roofMaterial } : {}),
+                      ...(part.roofColor ? { color: part.roofColor } : {})
+                    }
+                  }
+                : {})
+            };
+          })
+          .filter((part): part is SemanticBuildingPart => Boolean(part))
+      : [];
+    parts.push(...buildingParts);
     buildings.push({
       id: String(feature.id),
+      ...(compiledBasic && name ? { name } : {}),
       footprint,
+      ...(buildingParts.length > 0 ? { parts: buildingParts } : {}),
       sources: feature.source ?? [],
       ...(feature.subtype ? { subtype: feature.subtype } : {}),
       ...(feature.class ? { buildingClass: feature.class, rawClass: feature.class } : {}),
@@ -259,18 +400,36 @@ export function adaptPlanetaryBuildingTile(
       ...(feature.roofShape
         ? {
             roof: {
-              shape: (["flat", "gabled", "hipped", "pyramidal", "skillion"].includes(
-                feature.roofShape
-              )
-                ? feature.roofShape
-                : "flat") as "flat",
+              shape: supportedRoofShape(feature.roofShape),
               ...(feature.roofMaterial ? { material: feature.roofMaterial } : {}),
               ...(feature.roofColor ? { color: feature.roofColor } : {})
             }
           }
         : {}),
+      ...(compiledBasic && feature.authoritative !== undefined
+        ? { authoritative: feature.authoritative }
+        : {}),
+      ...(compiledBasic && feature.authorityTile ? { authorityTile: feature.authorityTile } : {}),
+      ...(compiledBasic && feature.hasParts !== undefined ? { hasParts: feature.hasParts } : {}),
+      ...(compiledBasic && feature.urban?.descriptorVersion === 1 ? { urban: feature.urban } : {}),
       semanticConfidence: 0.7
     });
   }
-  return [{ buildings, parts: [] }];
+  return [
+    {
+      buildings,
+      parts,
+      ...(compiledBasic
+        ? { compiledUrban: { compilerVersion: "u1" as const, mode: "compiled-basic" as const } }
+        : {})
+    }
+  ];
+}
+
+function supportedRoofShape(
+  value: string
+): "flat" | "gabled" | "hipped" | "pyramidal" | "skillion" {
+  return ["flat", "gabled", "hipped", "pyramidal", "skillion"].includes(value)
+    ? (value as "flat" | "gabled" | "hipped" | "pyramidal" | "skillion")
+    : "flat";
 }

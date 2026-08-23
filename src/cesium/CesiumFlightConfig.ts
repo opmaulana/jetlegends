@@ -4,6 +4,8 @@ import {
   SENTINEL2_ION_ASSET_ID,
   type EarthAtNightSettings
 } from "./PlanetImagery";
+import { readUrbanConfig } from "../world/urban/UrbanConfig";
+import type { UrbanConfig } from "../world/urban/UrbanTypes";
 
 /**
  * The corridor materialized by Stage 3A. Development only: production resolves
@@ -112,6 +114,8 @@ export interface CesiumFlightConfig {
   /** Overture-derived RoadGraph and BuildingGraph static world data. */
   semanticWorld: boolean;
   semanticWorldManifestUrl: string;
+  /** Product-facing urban pipeline gates. Defaults to the byte/visual-compatible legacy path. */
+  urban: UrbanConfig;
   /** Base visual-detail budget for Google Photorealistic 3D Tiles. */
   googleMaximumScreenSpaceError: number;
   /** Resident and overflow tile-cache budgets, in MiB. */
@@ -233,6 +237,7 @@ export function readCesiumFlightConfig(
     semanticWorld: readBoolean(environment.VITE_SEMANTIC_WORLD, DEFAULTS.semanticWorld),
     semanticWorldManifestUrl:
       environment.VITE_SEMANTIC_WORLD_MANIFEST_URL?.trim() || DEFAULTS.semanticWorldManifestUrl,
+    urban: readUrbanConfig(environment),
     googleMaximumScreenSpaceError: clamp(
       readNumber(
         environment.VITE_CESIUM_GOOGLE_MAXIMUM_SSE,

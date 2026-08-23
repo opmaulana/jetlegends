@@ -65,6 +65,22 @@ describe("blueprint construction is deferred, not lost", () => {
     expect(lazy).toEqual(expected);
   });
 
+  it("does not synthesize an urban descriptor on the legacy runtime path", () => {
+    const legacy = building("legacy", 51.47, -0.45);
+    expect(buildingBlueprint(legacy).urban).toBeUndefined();
+
+    const compiled = {
+      ...legacy,
+      urban: {
+        descriptorVersion: 1,
+        sourceId: legacy.id,
+        archetype: "slab",
+        morphology: "slab"
+      }
+    } as SemanticBuilding;
+    expect(buildingBlueprint(compiled).urban).toBe(compiled.urban);
+  });
+
   it("memoises so a second request rebuilds nothing", () => {
     const graph = new BuildingGraph();
     graph.activateTile("A", tile([building("a", 51.47, -0.45)]));

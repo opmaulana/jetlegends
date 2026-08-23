@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error server-side world module intentionally has no declaration bundle
-import { PlanetaryTileCompiler, owningTileFor, representativePoint } from "../../scripts/world/planetary-tile-compiler.mjs";
+import * as planetaryCompiler from "../../scripts/world/planetary-tile-compiler.mjs";
 // @ts-expect-error server-side world module intentionally has no declaration bundle
 import { semanticTileBoundsFor, webMercatorTileFor } from "../../scripts/world/tile-address.mjs";
 // @ts-expect-error server-side world module intentionally has no declaration bundle
 import { decodeSemanticTile } from "../../scripts/world/jlst.mjs";
+import { adaptPlanetaryBuildingTile } from "../../src/world/semantic/PlanetaryTileAdapter";
+
+const { PlanetaryTileCompiler, owningTileFor, representativePoint } = planetaryCompiler;
 
 const RELEASE = "2026-07-22.0";
 const REVISION = "jl-overture-2026-07-22.0-c1";
@@ -65,9 +68,24 @@ function buildFixture(): Fixture {
 
   return {
     connectors: [
-      { id: "conn-a", sources: [], bbox: bboxOf(centreA.longitude, centreA.latitude), geometry_json: point(centreA.longitude, centreA.latitude) },
-      { id: "conn-edge", sources: [], bbox: bboxOf(edgeLongitude, centreA.latitude), geometry_json: point(edgeLongitude, centreA.latitude) },
-      { id: "conn-b", sources: [], bbox: bboxOf(centreB.longitude, centreB.latitude), geometry_json: point(centreB.longitude, centreB.latitude) }
+      {
+        id: "conn-a",
+        sources: [],
+        bbox: bboxOf(centreA.longitude, centreA.latitude),
+        geometry_json: point(centreA.longitude, centreA.latitude)
+      },
+      {
+        id: "conn-edge",
+        sources: [],
+        bbox: bboxOf(edgeLongitude, centreA.latitude),
+        geometry_json: point(edgeLongitude, centreA.latitude)
+      },
+      {
+        id: "conn-b",
+        sources: [],
+        bbox: bboxOf(centreB.longitude, centreB.latitude),
+        geometry_json: point(centreB.longitude, centreB.latitude)
+      }
     ],
     segments: [
       // Wholly inside A.
@@ -233,6 +251,17 @@ function compilerFor(fixture: Fixture) {
   });
 }
 
+function urbanCompilerFor(fixture: Fixture) {
+  return new PlanetaryTileCompiler({
+    reader: fixtureReader(fixture),
+    release: RELEASE,
+    worldRevision: "jl-overture-2026-07-22.0-c2",
+    compilerVersion: "c2",
+    urbanMode: "compiled-basic",
+    scratchDir: "tmp/world-scratch-test"
+  });
+}
+
 interface CompiledTile {
   kind: string;
   address: { z: number; x: number; y: number };
@@ -272,8 +301,8 @@ describe("planetary tile compiler — ownership", () => {
     // building is still drawn when the tile that owns it is not resident.
     expect(straddle).toHaveLength(2);
 
-    // Identity: exactly one instance is authoritative, so only one enters the
-    // building identity system — no duplicate mesh, no double-lit footprint.
+    // Identity: exactly one copy is authoritative, so the semantic graph/index
+    // can select one owner even though U1 leaves tile-local rendering unchanged.
     expect(straddle.filter((feature) => feature.authoritative === true)).toHaveLength(1);
     expect(straddle.filter((feature) => feature.authoritative === false)).toHaveLength(1);
 
@@ -283,7 +312,9 @@ describe("planetary tile compiler — ownership", () => {
   });
 
   it("gives a boundary-crossing road one authority but geometry in every tile it enters", async () => {
-    const { tiles } = await compilerFor(buildFixture()).compileCluster({ targets: [TILE_A, TILE_B] });
+    const { tiles } = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B]
+    });
 
     const a = decodeSemanticTile(tileOf(tiles, "roads", TILE_A.x).bytes, "roads");
     const b = decodeSemanticTile(tileOf(tiles, "roads", TILE_B.x).bytes, "roads");
@@ -311,7 +342,9 @@ describe("planetary tile compiler — ownership", () => {
 
   it("never emits the same building twice as authoritative", async () => {
     // Coverage may repeat geometry; authority may not repeat identity.
-    const { tiles } = await compilerFor(buildFixture()).compileCluster({ targets: [TILE_A, TILE_B] });
+    const { tiles } = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B]
+    });
     const authoritative = [TILE_A, TILE_B].flatMap((target) => {
       const tile = tileOf(tiles, "buildings", target.x);
       return tile
@@ -324,7 +357,9 @@ describe("planetary tile compiler — ownership", () => {
   });
 
   it("preserves stable Overture ids rather than reassigning per tile", async () => {
-    const { tiles } = await compilerFor(buildFixture()).compileCluster({ targets: [TILE_A, TILE_B] });
+    const { tiles } = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B]
+    });
     const buildings = decodeSemanticTile(tileOf(tiles, "buildings", TILE_A.x).bytes, "buildings");
     for (const feature of buildings.features) {
       expect(feature.id).toMatch(/^bld-/);
@@ -332,13 +367,352 @@ describe("planetary tile compiler — ownership", () => {
   });
 
   it("keeps building parts with their building", async () => {
-    const { tiles } = await compilerFor(buildFixture()).compileCluster({ targets: [TILE_A, TILE_B] });
+    const { tiles } = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B]
+    });
     const a = decodeSemanticTile(tileOf(tiles, "buildings", TILE_A.x).bytes, "buildings");
     const withParts = a.features.find((f: { id: string }) => f.id === "bld-a");
 
     expect(withParts.parts).toHaveLength(2);
     // Deterministic order, not stream arrival order.
     expect(withParts.parts.map((p: { id: string }) => p.id)).toEqual(["part-a1", "part-a2"]);
+  });
+
+  it("carries the complete c2 part closure with every parent coverage copy", async () => {
+    const fixture = buildFixture();
+    const partLongitude = edgeLongitude + 0.0002;
+    fixture.parts.push({
+      id: "part-straddle-in-b",
+      building_id: "bld-straddle",
+      height: 20,
+      sources: [],
+      bbox: bboxOf(partLongitude, centreA.latitude, 0.00015),
+      geometry_json: JSON.stringify({
+        type: "Polygon",
+        coordinates: [
+          [
+            [partLongitude - 0.00015, centreA.latitude - 0.00015],
+            [partLongitude + 0.00015, centreA.latitude - 0.00015],
+            [partLongitude + 0.00015, centreA.latitude + 0.00015],
+            [partLongitude - 0.00015, centreA.latitude + 0.00015],
+            [partLongitude - 0.00015, centreA.latitude - 0.00015]
+          ]
+        ]
+      })
+    });
+    const { tiles } = await urbanCompilerFor(fixture).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    const a = decodeSemanticTile(tileOf(tiles, "buildings", TILE_A.x).bytes, "buildings");
+    const b = decodeSemanticTile(tileOf(tiles, "buildings", TILE_B.x).bytes, "buildings");
+    const parentA = a.features.find((feature: { id: string }) => feature.id === "bld-straddle");
+    const parentB = b.features.find((feature: { id: string }) => feature.id === "bld-straddle");
+    expect(parentA.parts.map((part: { id: string }) => part.id)).toContain("part-straddle-in-b");
+    expect(parentB.parts.map((part: { id: string }) => part.id)).toContain("part-straddle-in-b");
+    expect(parentA.parts).toEqual(parentB.parts);
+  });
+
+  it("keeps c2 coverage copies semantically identical to their authoritative parent", async () => {
+    const fixture = buildFixture();
+    fixture.parts.push({
+      id: "part-straddle",
+      building_id: "bld-straddle",
+      height: 18,
+      sources: [],
+      bbox: bboxOf(edgeLongitude, centreA.latitude, 0.00005),
+      geometry_json: JSON.stringify({
+        type: "Polygon",
+        coordinates: [
+          [
+            [edgeLongitude - 0.00005, centreA.latitude - 0.00005],
+            [edgeLongitude + 0.00005, centreA.latitude - 0.00005],
+            [edgeLongitude + 0.00005, centreA.latitude + 0.00005],
+            [edgeLongitude - 0.00005, centreA.latitude + 0.00005],
+            [edgeLongitude - 0.00005, centreA.latitude - 0.00005]
+          ]
+        ]
+      })
+    });
+    const { tiles, report } = await urbanCompilerFor(fixture).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    const copies = [TILE_A, TILE_B].map((target) => {
+      const envelope = decodeSemanticTile(tileOf(tiles, "buildings", target.x).bytes, "buildings");
+      return envelope.features.find((feature: { id: string }) => feature.id === "bld-straddle");
+    });
+    expect(copies.every((copy) => copy.parts?.[0]?.id === "part-straddle")).toBe(true);
+    expect(copies[0].urban).toEqual(copies[1].urban);
+    expect(report.coverageParts).toBeGreaterThan(0);
+  });
+});
+
+describe("planetary tile compiler — compiled urban U1", () => {
+  it("keeps explicit legacy mode byte-identical to the default c1 compiler", async () => {
+    const fixture = buildFixture();
+    const implicit = await compilerFor(fixture).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    const explicit = await new PlanetaryTileCompiler({
+      reader: fixtureReader(structuredClone(fixture)),
+      release: RELEASE,
+      worldRevision: REVISION,
+      compilerVersion: "c1",
+      urbanMode: "legacy",
+      scratchDir: "tmp/world-scratch-test"
+    }).compileCluster({ targets: [TILE_A, TILE_B], kinds: ["buildings"] });
+    expect(explicit.tiles.map((tile: CompiledTile) => tile.digest)).toEqual(
+      implicit.tiles.map((tile: CompiledTile) => tile.digest)
+    );
+    expect(
+      implicit.tiles.map((tile: CompiledTile) => ({
+        kind: tile.kind,
+        address: tile.address,
+        digest: tile.digest
+      }))
+    ).toEqual([
+      {
+        kind: "buildings",
+        address: { z: 13, x: 4085, y: 2725 },
+        digest: "de72e641ad7fbca0ac034fad23547fa7d5659bf2eea15267824d41c6a91c31f0"
+      },
+      {
+        kind: "buildings",
+        address: { z: 13, x: 4086, y: 2725 },
+        digest: "bb3172a10fc877d2cdb57e5237faa5300b3deb20f1464e67a465e1fb523e1ac1"
+      }
+    ]);
+  });
+
+  it("binds every compiler revision to one byte-producing urban schema", () => {
+    expect(
+      () =>
+        new PlanetaryTileCompiler({
+          reader: fixtureReader(buildFixture()),
+          release: RELEASE,
+          worldRevision: REVISION,
+          compilerVersion: "c1",
+          urbanMode: "compiled-basic",
+          scratchDir: "tmp/world-scratch-test"
+        })
+    ).toThrow(/canonical urban mode legacy/);
+
+    expect(
+      () =>
+        new PlanetaryTileCompiler({
+          reader: fixtureReader(buildFixture()),
+          release: RELEASE,
+          worldRevision: "jl-overture-2026-07-22.0-c2",
+          compilerVersion: "c2",
+          urbanMode: "legacy",
+          scratchDir: "tmp/world-scratch-test"
+        })
+    ).toThrow(/canonical urban mode compiled-basic/);
+
+    expect(
+      () =>
+        new PlanetaryTileCompiler({
+          reader: fixtureReader(buildFixture()),
+          release: RELEASE,
+          worldRevision: REVISION,
+          compilerVersion: "c2",
+          urbanMode: "compiled-basic",
+          scratchDir: "tmp/world-scratch-test"
+        })
+    ).toThrow(/matching immutable world revision/);
+  });
+
+  it("makes omitted c2 mode canonical compiled-basic bytes", async () => {
+    const explicit = await urbanCompilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A],
+      kinds: ["buildings"]
+    });
+    const implicit = await new PlanetaryTileCompiler({
+      reader: fixtureReader(buildFixture()),
+      release: RELEASE,
+      worldRevision: "jl-overture-2026-07-22.0-c2",
+      compilerVersion: "c2",
+      scratchDir: "tmp/world-scratch-test"
+    }).compileCluster({ targets: [TILE_A], kinds: ["buildings"] });
+
+    expect(implicit.tiles[0].digest).toBe(explicit.tiles[0].digest);
+  });
+
+  it("retains canonical names and provenance and emits deterministic descriptors", async () => {
+    const fixture = buildFixture();
+    Object.assign(fixture.buildings[0], {
+      names: { primary: "Terminal House" },
+      sources: [
+        {
+          dataset: "OpenStreetMap",
+          record_id: "w123@4",
+          license: "ODbL-1.0",
+          property: "/properties/height",
+          confidence: 0.95
+        }
+      ]
+    });
+    const first = await urbanCompilerFor(fixture).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    const second = await urbanCompilerFor(structuredClone(fixture)).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    expect(tileOf(first.tiles, "buildings", TILE_A.x).digest).toBe(
+      tileOf(second.tiles, "buildings", TILE_A.x).digest
+    );
+    const envelope = decodeSemanticTile(
+      tileOf(first.tiles, "buildings", TILE_A.x).bytes,
+      "buildings"
+    );
+    expect(envelope).toMatchObject({
+      urbanCompilerVersion: "u1",
+      urbanMode: "compiled-basic"
+    });
+    const building = envelope.features.find((feature: { id: string }) => feature.id === "bld-a");
+    expect(building).toMatchObject({
+      name: "Terminal House",
+      urban: {
+        descriptorVersion: 1,
+        sourceId: "bld-a",
+        buildingClass: "residential",
+        footprintClass: "multipart"
+      }
+    });
+    expect(building.source[0]).toMatchObject({
+      dataset: "OpenStreetMap",
+      recordId: "w123@4",
+      license: "ODbL-1.0",
+      property: "/properties/height",
+      confidence: 0.95
+    });
+  });
+
+  it("canonically orders extended provenance records with identical source ids", async () => {
+    const fixture = buildFixture();
+    fixture.buildings[0].sources = [
+      {
+        dataset: "OpenStreetMap",
+        record_id: "w123@4",
+        update_time: "2026-07-21T00:00:00Z",
+        license: "ODbL-1.0",
+        property: "/properties/height",
+        confidence: 0.95
+      },
+      {
+        dataset: "OpenStreetMap",
+        record_id: "w123@4",
+        update_time: "2026-07-20T00:00:00Z",
+        license: "ODbL-1.0",
+        property: "/properties/num_floors",
+        confidence: 0.7
+      }
+    ];
+    const reversed = structuredClone(fixture);
+    (reversed.buildings[0].sources as Record<string, unknown>[]).reverse();
+
+    const forwardBuild = await urbanCompilerFor(fixture).compileCluster({
+      targets: [TILE_A],
+      kinds: ["buildings"]
+    });
+    const reverseBuild = await urbanCompilerFor(reversed).compileCluster({
+      targets: [TILE_A],
+      kinds: ["buildings"]
+    });
+
+    expect(forwardBuild.tiles[0].digest).toBe(reverseBuild.tiles[0].digest);
+    const envelope = decodeSemanticTile(forwardBuild.tiles[0].bytes, "buildings");
+    const source = envelope.features.find(
+      (feature: { id: string }) => feature.id === "bld-a"
+    ).source;
+    expect(source.map((entry: { property: string }) => entry.property)).toEqual([
+      "/properties/num_floors",
+      "/properties/height"
+    ]);
+  });
+
+  it("keeps c2 road bytes identical to the certified c1 compiler", async () => {
+    const c1 = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["roads"]
+    });
+    const c2 = await urbanCompilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["roads"]
+    });
+    expect(c2.tiles.map((tile: CompiledTile) => tile.digest)).toEqual(
+      c1.tiles.map((tile: CompiledTile) => tile.digest)
+    );
+    expect(c1.tiles.map((tile: CompiledTile) => tile.digest)).toEqual([
+      "d27edc4101b71aa80038dd9d4f2d7bab3ffa7e7d761e7a3a25c706a4628b2e65",
+      "7330c817e2d87df1daac3d8cc777360e914213d0201926bc6cbeb1e0b6579e3e"
+    ]);
+  });
+
+  it("filters non-footprint c2 records before emitting a trusted adapter envelope", async () => {
+    const fixture = buildFixture();
+    fixture.buildings.push(
+      {
+        id: "bad-building-line",
+        sources: [],
+        bbox: bboxOf(centreA.longitude, centreA.latitude),
+        geometry_json: JSON.stringify({
+          type: "LineString",
+          coordinates: [
+            [centreA.longitude, centreA.latitude],
+            [centreA.longitude + 0.0001, centreA.latitude]
+          ]
+        })
+      },
+      {
+        id: "bad-building-polygon",
+        sources: [],
+        bbox: bboxOf(centreA.longitude, centreA.latitude),
+        geometry_json: JSON.stringify({
+          type: "Polygon",
+          coordinates: [[[centreA.longitude, centreA.latitude]]]
+        })
+      }
+    );
+    fixture.parts.push({
+      id: "bad-part-line",
+      building_id: "bld-a",
+      sources: [],
+      bbox: bboxOf(centreA.longitude, centreA.latitude),
+      geometry_json: JSON.stringify({
+        type: "LineString",
+        coordinates: [
+          [centreA.longitude, centreA.latitude],
+          [centreA.longitude + 0.0001, centreA.latitude]
+        ]
+      })
+    });
+
+    const { tiles, report } = await urbanCompilerFor(fixture).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+    const envelope = decodeSemanticTile(tileOf(tiles, "buildings", TILE_A.x).bytes, "buildings");
+    expect(envelope.features.map((feature: { id: string }) => feature.id)).not.toContain(
+      "bad-building-line"
+    );
+    expect(envelope.features.map((feature: { id: string }) => feature.id)).not.toContain(
+      "bad-building-polygon"
+    );
+    expect(
+      envelope.features.flatMap((feature: { parts?: { id: string }[] }) => feature.parts ?? [])
+    ).not.toContainEqual(expect.objectContaining({ id: "bad-part-line" }));
+    expect(report.malformedByReason).toMatchObject({
+      "building:non-footprint-geometry": 2,
+      "building_part:non-footprint-geometry": 1
+    });
+    expect(() =>
+      adaptPlanetaryBuildingTile(envelope, { urbanMode: "compiled-basic" })
+    ).not.toThrow();
   });
 });
 
@@ -399,6 +773,71 @@ describe("planetary tile compiler — determinism across build shape", () => {
     }
   });
 
+  it("keeps c2 tile bytes independent of a cluster-expanded part query", async () => {
+    const fixture = buildFixture();
+    const boundsA = semanticTileBoundsFor(TILE_A);
+    const farLongitude = boundsA.east + 0.025;
+    const wideParent = fixture.buildings.find((building) => building.id === "bld-straddle")!;
+    wideParent.bbox = {
+      xmin: edgeLongitude - 0.0004,
+      xmax: farLongitude + 0.0004,
+      ymin: centreA.latitude - 0.0002,
+      ymax: centreA.latitude + 0.0002
+    };
+    wideParent.geometry_json = JSON.stringify({
+      type: "Polygon",
+      coordinates: [
+        [
+          [edgeLongitude - 0.0004, centreA.latitude - 0.0002],
+          [farLongitude + 0.0004, centreA.latitude - 0.0002],
+          [farLongitude + 0.0004, centreA.latitude + 0.0002],
+          [edgeLongitude - 0.0004, centreA.latitude + 0.0002],
+          [edgeLongitude - 0.0004, centreA.latitude - 0.0002]
+        ]
+      ]
+    });
+    fixture.parts.push({
+      id: "part-visible-only-in-b",
+      building_id: "bld-straddle",
+      height: 24,
+      sources: [],
+      bbox: bboxOf(farLongitude, centreA.latitude, 0.00015),
+      geometry_json: JSON.stringify({
+        type: "Polygon",
+        coordinates: [
+          [
+            [farLongitude - 0.00015, centreA.latitude - 0.00015],
+            [farLongitude + 0.00015, centreA.latitude - 0.00015],
+            [farLongitude + 0.00015, centreA.latitude + 0.00015],
+            [farLongitude - 0.00015, centreA.latitude + 0.00015],
+            [farLongitude - 0.00015, centreA.latitude - 0.00015]
+          ]
+        ]
+      })
+    });
+
+    const alone = await urbanCompilerFor(structuredClone(fixture)).compileCluster({
+      targets: [TILE_A],
+      kinds: ["buildings"]
+    });
+    const clustered = await urbanCompilerFor(structuredClone(fixture)).compileCluster({
+      targets: [TILE_A, TILE_B],
+      kinds: ["buildings"]
+    });
+
+    expect(tileOf(alone.tiles, "buildings", TILE_A.x).digest).toBe(
+      tileOf(clustered.tiles, "buildings", TILE_A.x).digest
+    );
+    const a = decodeSemanticTile(tileOf(clustered.tiles, "buildings", TILE_A.x).bytes, "buildings");
+    const b = decodeSemanticTile(tileOf(clustered.tiles, "buildings", TILE_B.x).bytes, "buildings");
+    const parentA = a.features.find((feature: { id: string }) => feature.id === "bld-straddle");
+    const parentB = b.features.find((feature: { id: string }) => feature.id === "bld-straddle");
+    expect(parentA.parts).toEqual(parentB.parts);
+    expect(parentB.parts.map((part: { id: string }) => part.id)).toContain(
+      "part-visible-only-in-b"
+    );
+  });
+
   it("is unaffected by the order records arrive in", async () => {
     const forward = buildFixture();
     const reversed = buildFixture();
@@ -417,7 +856,9 @@ describe("planetary tile compiler — determinism across build shape", () => {
   });
 
   it("emits tiles whose declared address matches the target", async () => {
-    const { tiles } = await compilerFor(buildFixture()).compileCluster({ targets: [TILE_A, TILE_B] });
+    const { tiles } = await compilerFor(buildFixture()).compileCluster({
+      targets: [TILE_A, TILE_B]
+    });
     for (const tile of tiles) {
       const envelope = decodeSemanticTile(tile.bytes, tile.kind);
       expect(envelope.address).toEqual(tile.address);

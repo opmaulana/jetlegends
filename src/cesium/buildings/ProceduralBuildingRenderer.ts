@@ -31,6 +31,8 @@ import {
   rankBuildingsByHeight,
   selectEligiblePrefix
 } from "../../world/buildings/BuildingHeightRanking";
+import { readUrbanConfig } from "../../world/urban/UrbanConfig";
+import type { UrbanConfig } from "../../world/urban/UrbanTypes";
 
 interface RenderedBuildingTile {
   irregularChunks: number;
@@ -45,11 +47,18 @@ interface RenderedBuildingTile {
   candidateSignature: string;
   obstruction?: BillboardCollection;
   obstructionProfiles: readonly BuildingObstructionProfile[];
+  compiledUrbanDescriptors: number;
+  landmarkBuildings: number;
+  urbanArchetypeBuckets: readonly string[];
 }
 
 const MAX_IRREGULAR_BUILDINGS_PER_CHUNK = 1_024;
 
 export interface ProceduralBuildingStats {
+  urbanMode: UrbanConfig["mode"];
+  compiledUrbanDescriptors: number;
+  landmarkBuildings: number;
+  urbanArchetypeBuckets: number;
   tiles: number;
   buildings: number;
   simpleInstances: number;
@@ -251,7 +260,13 @@ export class ProceduralBuildingRenderer {
   /** Immutable per-tile admission data, keyed by the tile object revision. */
   private readonly admissionCache = new WeakMap<
     BuildingGraphTile,
-    { identities: SemanticBuilding[]; ranked: SemanticBuilding[] }
+    {
+      identities: SemanticBuilding[];
+      ranked: SemanticBuilding[];
+      compiledUrbanDescriptors: number;
+      landmarkBuildings: number;
+      urbanArchetypeBuckets: readonly string[];
+    }
   >();
   private pendingGeometryStartedAt: number | null = null;
   private readonly drawSuppressed =
@@ -300,7 +315,10 @@ export class ProceduralBuildingRenderer {
     }
   };
 
-  constructor(private readonly viewer: Viewer) {
+  constructor(
+    private readonly viewer: Viewer,
+    private readonly urbanConfig: UrbanConfig = readUrbanConfig()
+  ) {
     this.simple = new BuildingChunkManager(viewer);
   }
 
@@ -341,25 +359,51 @@ export class ProceduralBuildingRenderer {
     } else {
       this.lifecycle.identityCacheMisses += 1;
       this.lifecycle.rankCacheMisses += 1;
-      const parts = new Map<string, SemanticBuildingPart[]>();
-      for (const part of tile.parts) {
-        const collection = parts.get(part.buildingId) ?? [];
-        collection.push(part);
-        parts.set(part.buildingId, collection);
+      const compiledBasicTile = tile.compiledUrban?.compilerVersion === "u1";
+      const expanded = compiledBasicTile
+        ? [...tile.buildings]
+        : (() => {
+            const parts = new Map<string, SemanticBuildingPart[]>();
+            for (const part of tile.parts) {
+              const collection = parts.get(part.buildingId) ?? [];
+              collection.push(part);
+              parts.set(part.buildingId, collection);
+            }
+            return tile.buildings.flatMap((building) => {
+              const buildingParts = building.parts ?? parts.get(building.id) ?? [];
+              return buildingParts.length > 0
+                ? buildingParts.map((part) => partAsBuilding(part, building))
+                : [building];
+            });
+          })();
+      let compiledUrbanDescriptors = 0;
+      let landmarkBuildings = 0;
+      let urbanArchetypeBuckets: Set<string> | undefined;
+      if (this.urbanConfig.enabled) {
+        if (this.urbanConfig.useCompiledTiles) urbanArchetypeBuckets = new Set();
+        for (const building of expanded) {
+          if (!building.urban) continue;
+          compiledUrbanDescriptors += 1;
+          if (this.urbanConfig.useLandmarks && building.urban.landmark) landmarkBuildings += 1;
+          if (this.urbanConfig.useCompiledTiles) {
+            urbanArchetypeBuckets?.add(building.urban.archetype);
+          }
+        }
       }
-      const expanded = tile.buildings.flatMap((building) => {
-        const buildingParts = building.parts ?? parts.get(building.id) ?? [];
-        return buildingParts.length > 0
-          ? buildingParts.map((part) => partAsBuilding(part, building))
-          : [building];
-      });
       // One canonical order serves both selections; they share a comparator.
-      admissionData = { identities: expanded, ranked: rankBuildingsByHeight(expanded) };
+      admissionData = {
+        identities: expanded,
+        ranked: rankBuildingsByHeight(expanded),
+        compiledUrbanDescriptors,
+        landmarkBuildings,
+        urbanArchetypeBuckets: urbanArchetypeBuckets ? [...urbanArchetypeBuckets].sort() : []
+      };
       this.lifecycle.rankBuilds += 1;
       this.admissionCache.set(tile, admissionData);
     }
     const identities = admissionData.identities;
     const ranked = admissionData.ranked;
+    const { compiledUrbanDescriptors, landmarkBuildings, urbanArchetypeBuckets } = admissionData;
     this.recordTiming(this.lifecycle.phases.identities, identitiesStartedAt);
     this.lifecycle.identitiesConstructed += identities.length;
 
@@ -395,19 +439,19 @@ export class ProceduralBuildingRenderer {
     // filter -> sort -> slice produced, without the second sort or the full
     // eligibility sweep. Frozen by tests/unit/buildingSelectionGolden.test.ts.
     const classificationStartedAt = performance.now();
-    const remainingStructural = Math.max(
-      0,
-      this.maximumStructuralBuildings - otherStructural
-    );
+    const remainingStructural = Math.max(0, this.maximumStructuralBuildings - otherStructural);
     const structural =
       this.massingOnly || remainingStructural === 0
         ? { selected: [] as SemanticBuilding[], inspected: 0 }
-        : selectEligiblePrefix(ranked, remainingStructural, (building) =>
-            representationForBuilding(building, {
-              osmTilesetHealthy,
-              proceduralEnabled: true,
-              premiumMatched: premiumMatch?.(building) ?? false
-            }) === "procedural"
+        : selectEligiblePrefix(
+            ranked,
+            remainingStructural,
+            (building) =>
+              representationForBuilding(building, {
+                osmTilesetHealthy,
+                proceduralEnabled: true,
+                premiumMatched: premiumMatch?.(building) ?? false
+              }) === "procedural"
           );
     const candidates = structural.selected;
     this.recordTiming(this.lifecycle.phases.classification, classificationStartedAt);
@@ -450,7 +494,10 @@ export class ProceduralBuildingRenderer {
         fullVertexCost: 0,
         massingSignature,
         candidateSignature,
-        obstructionProfiles: []
+        obstructionProfiles: [],
+        compiledUrbanDescriptors,
+        landmarkBuildings,
+        urbanArchetypeBuckets
       });
       this.lifecycle.admissions += 1;
       return;
@@ -682,7 +729,10 @@ export class ProceduralBuildingRenderer {
       massingSignature,
       candidateSignature,
       obstruction: hasObstruction ? obstruction : undefined,
-      obstructionProfiles
+      obstructionProfiles,
+      compiledUrbanDescriptors,
+      landmarkBuildings,
+      urbanArchetypeBuckets
     });
     this.lifecycle.admissions += 1;
   }
@@ -812,6 +862,9 @@ export class ProceduralBuildingRenderer {
     let fullBuildings = 0;
     let batches = 0;
     let obstructionLights = 0;
+    let compiledUrbanDescriptors = 0;
+    let landmarkBuildings = 0;
+    const urbanArchetypeBuckets = new Set<string>();
     for (const tile of this.tiles.values()) {
       buildings += tile.buildingCount;
       simpleInstances += tile.simpleCount;
@@ -826,9 +879,16 @@ export class ProceduralBuildingRenderer {
         Number(tile.simpleCount > 0) +
         tile.irregularChunks;
       obstructionLights += tile.obstruction?.length ?? 0;
+      compiledUrbanDescriptors += tile.compiledUrbanDescriptors;
+      landmarkBuildings += tile.landmarkBuildings;
+      for (const archetype of tile.urbanArchetypeBuckets) urbanArchetypeBuckets.add(archetype);
     }
     const chunks = this.simple.stats;
     return {
+      urbanMode: this.urbanConfig.mode,
+      compiledUrbanDescriptors,
+      landmarkBuildings,
+      urbanArchetypeBuckets: urbanArchetypeBuckets.size,
       tiles: this.tiles.size,
       buildings,
       simpleInstances,

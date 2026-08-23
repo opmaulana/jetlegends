@@ -65,4 +65,22 @@ describe("building render batching", () => {
       buildings.map((candidate) => candidate.id)
     );
   });
+
+  it("keeps compiled-basic admissions parent-only while preserving source objects", () => {
+    const buildings = Array.from({ length: 7_501 }, (_, index) => building(index, 3));
+    const tile: BuildingGraphTile = {
+      buildings,
+      parts: buildings.flatMap((candidate) => candidate.parts ?? []),
+      compiledUrban: { compilerVersion: "u1", mode: "compiled-basic" }
+    };
+    const jobs = splitBuildingAdmissions("14/4824/6158", tile, 0, false);
+
+    expect(jobs).toHaveLength(2);
+    expect(jobs[0].feature.buildings).toHaveLength(MAX_BUILDING_IDENTITIES_PER_ADMISSION);
+    expect(jobs[1].feature.buildings).toHaveLength(1);
+    expect(jobs.every((job) => job.feature.parts.length === 0)).toBe(true);
+    expect(jobs.every((job) => job.feature.compiledUrban?.compilerVersion === "u1")).toBe(true);
+    expect(jobs[0].feature.buildings[0]).toBe(buildings[0]);
+    expect(jobs[0].feature.buildings[0].parts).toHaveLength(3);
+  });
 });

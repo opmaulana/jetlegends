@@ -6,6 +6,7 @@ import {
   RegionalCharacterField,
   type RegionalCharacterProfile
 } from "../character/RegionalCharacterField";
+import type { UrbanBuildingDescriptor } from "../urban/UrbanTypes";
 
 export type BuildingVisualTier =
   | "settlement"
@@ -30,6 +31,7 @@ export interface BuildingBlueprint {
   nightProfileSeed: number;
   authoritative: boolean;
   grammar: BuildingGrammarSample;
+  urban?: UrbanBuildingDescriptor;
 }
 
 export interface BuildingWorldRadii {
@@ -76,8 +78,7 @@ export function buildingBlueprint(
   const fit = fitSimpleBuilding(building);
   const dimensions = inferBuildingDimensions(building);
   const seed = stableBuildingSeed(building.id);
-  const character = regionalCharacter
-    ?? new RegionalCharacterField().sampleAt(latitude, longitude);
+  const character = regionalCharacter ?? new RegionalCharacterField().sampleAt(latitude, longitude);
   return {
     id: building.id,
     longitude,
@@ -91,8 +92,11 @@ export function buildingBlueprint(
     styleSeed: stableBuildingSeed(`${building.id}:style`),
     roofSeed: stableBuildingSeed(`${building.id}:roof`),
     nightProfileSeed: seed,
-    authoritative: !building.sources.some((source) => source.dataset.includes("synthetic fallback")),
-    grammar: buildingGrammar(building, character)
+    authoritative: !building.sources.some((source) =>
+      source.dataset.includes("synthetic fallback")
+    ),
+    grammar: buildingGrammar(building, character),
+    ...(building.urban ? { urban: building.urban } : {})
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { BuildingGraph } from "../../src/world/buildings/BuildingGraph";
+import { BuildingGraph, buildingActivationProfile } from "../../src/world/buildings/BuildingGraph";
 import { BuildingSpatialIndex } from "../../src/world/buildings/BuildingSpatialIndex";
 import type { BuildingGraphTile, SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
 
@@ -51,6 +51,17 @@ function graphTile(buildings: SemanticBuilding[], parts: unknown[] = []): Buildi
   return { buildings, parts } as unknown as BuildingGraphTile;
 }
 
+function compiledGraphTile(
+  buildings: SemanticBuilding[],
+  parts: unknown[] = []
+): BuildingGraphTile {
+  return {
+    buildings,
+    parts,
+    compiledUrban: { compilerVersion: "u1", mode: "compiled-basic" }
+  } as unknown as BuildingGraphTile;
+}
+
 /** Drive both the graph and the index from the same mutation, as production does. */
 function activate(
   graph: BuildingGraph,
@@ -82,7 +93,12 @@ describe("spatial index mirrors BuildingGraph authority", () => {
   it("matches after a single activation", () => {
     const graph = new BuildingGraph();
     const index = new BuildingSpatialIndex();
-    activate(graph, index, "A", graphTile([building("a", 51.47, -0.45), building("b", 51.48, -0.44)]));
+    activate(
+      graph,
+      index,
+      "A",
+      graphTile([building("a", 51.47, -0.45), building("b", 51.48, -0.44)])
+    );
     expectParity(graph, index);
   });
 
@@ -91,7 +107,7 @@ describe("spatial index mirrors BuildingGraph authority", () => {
     const graph = new BuildingGraph();
     const index = new BuildingSpatialIndex();
     const objectA = building("X", 51.47, -0.45);
-    const objectB = building("X", 51.52, -0.40);
+    const objectB = building("X", 51.52, -0.4);
 
     activate(graph, index, "A", graphTile([objectA]));
     expectParity(graph, index);
@@ -110,6 +126,116 @@ describe("spatial index mirrors BuildingGraph authority", () => {
     deactivate(graph, index, "B");
     expectParity(graph, index);
     expect(index.authoritativeCount).toBe(0);
+  });
+
+  it("keeps c2 authority stable when a coverage tile activates or unloads", () => {
+    const graph = new BuildingGraph();
+    const index = new BuildingSpatialIndex();
+    const coverage = Object.assign(building("X", 51.52, -0.4), {
+      authoritative: false,
+      authorityTile: "13/4084/2722"
+    });
+    const authoritative = Object.assign(building("X", 51.47, -0.45), {
+      authoritative: true,
+      authorityTile: "13/4084/2722"
+    });
+
+    activate(graph, index, "13/4084/2723:0", compiledGraphTile([coverage]));
+    activate(graph, index, "13/4084/2722:0", compiledGraphTile([authoritative]));
+    expectParity(graph, index);
+    expect(graph.values()[0].authoritative).toBe(true);
+
+    deactivate(graph, index, "13/4084/2723:0");
+    expectParity(graph, index);
+    expect(graph.values()[0].authoritative).toBe(true);
+
+    deactivate(graph, index, "13/4084/2722:0");
+    expectParity(graph, index);
+    expect(graph.buildingCount).toBe(0);
+  });
+
+  it("falls back to a resident c2 coverage copy when the authority tile unloads", () => {
+    const graph = new BuildingGraph();
+    const index = new BuildingSpatialIndex();
+    const authoritative = Object.assign(building("X", 51.47, -0.45), {
+      authoritative: true,
+      authorityTile: "13/4084/2722"
+    });
+    const coverage = Object.assign(building("X", 51.52, -0.4), {
+      authoritative: false,
+      authorityTile: "13/4084/2722"
+    });
+
+    activate(graph, index, "13/4084/2722:0", compiledGraphTile([authoritative]));
+    activate(graph, index, "13/4084/2723:0", compiledGraphTile([coverage]));
+    expectParity(graph, index);
+    expect(graph.values()[0].authoritative).toBe(true);
+
+    deactivate(graph, index, "13/4084/2722:0");
+    expectParity(graph, index);
+    expect(graph.values()[0].authoritative).toBe(false);
+
+    deactivate(graph, index, "13/4084/2723:0");
+    expectParity(graph, index);
+    expect(graph.buildingCount).toBe(0);
+  });
+
+  it("retains c2 part membership until its final owning tile unloads", () => {
+    const graph = new BuildingGraph();
+    const index = new BuildingSpatialIndex();
+    const authoritative = Object.assign(building("X", 51.47, -0.45), {
+      authoritative: true,
+      authorityTile: "13/4084/2722"
+    });
+    const coverage = Object.assign(building("X", 51.47, -0.45), {
+      authoritative: false,
+      authorityTile: "13/4084/2722"
+    });
+    const part = {
+      id: "X:spire",
+      buildingId: "X",
+      footprint: authoritative.footprint,
+      sources: []
+    };
+
+    activate(graph, index, "13/4084/2722:0", compiledGraphTile([authoritative], [part]));
+    activate(graph, index, "13/4084/2723:0", compiledGraphTile([coverage], [{ ...part }]));
+    expect(graph.partCount).toBe(1);
+    expect(graph.hasPart(part.id)).toBe(true);
+
+    deactivate(graph, index, "13/4084/2722:0");
+    expectParity(graph, index);
+    expect(graph.hasBuilding("X")).toBe(true);
+    expect(graph.hasPart(part.id)).toBe(true);
+
+    deactivate(graph, index, "13/4084/2723:0");
+    expectParity(graph, index);
+    expect(graph.hasBuilding("X")).toBe(false);
+    expect(graph.hasPart(part.id)).toBe(false);
+  });
+
+  it("counts fallback add operations produced while replacing a c2 authority tile", () => {
+    const graph = new BuildingGraph();
+    const index = new BuildingSpatialIndex();
+    const authority = Object.assign(building("X", 51.47, -0.45), {
+      authoritative: true,
+      authorityTile: "13/4084/2722"
+    });
+    const coverage = Object.assign(building("X", 51.52, -0.4), {
+      authoritative: false,
+      authorityTile: "13/4084/2722"
+    });
+    activate(graph, index, "13/4084/2722:0", compiledGraphTile([authority]));
+    activate(graph, index, "13/4084/2723:0", compiledGraphTile([coverage]));
+    const before = buildingActivationProfile.opAdds;
+
+    const mutation = graph.activateTile(
+      "13/4084/2722:0",
+      compiledGraphTile([{ ...authority, heightMeters: 99 }])
+    );
+
+    expect(mutation.ops.filter((op) => op.kind === "add")).toHaveLength(2);
+    expect(buildingActivationProfile.opAdds - before).toBe(2);
   });
 
   // §12: protects against the 173 index-only ids seen live.
@@ -151,7 +277,7 @@ describe("spatial index mirrors BuildingGraph authority", () => {
     const index = new BuildingSpatialIndex();
     activate(graph, index, "A", graphTile([building("m", 51.47, -0.45)]));
     const before = index.authoritativeObject("m");
-    activate(graph, index, "A", graphTile([building("m", 52.10, 0.30)]));
+    activate(graph, index, "A", graphTile([building("m", 52.1, 0.3)]));
     const after = index.authoritativeObject("m");
     expect(after).not.toBe(before);
     expectParity(graph, index);

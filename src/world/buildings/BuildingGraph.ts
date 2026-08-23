@@ -2,6 +2,7 @@ import type { SourceIdentity } from "../semantic";
 import type { GeoPoint } from "../roads";
 import { buildingBlueprint, type BuildingBlueprint } from "./BuildingWorldLod";
 import type { RegionalCharacterField } from "../character/RegionalCharacterField";
+import type { UrbanBuildingDescriptor } from "../urban/UrbanTypes";
 
 export interface BuildingPolygon {
   outer: readonly GeoPoint[];
@@ -59,6 +60,8 @@ export interface SemanticBuildingPart {
 
 export interface SemanticBuilding {
   id: string;
+  /** Canonical primary source name retained for landmark matching. */
+  name?: string;
   footprint: BuildingFootprint;
   parts?: readonly SemanticBuildingPart[];
   sources: readonly SourceIdentity[];
@@ -73,12 +76,23 @@ export interface SemanticBuilding {
   facadeMaterial?: string;
   facadeColor?: string;
   roof?: BuildingRoofDescriptor;
+  /** Planetary ownership metadata; coverage copies retain the same stable id. */
+  authoritative?: boolean;
+  authorityTile?: string;
+  hasParts?: boolean;
+  /** Optional compiler-produced U1 descriptor. Legacy c1 tiles omit it. */
+  urban?: UrbanBuildingDescriptor;
   semanticConfidence: number;
 }
 
 export interface BuildingGraphTile {
   buildings: readonly SemanticBuilding[];
   parts: readonly SemanticBuildingPart[];
+  /** Trusted only when emitted by the validated c2 planetary adapter. */
+  compiledUrban?: Readonly<{
+    compilerVersion: "u1";
+    mode: "compiled-basic";
+  }>;
 }
 
 export function isBuildingFootprint(footprint: BuildingFootprint): boolean {
@@ -167,11 +181,54 @@ if (import.meta.env.DEV && typeof globalThis !== "undefined") {
   };
 }
 
+function hasAuthorityMetadata(building: SemanticBuilding): boolean {
+  return building.authoritative !== undefined || building.authorityTile !== undefined;
+}
+
+function preferredAuthorityCandidate(
+  candidates: ReadonlyMap<string, SemanticBuilding>
+): SemanticBuilding | undefined {
+  let selected: { key: string; building: SemanticBuilding; score: number } | undefined;
+  for (const [key, building] of candidates) {
+    const tileKey = key.split(":", 1)[0];
+    const score =
+      building.authoritative === true
+        ? 3
+        : building.authoritative === false
+          ? 1
+          : building.authorityTile === tileKey
+            ? 2
+            : 0;
+    if (!selected || score > selected.score || (score === selected.score && key < selected.key)) {
+      selected = { key, building, score };
+    }
+  }
+  return selected?.building;
+}
+
+function preferredPartCandidate(
+  candidates: ReadonlyMap<string, SemanticBuildingPart>
+): SemanticBuildingPart | undefined {
+  let selectedKey: string | undefined;
+  let selected: SemanticBuildingPart | undefined;
+  for (const [key, part] of candidates) {
+    if (selectedKey === undefined || key < selectedKey) {
+      selectedKey = key;
+      selected = part;
+    }
+  }
+  return selected;
+}
+
 export class BuildingGraph {
   private readonly tiles = new Map<string, readonly SemanticBuilding[]>();
+  private readonly tileParts = new Map<string, readonly SemanticBuildingPart[]>();
   private readonly buildings = new Map<string, SemanticBuilding>();
   private readonly blueprints = new Map<string, BuildingBlueprint>();
   private readonly parts = new Map<string, SemanticBuildingPart>();
+  /** Only c2 authority-aware identities use multi-owner lifetime; c1 remains unchanged. */
+  private readonly authorityOwners = new Map<string, Map<string, SemanticBuilding>>();
+  private readonly authorityPartOwners = new Map<string, Map<string, SemanticBuildingPart>>();
 
   constructor(private readonly regionalCharacter?: RegionalCharacterField) {}
 
@@ -179,14 +236,24 @@ export class BuildingGraph {
     const profile = buildingActivationProfile;
     const startedAt = performance.now();
     const mutation = this.deactivateTile(key);
-    const selfClearRemovals = mutation.ops.length;
+    let selfClearAdds = 0;
+    let selfClearRemovals = 0;
+    for (const op of mutation.ops) {
+      if (op.kind === "add") selfClearAdds += 1;
+      else selfClearRemovals += 1;
+    }
+    let activationAdds = 0;
+    let activationRemoves = 0;
     const afterSelfClear = performance.now();
+    const authorityAwareTile = tile.compiledUrban?.compilerVersion === "u1";
     const byParent = new Map<string, SemanticBuildingPart[]>();
+    const authorityParts: SemanticBuildingPart[] | undefined = authorityAwareTile ? [] : undefined;
     let footprintValidParts = 0;
     for (const part of tile.parts) {
       if (!isBuildingFootprint(part.footprint)) continue;
       footprintValidParts += 1;
-      this.parts.set(part.id, part);
+      if (authorityParts) authorityParts.push(part);
+      else this.parts.set(part.id, part);
       const collection = byParent.get(part.buildingId) ?? [];
       collection.push(part);
       byParent.set(part.buildingId, collection);
@@ -198,21 +265,52 @@ export class BuildingGraph {
     }));
     const afterTransform = performance.now();
     this.tiles.set(key, accepted);
+    if (authorityParts) this.tileParts.set(key, authorityParts);
     let replacements = 0;
+    let freshAdds = 0;
     const vertices = 0;
     // Pass 1: authoritative map mutation and delta construction only.
     for (const building of accepted) {
-      // `set` replaces any existing object under this id. The index must see
-      // that as remove(previous) + add(current), because the two objects can
-      // differ in footprint, resolved parts and archetype even though the
-      // authoritative cardinality is unchanged.
       const previous = this.buildings.get(building.id);
-      if (previous) {
-        mutation.ops.push({ kind: "remove", building: previous });
-        replacements += 1;
+      if (authorityAwareTile) {
+        const owners = this.authorityOwners.get(building.id) ?? new Map();
+        owners.set(key, building);
+        this.authorityOwners.set(building.id, owners);
+        const preferred = preferredAuthorityCandidate(owners);
+        if (preferred !== previous) {
+          if (previous) {
+            mutation.ops.push({ kind: "remove", building: previous });
+            activationRemoves += 1;
+          }
+          if (preferred) {
+            this.buildings.set(building.id, preferred);
+            mutation.ops.push({ kind: "add", building: preferred });
+            activationAdds += 1;
+          }
+          this.blueprints.delete(building.id);
+          if (previous) replacements += 1;
+          else freshAdds += 1;
+        }
+      } else {
+        // Legacy c1 intentionally retains its historic last-writer-wins lifetime.
+        if (previous) {
+          mutation.ops.push({ kind: "remove", building: previous });
+          activationRemoves += 1;
+          replacements += 1;
+        } else {
+          freshAdds += 1;
+        }
+        this.buildings.set(building.id, building);
+        mutation.ops.push({ kind: "add", building });
+        activationAdds += 1;
       }
-      this.buildings.set(building.id, building);
-      mutation.ops.push({ kind: "add", building });
+    }
+    for (const part of authorityParts ?? []) {
+      const owners = this.authorityPartOwners.get(part.id) ?? new Map();
+      owners.set(key, part);
+      this.authorityPartOwners.set(part.id, owners);
+      const selected = preferredPartCandidate(owners);
+      if (selected) this.parts.set(part.id, selected);
     }
     const afterMapMutation = performance.now();
     // Blueprints are no longer built here. Activation constructed one per
@@ -242,10 +340,10 @@ export class BuildingGraph {
     profile.rejected += tile.buildings.length - accepted.length;
     profile.transformedObjects += accepted.length;
     profile.replacements += replacements;
-    profile.freshAdds += accepted.length - replacements;
+    profile.freshAdds += freshAdds;
     profile.selfClearRemovals += selfClearRemovals;
-    profile.opAdds += accepted.length;
-    profile.opRemoves += selfClearRemovals + replacements;
+    profile.opAdds += selfClearAdds + activationAdds;
+    profile.opRemoves += selfClearRemovals + activationRemoves;
     profile.footprintVertices += vertices;
     buildingActivationLog.push({
       key,
@@ -280,18 +378,53 @@ export class BuildingGraph {
   deactivateTile(key: string): BuildingGraphMutation {
     const ops: BuildingGraphMutation["ops"] = [];
     for (const building of this.tiles.get(key) ?? []) {
-      // Report the object the authoritative map actually held, which may be a
-      // different instance if another tile replaced this id. Deleting by id
-      // regardless of which tile currently owns it is existing behaviour and is
-      // deliberately mirrored, not corrected, here.
-      const authoritative = this.buildings.get(building.id);
-      if (authoritative && this.buildings.delete(building.id)) {
-        ops.push({ kind: "remove", building: authoritative });
+      const previous = this.buildings.get(building.id);
+      if (hasAuthorityMetadata(building)) {
+        const owners = this.authorityOwners.get(building.id);
+        owners?.delete(key);
+        if (owners?.size === 0) this.authorityOwners.delete(building.id);
+        const preferred = owners?.size ? preferredAuthorityCandidate(owners) : undefined;
+        if (preferred !== previous) {
+          if (previous) ops.push({ kind: "remove", building: previous });
+          if (preferred) {
+            this.buildings.set(building.id, preferred);
+            ops.push({ kind: "add", building: preferred });
+          } else {
+            this.buildings.delete(building.id);
+          }
+          this.blueprints.delete(building.id);
+        }
+      } else {
+        if (previous && this.buildings.delete(building.id)) {
+          // Legacy c1 retains its established aliasing behavior exactly.
+          ops.push({ kind: "remove", building: previous });
+        }
+        this.blueprints.delete(building.id);
       }
-      this.blueprints.delete(building.id);
-      for (const part of building.parts ?? []) this.parts.delete(part.id);
+    }
+    const authorityParts = this.tileParts.get(key);
+    for (const part of authorityParts ?? []) {
+      const owners = this.authorityPartOwners.get(part.id);
+      if (owners) {
+        owners.delete(key);
+        if (owners.size === 0) {
+          this.authorityPartOwners.delete(part.id);
+          this.parts.delete(part.id);
+        } else {
+          const selected = preferredPartCandidate(owners);
+          if (selected) this.parts.set(part.id, selected);
+        }
+      } else {
+        this.parts.delete(part.id);
+      }
+    }
+    if (!authorityParts) {
+      for (const building of this.tiles.get(key) ?? []) {
+        for (const part of building.parts ?? []) this.parts.delete(part.id);
+      }
     }
     this.tiles.delete(key);
+    this.tileParts.delete(key);
     return { ops };
   }
 
@@ -300,6 +433,12 @@ export class BuildingGraph {
   }
   get partCount(): number {
     return this.parts.size;
+  }
+  hasBuilding(buildingId: string): boolean {
+    return this.buildings.has(buildingId);
+  }
+  hasPart(partId: string): boolean {
+    return this.parts.has(partId);
   }
   /**
    * Buildings that have a blueprint available.

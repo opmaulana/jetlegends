@@ -656,8 +656,7 @@ export async function createCesiumFlightViewer(
     // geometry rather than by a global "is it night for the player" flag, which
     // would be wrong for any camera seeing more than one time zone. Its LOD alpha
     // reaches zero before local magnification; see `earthAtNightAlphaFor`.
-    const suppressEarthAtNight =
-      worldPerformanceIsolation === "no-earth-night" || systemMinimal;
+    const suppressEarthAtNight = worldPerformanceIsolation === "no-earth-night" || systemMinimal;
     let earthAtNight: ImageryLayer | undefined;
     if (planetImageryPlan(worldSource).earthAtNight && config.useIon && !suppressEarthAtNight) {
       const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
@@ -714,7 +713,8 @@ export async function createCesiumFlightViewer(
         ? await SemanticCivilizationSystem.create({
             viewer,
             manifestUrl: config.semanticWorldManifestUrl,
-            osmBuildings
+            osmBuildings,
+            urbanConfig: config.urban
           })
         : undefined;
 

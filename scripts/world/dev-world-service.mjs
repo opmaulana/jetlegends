@@ -51,7 +51,13 @@ export function createDevWorldService({ cacheRoot, logger = console } = {}) {
   const root = resolve(cacheRoot ?? join(ROOT, "tmp", "world-runtime-cache"));
   /** revision -> {manifest, ready:Map, objectsDir} */
   const revisions = new Map();
-  const metrics = { availabilityRequests: 0, addressesQueried: 0, objectRequests: 0, objectBytes: 0, notFound: 0 };
+  const metrics = {
+    availabilityRequests: 0,
+    addressesQueried: 0,
+    objectRequests: 0,
+    objectBytes: 0,
+    notFound: 0
+  };
 
   async function loadRevision(revision) {
     if (revisions.has(revision)) return revisions.get(revision);
@@ -97,6 +103,9 @@ export function createDevWorldService({ cacheRoot, logger = console } = {}) {
       coverageMode: "global-addressable",
       worldRevision: revision,
       compilerVersion: entry.runtime.compilerVersion,
+      ...(entry.runtime.urbanCompilerVersion
+        ? { urbanCompilerVersion: entry.runtime.urbanCompilerVersion }
+        : {}),
       roads: { template: `${base}/objects/roads/{z}/{x}/{y}.jlst`, format: "jlst" },
       buildings: { template: `${base}/objects/buildings/{z}/{x}/{y}.jlst`, format: "jlst" },
       availability: { url: `${base}/availability`, maximumBatch: 128 },

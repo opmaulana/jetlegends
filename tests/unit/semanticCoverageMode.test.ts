@@ -6,6 +6,7 @@ import {
   assertCompatibleManifest,
   isGlobalAddressable,
   resolveCoverageMode,
+  supportsCompiledUrbanTiles,
   type SemanticWorldManifest
 } from "../../src/world/semantic/SemanticWorld";
 
@@ -52,6 +53,49 @@ describe("semantic coverage mode", () => {
     expect(() => assertCompatibleManifest(manifest)).not.toThrow();
   });
 
+  it("enables compiled urban tiles only for an explicitly marked matching c2 revision", () => {
+    const c2 = {
+      ...globalManifest(),
+      worldRevision: "jl-overture-2026-06-17.0-c2",
+      compilerVersion: "c2",
+      urbanCompilerVersion: "u1"
+    };
+    expect(() => assertCompatibleManifest(c2)).not.toThrow();
+    expect(supportsCompiledUrbanTiles(c2)).toBe(true);
+    expect(supportsCompiledUrbanTiles(globalManifest())).toBe(false);
+    expect(supportsCompiledUrbanTiles(baseManifest())).toBe(false);
+  });
+
+  it("rejects a compiled-urban marker on a mismatched immutable revision", () => {
+    const mismatched = {
+      ...globalManifest(),
+      urbanCompilerVersion: "u1"
+    };
+    expect(() => assertCompatibleManifest(mismatched)).toThrow(/Compiled urban semantics/);
+    expect(supportsCompiledUrbanTiles(mismatched)).toBe(false);
+  });
+
+  it("rejects a c2 revision that omits its canonical urban marker", () => {
+    const unmarkedC2 = {
+      ...globalManifest(),
+      worldRevision: "jl-overture-2026-06-17.0-c2",
+      compilerVersion: "c2"
+    };
+    expect(() => assertCompatibleManifest(unmarkedC2)).toThrow(/Compiled urban semantics/);
+    expect(supportsCompiledUrbanTiles(unmarkedC2)).toBe(false);
+  });
+
+  it("rejects c2 urban envelopes for indexed packs that bypass the planetary adapter", () => {
+    const indexedC2 = {
+      ...baseManifest(),
+      worldRevision: "jl-overture-2026-06-17.0-c2",
+      compilerVersion: "c2",
+      urbanCompilerVersion: "u1"
+    };
+    expect(supportsCompiledUrbanTiles(indexedC2)).toBe(false);
+    expect(() => assertCompatibleManifest(indexedC2)).toThrow(/global-addressable coverage/);
+  });
+
   it("rejects an unknown coverage mode instead of guessing", () => {
     const manifest = { ...baseManifest(), coverageMode: "whole-planet" };
     expect(() => assertCompatibleManifest(manifest)).toThrow(/Unsupported semantic coverage mode/);
@@ -81,9 +125,9 @@ describe("semantic coverage mode", () => {
   });
 
   it("still refuses a floating Overture release under either mode", () => {
-    expect(() => assertCompatibleManifest({ ...baseManifest(), overtureRelease: "latest" })).toThrow(
-      /concrete Overture release/
-    );
+    expect(() =>
+      assertCompatibleManifest({ ...baseManifest(), overtureRelease: "latest" })
+    ).toThrow(/concrete Overture release/);
     expect(() =>
       assertCompatibleManifest({ ...globalManifest(), overtureRelease: "latest" })
     ).toThrow(/concrete Overture release/);
@@ -98,5 +142,6 @@ describe("semantic coverage mode", () => {
     expect(() => assertCompatibleManifest(manifest)).not.toThrow();
     expect(resolveCoverageMode(manifest)).toBe("indexed-static");
     expect(manifest.tileIndex).toBeDefined();
+    expect(supportsCompiledUrbanTiles(manifest)).toBe(false);
   });
 });

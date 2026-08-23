@@ -1,5 +1,8 @@
 import type { Cesium3DTileset, Viewer } from "cesium";
-import { ProceduralBuildingRenderer } from "./buildings/ProceduralBuildingRenderer";
+import {
+  ProceduralBuildingRenderer,
+  type ProceduralBuildingStats
+} from "./buildings/ProceduralBuildingRenderer";
 import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
 import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
 import {
@@ -34,10 +37,7 @@ import {
   generatedInvalidationArm,
   readGeneratedInvalidationArmFromStorage
 } from "../world/buildings/GeneratedInvalidationArm";
-import {
-  GeneratedRegionScheduler,
-  footprintExtent
-} from "./GeneratedRegionScheduler";
+import { GeneratedRegionScheduler, footprintExtent } from "./GeneratedRegionScheduler";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
 import { buildingActivationLog, buildingActivationProfile } from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
@@ -63,6 +63,8 @@ import { RegionalEvidenceStreamer } from "../world/character/RegionalEvidenceStr
 import { SemanticHydrologyStreamer } from "../world/hydrology/SemanticHydrologyStreamer";
 import { getPlanetaryState } from "../world/PlanetaryState";
 import { CesiumHydroRenderer } from "./CesiumHydroRenderer";
+import { readUrbanConfig } from "../world/urban/UrbanConfig";
+import type { UrbanConfig, UrbanMode } from "../world/urban/UrbanTypes";
 
 export interface SemanticCivilizationFrame {
   latitude: number;
@@ -224,6 +226,11 @@ export interface SemanticCivilizationTelemetry {
   buildingUploadMaxMs: number;
   buildingTransferredBytes: number;
   obstructionLights: number;
+  /** Effective manifest-gated mode, not merely the requested environment mode. */
+  urbanMode: UrbanMode;
+  compiledUrbanDescriptors: number;
+  landmarkBuildings: number;
+  urbanArchetypeBuckets: number;
   premium3dActive: boolean;
   osmNightActive: boolean;
   premiumMatchedIdentities: number;
@@ -246,6 +253,24 @@ export interface SemanticCivilizationTelemetry {
   hydroLakeBatches: number;
   hydroRenderedLakePolygons: number;
   surfaceWaterTiles: number;
+}
+
+export function effectiveUrbanTelemetry(
+  urbanMode: UrbanMode,
+  buildingRender: Pick<
+    ProceduralBuildingStats,
+    "compiledUrbanDescriptors" | "landmarkBuildings" | "urbanArchetypeBuckets"
+  >
+): Pick<
+  SemanticCivilizationTelemetry,
+  "urbanMode" | "compiledUrbanDescriptors" | "landmarkBuildings" | "urbanArchetypeBuckets"
+> {
+  return {
+    urbanMode,
+    compiledUrbanDescriptors: buildingRender.compiledUrbanDescriptors,
+    landmarkBuildings: buildingRender.landmarkBuildings,
+    urbanArchetypeBuckets: buildingRender.urbanArchetypeBuckets
+  };
 }
 
 export interface CivilizationFrameProfile {
@@ -372,35 +397,40 @@ export function splitRoadRenderTiles(
  * that identity as a content revision key. A replaced feature is a new object
  * and so re-splits; entries release with their source.
  */
-const splitAdmissionCache = new WeakMap<
-  BuildingGraphTile,
-  Array<{ baseKey: string; key: string; feature: BuildingGraphTile }>
->();
+type BuildingAdmissionJob = { baseKey: string; key: string; feature: BuildingGraphTile };
+
+const splitAdmissionCache = new WeakMap<BuildingGraphTile, BuildingAdmissionJob[]>();
+const parentOnlySplitAdmissionCache = new WeakMap<BuildingGraphTile, BuildingAdmissionJob[]>();
 
 export function splitBuildingAdmissionsCached(
   baseKey: string,
   feature: BuildingGraphTile,
-  featureIndex: number
-): Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> {
-  const cached = splitAdmissionCache.get(feature);
-  if (cached && cached[0]?.baseKey === baseKey) return cached;
-  const jobs = splitBuildingAdmissions(baseKey, feature, featureIndex);
-  splitAdmissionCache.set(feature, jobs);
+  featureIndex: number,
+  includeParts = true
+): BuildingAdmissionJob[] {
+  const cache = includeParts ? splitAdmissionCache : parentOnlySplitAdmissionCache;
+  const cached = cache.get(feature);
+  if (cached?.[0]?.key === `${baseKey}:${featureIndex}:0`) return cached;
+  const jobs = splitBuildingAdmissions(baseKey, feature, featureIndex, includeParts);
+  if (jobs.length > 0) cache.set(feature, jobs);
   return jobs;
 }
 
 export function splitBuildingAdmissions(
   baseKey: string,
   feature: BuildingGraphTile,
-  featureIndex: number
-): Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> {
+  featureIndex: number,
+  includeParts = true
+): BuildingAdmissionJob[] {
   const externalParts = new Map<string, SemanticBuildingPart[]>();
-  for (const part of feature.parts) {
-    const parts = externalParts.get(part.buildingId) ?? [];
-    parts.push(part);
-    externalParts.set(part.buildingId, parts);
+  if (includeParts) {
+    for (const part of feature.parts) {
+      const parts = externalParts.get(part.buildingId) ?? [];
+      parts.push(part);
+      externalParts.set(part.buildingId, parts);
+    }
   }
-  const jobs: Array<{ baseKey: string; key: string; feature: BuildingGraphTile }> = [];
+  const jobs: BuildingAdmissionJob[] = [];
   let buildings: SemanticBuilding[] = [];
   let identityCount = 0;
   const flush = () => {
@@ -411,14 +441,17 @@ export function splitBuildingAdmissions(
       key: `${baseKey}:${featureIndex}:${jobs.length}`,
       feature: {
         buildings,
-        parts: feature.parts.filter((part) => parentIds.has(part.buildingId))
+        parts: includeParts ? feature.parts.filter((part) => parentIds.has(part.buildingId)) : [],
+        ...(feature.compiledUrban ? { compiledUrban: feature.compiledUrban } : {})
       }
     });
     buildings = [];
     identityCount = 0;
   };
   for (const building of feature.buildings) {
-    const partCount = building.parts?.length ?? externalParts.get(building.id)?.length ?? 0;
+    const partCount = includeParts
+      ? (building.parts?.length ?? externalParts.get(building.id)?.length ?? 0)
+      : 0;
     const buildingIdentityCount = Math.max(1, partCount);
     if (
       buildings.length > 0 &&
@@ -601,6 +634,11 @@ export class SemanticCivilizationSystem {
     readRegionalFastPathArmFromStorage(),
     true);
   private readonly buildingIndex = new BuildingSpatialIndex();
+
+  /** U1 transports c2 parts as semantics but deliberately renders the legacy parent set. */
+  private includeBuildingPartsInRenderAdmissions(feature: BuildingGraphTile): boolean {
+    return feature.compiledUrban?.compilerVersion !== "u1";
+  }
   /**
    * Obstacle-query index for generated-building placement.
    *
@@ -756,6 +794,7 @@ export class SemanticCivilizationSystem {
     manifestUrl: string;
     osmBuildings?: Cesium3DTileset;
     fetchImpl?: typeof fetch;
+    urbanConfig?: UrbanConfig;
   }): Promise<SemanticCivilizationSystem | undefined> {
     try {
       const response = await (input.fetchImpl ?? fetch)(input.manifestUrl);
@@ -787,7 +826,8 @@ export class SemanticCivilizationSystem {
         input.viewer,
         resolved,
         base.toString(),
-        input.osmBuildings
+        input.osmBuildings,
+        input.urbanConfig ?? readUrbanConfig()
       );
     } catch (error) {
       if (import.meta.env.DEV) {
@@ -815,7 +855,8 @@ export class SemanticCivilizationSystem {
     private readonly viewer: Viewer,
     manifest: SemanticWorldManifest,
     private readonly manifestUrl: string,
-    private readonly osmBuildings?: Cesium3DTileset
+    private readonly osmBuildings?: Cesium3DTileset,
+    private readonly urbanConfig: UrbanConfig = readUrbanConfig()
   ) {
     this.manifest = manifest;
     this.worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
@@ -837,7 +878,7 @@ export class SemanticCivilizationSystem {
     }
     this.worldRelevance = new WorldRelevanceField(viewer.scene.globe.ellipsoid);
     this.roadRenderer = new ProceduralRoadRenderer(viewer, this.worldRelevance);
-    this.buildingRenderer = new ProceduralBuildingRenderer(viewer);
+    this.buildingRenderer = new ProceduralBuildingRenderer(viewer, this.urbanConfig);
     if (
       osmBuildings &&
       (this.buildingRenderingSuppressed ||
@@ -934,7 +975,12 @@ export class SemanticCivilizationSystem {
         const jobs = this.buildingRenderingSuppressed
           ? []
           : tile.features.flatMap((feature, featureIndex) =>
-              splitBuildingAdmissionsCached(baseKey, feature, featureIndex)
+              splitBuildingAdmissionsCached(
+                baseKey,
+                feature,
+                featureIndex,
+                this.includeBuildingPartsInRenderAdmissions(feature)
+              )
             );
         this.buildingRenderKeys.set(
           baseKey,
@@ -984,10 +1030,20 @@ export class SemanticCivilizationSystem {
         }
         for (const feature of tile.features) {
           for (const building of feature.buildings) {
-            this.representationResolver.forget(building.id);
-            for (const part of building.parts ?? []) this.representationResolver.forget(part.id);
+            if (!this.buildings.graph.hasBuilding(building.id)) {
+              this.representationResolver.forget(building.id);
+            }
+            for (const part of building.parts ?? []) {
+              if (!this.buildings.graph.hasPart(part.id)) {
+                this.representationResolver.forget(part.id);
+              }
+            }
           }
-          for (const part of feature.parts) this.representationResolver.forget(part.id);
+          for (const part of feature.parts) {
+            if (!this.buildings.graph.hasPart(part.id)) {
+              this.representationResolver.forget(part.id);
+            }
+          }
         }
         this.lastBuildingMutationMs = performance.now();
         this.buildingIndex.applyMutation(mutation);
@@ -996,7 +1052,10 @@ export class SemanticCivilizationSystem {
         this.scheduleGeneratedRefresh();
       },
       this.regionalCharacter,
-      buildingCoverage
+      buildingCoverage,
+      this.urbanConfig.enabled && this.urbanConfig.useCompiledTiles
+        ? this.urbanConfig.mode
+        : "legacy"
     );
     this.hydroRenderer = new CesiumHydroRenderer(viewer);
     this.hydrology = new SemanticHydrologyStreamer(
@@ -1217,7 +1276,12 @@ export class SemanticCivilizationSystem {
         const baseKey = semanticTileKey(tile.address);
         for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
           this.representationQueue.push(
-            ...splitBuildingAdmissionsCached(baseKey, tile.features[featureIndex], featureIndex)
+            ...splitBuildingAdmissionsCached(
+              baseKey,
+              tile.features[featureIndex],
+              featureIndex,
+              this.includeBuildingPartsInRenderAdmissions(tile.features[featureIndex])
+            )
           );
         }
       }
@@ -1706,6 +1770,7 @@ export class SemanticCivilizationSystem {
       buildingUploadMaxMs: buildingRender.uploadMaxMs,
       buildingTransferredBytes: buildingRender.transferredBytes,
       obstructionLights: buildingRender.obstructionLights,
+      ...effectiveUrbanTelemetry(this.buildings.effectiveUrbanMode, buildingRender),
       premium3dActive: this.osmNight !== undefined,
       osmNightActive: this.osmNight?.active ?? false,
       premiumMatchedIdentities: this.osmCoverage?.matchedIdentityCount ?? 0,
@@ -1836,8 +1901,10 @@ export class SemanticCivilizationSystem {
     }
     // The global density term, handled exactly: this is a no-op unless the
     // count crosses a regime boundary that can actually move a region's value.
-    this.generatedProfile.dependencyKeysDirtied +=
-      this.generatedScheduler.applyGlobalBuildingCount(this.buildings.graph.buildingCount, nowMs);
+    this.generatedProfile.dependencyKeysDirtied += this.generatedScheduler.applyGlobalBuildingCount(
+      this.buildings.graph.buildingCount,
+      nowMs
+    );
   }
 
   private scheduleGeneratedRefresh(): void {

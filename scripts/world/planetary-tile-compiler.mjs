@@ -28,9 +28,11 @@
  * Both roads and buildings additionally emit COVERAGE fragments into every target
  * tile their geometry actually intersects (exact segment/box intersection, not
  * bbox overlap). Coverage carries the same Overture id, flagged
- * `authoritative: false`, so a feature is drawn wherever it is visible while only
- * one instance ever enters the identity system. Connector closure follows
- * authority alone, so a coverage copy never drags a neighbour's connectors along.
+ * `authoritative: false`, so graph/index identity can choose one resident owner
+ * while geometry remains available at a seam. Building render ownership is still
+ * tile-local in U1 and is intentionally deferred to the U2 parity boundary.
+ * Connector closure follows authority alone, so a road coverage copy never drags
+ * a neighbour's connectors along.
  *
  * CLUSTERING PERFORMANCE IS UNDETERMINED
  *
@@ -62,8 +64,16 @@ import console from "node:console";
 import { encodeSemanticTile } from "./jlst.mjs";
 import { semanticTileBoundsFor, unionBounds, webMercatorTileFor } from "./tile-address.mjs";
 import { sha256 } from "./object-store.mjs";
+import { describeUrbanBuilding } from "../../src/world/urban/UrbanDescriptor.mjs";
 
 export const COMPILER_VERSION = "c1";
+export const URBAN_COMPILER_VERSION = "u1";
+
+function canonicalUrbanMode(compilerVersion) {
+  const revision = /^c(\d+)$/.exec(compilerVersion);
+  if (!revision) throw new TileCompileError(`Unsupported compiler version ${compilerVersion}.`);
+  return Number(revision[1]) >= 2 ? "compiled-basic" : "legacy";
+}
 
 /**
  * Halo applied to the source query, in degrees.
@@ -228,6 +238,67 @@ function eachLineString(geometry, visit) {
   else if (type === "MultiPolygon") coordinates.forEach((polygon) => polygon.forEach(visit));
 }
 
+function finiteSourceBounds(bbox, geometry) {
+  if (
+    Number.isFinite(bbox?.xmin) &&
+    Number.isFinite(bbox?.xmax) &&
+    Number.isFinite(bbox?.ymin) &&
+    Number.isFinite(bbox?.ymax)
+  ) {
+    return { west: bbox.xmin, east: bbox.xmax, south: bbox.ymin, north: bbox.ymax };
+  }
+  let bounds;
+  eachLineString(geometry, (line) => {
+    for (const coordinate of line ?? []) {
+      const longitude = Number(coordinate?.[0]);
+      const latitude = Number(coordinate?.[1]);
+      if (!Number.isFinite(longitude) || !Number.isFinite(latitude)) continue;
+      if (!bounds) {
+        bounds = { west: longitude, east: longitude, south: latitude, north: latitude };
+      } else {
+        bounds.west = Math.min(bounds.west, longitude);
+        bounds.east = Math.max(bounds.east, longitude);
+        bounds.south = Math.min(bounds.south, latitude);
+        bounds.north = Math.max(bounds.north, latitude);
+      }
+    }
+  });
+  return bounds;
+}
+
+function expandedBounds(bounds, amount) {
+  return bounds
+    ? {
+        west: bounds.west - amount,
+        east: bounds.east + amount,
+        south: Math.max(-90, bounds.south - amount),
+        north: Math.min(90, bounds.north + amount)
+      }
+    : undefined;
+}
+
+function boundsOverlap(left, right) {
+  return Boolean(
+    left &&
+    right &&
+    left.west <= right.east &&
+    left.east >= right.west &&
+    left.south <= right.north &&
+    left.north >= right.south
+  );
+}
+
+function mergedBounds(left, right) {
+  if (!left) return right;
+  if (!right) return left;
+  return {
+    west: Math.min(left.west, right.west),
+    east: Math.max(left.east, right.east),
+    south: Math.min(left.south, right.south),
+    north: Math.max(left.north, right.north)
+  };
+}
+
 /**
  * Exact geometry membership, as distinct from bbox overlap.
  *
@@ -251,7 +322,8 @@ export function geometryIntersectsBounds(geometry, bounds, work) {
     // A degenerate single-vertex geometry still counts if the vertex is inside.
     if (ring.length === 1) {
       const [x, y] = ring[0];
-      if (x >= bounds.west && x <= bounds.east && y >= bounds.south && y <= bounds.north) hit = true;
+      if (x >= bounds.west && x <= bounds.east && y >= bounds.south && y <= bounds.north)
+        hit = true;
     }
   });
   return hit;
@@ -333,15 +405,37 @@ class TileSpool {
   }
 }
 
-function normalizeSources(sources) {
+function normalizeSources(sources, preserveExtended = false) {
   if (!Array.isArray(sources)) return [];
   return sources
     .map((source) => ({
       dataset: source?.dataset ?? "Overture",
       recordId: source?.record_id ?? source?.recordId ?? undefined,
-      updateTime: source?.update_time ?? source?.updateTime ?? undefined
+      updateTime: source?.update_time ?? source?.updateTime ?? undefined,
+      ...(preserveExtended && source?.license ? { license: source.license } : {}),
+      ...(preserveExtended && Number.isFinite(source?.confidence)
+        ? { confidence: source.confidence }
+        : {}),
+      ...(preserveExtended && source?.property ? { property: source.property } : {})
     }))
-    .sort((a, b) => `${a.dataset}${a.recordId ?? ""}`.localeCompare(`${b.dataset}${b.recordId ?? ""}`));
+    .sort((a, b) => {
+      // C1 ordering is part of the already-certified byte contract. C2 extends
+      // that ordering through every field it serializes, so two equally named
+      // provenance records cannot inherit nondeterminism from source row order.
+      if (!preserveExtended) {
+        return `${a.dataset}${a.recordId ?? ""}`.localeCompare(`${b.dataset}${b.recordId ?? ""}`);
+      }
+      const key = (source) =>
+        JSON.stringify([
+          source.dataset,
+          source.recordId ?? null,
+          source.updateTime ?? null,
+          source.license ?? null,
+          source.property ?? null,
+          source.confidence ?? null
+        ]);
+      return key(a).localeCompare(key(b));
+    });
 }
 
 export const MALFORMED_REASONS = Object.freeze({
@@ -349,6 +443,7 @@ export const MALFORMED_REASONS = Object.freeze({
   UNPARSEABLE_JSON: "unparseable-json",
   NO_GEOMETRY_TYPE: "no-geometry-type",
   UNSUPPORTED_GEOMETRY: "unsupported-geometry",
+  NON_FOOTPRINT_GEOMETRY: "non-footprint-geometry",
   NO_ID: "no-id",
   NO_ANCHOR: "no-anchor"
 });
@@ -394,6 +489,34 @@ export function normalizeGeometry(raw) {
   return { ok: true, geometry: value };
 }
 
+function validBuildingOuterRing(input) {
+  if (!Array.isArray(input) || input.length < 3) return false;
+  for (const coordinate of input) {
+    if (
+      !Array.isArray(coordinate) ||
+      !Number.isFinite(Number(coordinate[0])) ||
+      !Number.isFinite(Number(coordinate[1]))
+    ) {
+      return false;
+    }
+  }
+  const first = input[0];
+  const last = input.at(-1);
+  const closed = first[0] === last[0] && first[1] === last[1];
+  return closed ? input.length >= 4 : input.length + 1 >= 4;
+}
+
+/** Exact c2 contract mirrored by the browser adapter's BuildingFootprint conversion. */
+function isBuildingFootprintGeometry(geometry) {
+  const validPolygon = (coordinates) =>
+    Array.isArray(coordinates) && coordinates.length > 0 && validBuildingOuterRing(coordinates[0]);
+  if (geometry?.type === "Polygon") return validPolygon(geometry.coordinates);
+  if (geometry?.type === "MultiPolygon") {
+    return Array.isArray(geometry.coordinates) && geometry.coordinates.some(validPolygon);
+  }
+  return false;
+}
+
 /** Tally malformed records by reason, so a systemic failure is visible. */
 export function recordMalformed(report, selection, reason) {
   report.malformed += 1;
@@ -422,7 +545,14 @@ function normalizeRoad(record, geometry) {
   };
 }
 
-function normalizeBuilding(record, geometry) {
+function primaryName(names) {
+  const value = typeof names === "string" ? names : names?.primary;
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function normalizeBuilding(record, geometry, urbanMode = "legacy") {
+  const preserveUrbanMetadata = urbanMode !== "legacy";
+  const name = preserveUrbanMetadata ? primaryName(record.name ?? record.names) : undefined;
   return {
     id: record.id,
     kind: "building",
@@ -438,11 +568,12 @@ function normalizeBuilding(record, geometry) {
     facadeColor: record.facade_color ?? null,
     hasParts: record.has_parts === true,
     geometry,
-    source: normalizeSources(record.sources)
+    source: normalizeSources(record.sources, preserveUrbanMetadata),
+    ...(preserveUrbanMetadata && name ? { name } : {})
   };
 }
 
-function normalizePart(record, geometry) {
+function normalizePart(record, geometry, urbanMode = "legacy") {
   return {
     id: record.id,
     kind: "building_part",
@@ -453,7 +584,7 @@ function normalizePart(record, geometry) {
     roofShape: record.roof_shape ?? null,
     facadeMaterial: record.facade_material ?? null,
     geometry,
-    source: normalizeSources(record.sources)
+    source: normalizeSources(record.sources, urbanMode !== "legacy")
   };
 }
 
@@ -468,6 +599,7 @@ export class PlanetaryTileCompiler {
    *   haloDegrees?: number,
    *   stac?: object,
    *   generatedAt?: string,
+   *   urbanMode?: "legacy" | "compiled-basic",
    *   logger?: object
    * }} options
    */
@@ -480,17 +612,32 @@ export class PlanetaryTileCompiler {
     haloDegrees = DEFAULT_HALO_DEGREES,
     stac,
     generatedAt,
+    urbanMode,
     logger = console
   }) {
     if (!reader) throw new TileCompileError("PlanetaryTileCompiler requires a source reader.");
     if (!release || release === "latest") {
       throw new TileCompileError("PlanetaryTileCompiler requires a concrete release.");
     }
-    if (!worldRevision) throw new TileCompileError("PlanetaryTileCompiler requires a worldRevision.");
+    if (!worldRevision)
+      throw new TileCompileError("PlanetaryTileCompiler requires a worldRevision.");
+    const compilerUrbanMode = canonicalUrbanMode(compilerVersion);
+    if (urbanMode !== undefined && urbanMode !== compilerUrbanMode) {
+      throw new TileCompileError(
+        `Compiler ${compilerVersion} has canonical urban mode ${compilerUrbanMode}; ` +
+          `${urbanMode} would create different bytes under the same immutable revision.`
+      );
+    }
+    if (!worldRevision.endsWith(`-${compilerVersion}`)) {
+      throw new TileCompileError(
+        `Compiler ${compilerVersion} requires a matching immutable world revision.`
+      );
+    }
     this.reader = reader;
     this.release = release;
     this.worldRevision = worldRevision;
     this.compilerVersion = compilerVersion;
+    this.urbanMode = compilerUrbanMode;
     this.scratchDir = resolve(scratchDir ?? join(process.cwd(), "tmp", "world-scratch"));
     this.haloDegrees = haloDegrees;
     this.stac = stac ?? null;
@@ -544,6 +691,8 @@ export class PlanetaryTileCompiler {
       worldRevision: this.worldRevision,
       release: this.release,
       compilerVersion: this.compilerVersion,
+      urbanMode: this.urbanMode,
+      ...(this.urbanMode !== "legacy" ? { urbanCompilerVersion: URBAN_COMPILER_VERSION } : {}),
       z,
       targets: targets.map(tileKeyOf).sort(),
       clusterBounds,
@@ -556,6 +705,8 @@ export class PlanetaryTileCompiler {
       coverageRoads: 0,
       /** Non-authoritative building copies emitted for seam continuity. */
       coverageBuildings: 0,
+      /** Extra c2 part copies emitted alongside a parent's coverage footprints. */
+      coverageParts: 0,
       /** Roads whose geometry crosses this cluster but are owned by a neighbour. */
       ownedElsewhere: 0,
       malformed: 0,
@@ -674,7 +825,11 @@ export class PlanetaryTileCompiler {
               } else {
                 report.coverageRoads += 1;
               }
-              await spool.append("roads", tileKey, { ...road, authoritative, authorityTile: ownerKey });
+              await spool.append("roads", tileKey, {
+                ...road,
+                authoritative,
+                authorityTile: ownerKey
+              });
             }
             if (!ownedHere) report.ownedElsewhere += 1;
           }
@@ -745,6 +900,12 @@ export class PlanetaryTileCompiler {
       }
 
       if (kinds.includes("buildings")) {
+        // U1 only: enough parent authority to keep building parts with the
+        // parent footprint. Legacy c1 deliberately retains its certified bytes.
+        const buildingOwnerById = this.urbanMode === "legacy" ? undefined : new Map();
+        const buildingTargetKeysById = this.urbanMode === "legacy" ? undefined : new Map();
+        const buildingPartBoundsById = this.urbanMode === "legacy" ? undefined : new Map();
+        let partQueryBounds;
         const buildingAssets = await this.#assets({
           theme: "buildings",
           type: "building",
@@ -766,21 +927,27 @@ export class PlanetaryTileCompiler {
               return;
             }
             const geometry = normalized.geometry;
+            if (this.urbanMode !== "legacy" && !isBuildingFootprintGeometry(geometry)) {
+              recordMalformed(report, "building", MALFORMED_REASONS.NON_FOOTPRINT_GEOMETRY);
+              return;
+            }
             const owner = owningTileFor(geometry, record.bbox, z);
             if (!owner) {
               report.malformed += 1;
               return;
             }
             const ownerKey = tileKeyOf(owner);
-            const building = normalizeBuilding(record, geometry);
+            buildingOwnerById?.set(String(record.id), ownerKey);
+            const building = normalizeBuilding(record, geometry, this.urbanMode);
 
             // Buildings need the same authority/coverage split as roads. A
             // footprint straddling a boundary must still be drawn when the tile
             // that owns it is not resident, or there is a visible hole at the
             // seam. Coverage copies carry the SAME Overture id and are flagged
-            // non-authoritative, so exactly one instance ever enters the building
-            // identity system: no duplicate mesh, no double-lit footprint. Per-tile
-            // replacement ids are deliberately not invented.
+            // non-authoritative, so BuildingGraph can select one resident semantic
+            // owner. U1 deliberately leaves the existing tile-local render ownership
+            // unchanged for a clean U0/U1 comparison. Per-tile replacement ids are
+            // not invented.
             const covered = coveredTilesFor(geometry, targets, report.work);
             const coveredKeys = new Set(covered.map(tileKeyOf));
             if (targetKeys.has(ownerKey)) coveredKeys.add(ownerKey);
@@ -788,6 +955,23 @@ export class PlanetaryTileCompiler {
             if (coveredKeys.size === 0) {
               report.outsideCluster += 1;
               return;
+            }
+            buildingTargetKeysById?.set(String(record.id), [...coveredKeys].sort());
+            if (buildingPartBoundsById) {
+              // Parts are a semantic closure of their parent, not independent
+              // target features. Query the complete, fixed extent of every
+              // admitted parent (plus the same bounded halo), then copy the full
+              // linked part set to each parent coverage copy. A neighbour added
+              // to the cluster can enlarge the source read, but cannot change a
+              // parent's accepted closure because this per-parent bound is fixed.
+              const parentPartBounds = expandedBounds(
+                finiteSourceBounds(record.bbox, geometry),
+                this.haloDegrees
+              );
+              if (parentPartBounds) {
+                buildingPartBoundsById.set(String(record.id), parentPartBounds);
+                partQueryBounds = mergedBounds(partQueryBounds, parentPartBounds);
+              }
             }
 
             let ownedHereBuilding = false;
@@ -811,44 +995,79 @@ export class PlanetaryTileCompiler {
           }
         });
 
-        const partAssets = await this.#assets({
-          theme: "buildings",
-          type: "building_part",
-          bounds: queryBounds
-        });
-        await this.reader.streamSelection({
-          selection: "building_part",
-          bounds: queryBounds,
-          assetUris: partAssets,
-          onRecord: async (record) => {
-            report.source.parts += 1;
-            const normalized = normalizeGeometry(record.geometry_json);
-            if (!normalized.ok) {
-              recordMalformed(report, "building_part", normalized.reason);
-              return;
+        const buildingPartQueryBounds = this.urbanMode === "legacy" ? queryBounds : partQueryBounds;
+        if (buildingPartQueryBounds) {
+          const partAssets = await this.#assets({
+            theme: "buildings",
+            type: "building_part",
+            bounds: buildingPartQueryBounds
+          });
+          await this.reader.streamSelection({
+            selection: "building_part",
+            bounds: buildingPartQueryBounds,
+            assetUris: partAssets,
+            onRecord: async (record) => {
+              report.source.parts += 1;
+              const normalized = normalizeGeometry(record.geometry_json);
+              if (!normalized.ok) {
+                recordMalformed(report, "building_part", normalized.reason);
+                return;
+              }
+              if (!record.id) {
+                recordMalformed(report, "building_part", MALFORMED_REASONS.NO_ID);
+                return;
+              }
+              const geometry = normalized.geometry;
+              if (this.urbanMode !== "legacy" && !isBuildingFootprintGeometry(geometry)) {
+                recordMalformed(report, "building_part", MALFORMED_REASONS.NON_FOOTPRINT_GEOMETRY);
+                return;
+              }
+              // A part belongs with its building and follows the complete parent
+              // coverage set. The fixed parent closure above prevents a wider
+              // cluster query from introducing a new linked part into an existing
+              // tile while preserving identical semantics across coverage copies.
+              const geometryOwner = owningTileFor(geometry, record.bbox, z);
+              const parentId = String(record.building_id ?? "");
+              const parentOwner = buildingOwnerById?.get(String(record.building_id ?? ""));
+              const parentPartBounds = buildingPartBoundsById?.get(parentId);
+              const partBounds = finiteSourceBounds(record.bbox, geometry);
+              if (
+                this.urbanMode !== "legacy" &&
+                (!parentPartBounds || !boundsOverlap(parentPartBounds, partBounds))
+              ) {
+                report.partsOutsideParentClosure = (report.partsOutsideParentClosure ?? 0) + 1;
+                return;
+              }
+              const owner =
+                this.urbanMode === "legacy" || !parentOwner
+                  ? geometryOwner
+                  : (() => {
+                      const [ownerZ, ownerX, ownerY] = parentOwner.split("/").map(Number);
+                      return { z: ownerZ, x: ownerX, y: ownerY };
+                    })();
+              if (!owner) {
+                report.malformed += 1;
+                return;
+              }
+              const ownerKey = tileKeyOf(owner);
+              const destinationKeys =
+                this.urbanMode === "legacy"
+                  ? [ownerKey]
+                  : (buildingTargetKeysById?.get(parentId) ?? [ownerKey]);
+              const inCluster = destinationKeys.filter((tileKey) => targetKeys.has(tileKey));
+              if (inCluster.length === 0) {
+                report.outsideCluster += 1;
+                return;
+              }
+              report.owned.parts += 1;
+              const part = normalizePart(record, geometry, this.urbanMode);
+              for (const tileKey of inCluster) {
+                await spool.append("parts", tileKey, part);
+              }
+              report.coverageParts += Math.max(0, inCluster.length - 1);
             }
-            if (!record.id) {
-              recordMalformed(report, "building_part", MALFORMED_REASONS.NO_ID);
-              return;
-            }
-            const geometry = normalized.geometry;
-            // A part belongs with its building, so it follows the building's
-            // ownership rather than its own midpoint. Otherwise a part could land
-            // in a different tile from the footprint it belongs to.
-            const owner = owningTileFor(geometry, record.bbox, z);
-            if (!owner) {
-              report.malformed += 1;
-              return;
-            }
-            const ownerKey = tileKeyOf(owner);
-            if (!targetKeys.has(ownerKey)) {
-              report.outsideCluster += 1;
-              return;
-            }
-            report.owned.parts += 1;
-            await spool.append("parts", ownerKey, normalizePart(record, geometry));
-          }
-        });
+          });
+        }
       }
 
       await spool.closeAll();
@@ -964,6 +1183,12 @@ export class PlanetaryTileCompiler {
       if (parts && parts.length > 0) {
         building.parts = parts.sort((a, b) => a.id.localeCompare(b.id));
       }
+      // C2 gives every coverage copy the same complete part closure, so part
+      // heights and multipart footprint class are deterministic descriptor
+      // inputs rather than tile-local observations.
+      if (this.urbanMode !== "legacy") {
+        building.urban = describeUrbanBuilding(building);
+      }
     }
 
     features.sort((a, b) => a.id.localeCompare(b.id));
@@ -974,6 +1199,9 @@ export class PlanetaryTileCompiler {
       address: { z: address.z, x: address.x, y: address.y },
       overtureRelease: this.release,
       generatedAt: this.generatedAt,
+      ...(this.urbanMode !== "legacy"
+        ? { urbanCompilerVersion: URBAN_COMPILER_VERSION, urbanMode: this.urbanMode }
+        : {}),
       features
     };
     const bytes = encodeSemanticTile(envelope);

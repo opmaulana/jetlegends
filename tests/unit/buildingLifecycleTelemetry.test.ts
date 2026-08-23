@@ -8,6 +8,8 @@ import type {
   BuildingChunkWorkerResponse
 } from "../../src/cesium/buildings/BuildingTypes";
 import type { BuildingGraphTile, SemanticBuilding } from "../../src/world/buildings";
+import { readUrbanConfig } from "../../src/world/urban/UrbanConfig";
+import { effectiveUrbanTelemetry } from "../../src/cesium/SemanticCivilizationSystem";
 
 class TestWorker {
   onmessage: ((event: MessageEvent<BuildingChunkWorkerResponse>) => void) | null = null;
@@ -188,6 +190,61 @@ describe("procedural building lifecycle telemetry", () => {
 
     renderer.destroy();
     expect(renderer.lifecycleTelemetry.current.activeTiles).toBe(0);
+  });
+
+  it("keeps all c2-capable U1 modes parent-only while legacy rendering is unchanged", () => {
+    vi.stubGlobal("Worker", TestWorker);
+    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+    vi.spyOn(BuildingChunkManager.prototype, "loadChunk").mockResolvedValue(undefined);
+    const parent = semanticBuilding("parent", "flat");
+    parent.urban = { descriptorVersion: 1 } as never;
+    parent.parts = [
+      {
+        id: "part-a",
+        buildingId: parent.id,
+        footprint: parent.footprint,
+        sources: parent.sources
+      },
+      {
+        id: "part-b",
+        buildingId: parent.id,
+        footprint: parent.footprint,
+        sources: parent.sources
+      }
+    ];
+    const legacyTile: BuildingGraphTile = { buildings: [parent], parts: [] };
+    const compiledTile: BuildingGraphTile = {
+      buildings: [parent],
+      parts: [],
+      compiledUrban: { compilerVersion: "u1", mode: "compiled-basic" }
+    };
+    const legacy = new ProceduralBuildingRenderer(
+      testViewer().viewer,
+      readUrbanConfig({ VITE_URBAN_MODE: "legacy" })
+    );
+    const compiledRenderers = (["compiled-basic", "archetypes", "full"] as const).map(
+      (mode) =>
+        new ProceduralBuildingRenderer(
+          testViewer().viewer,
+          readUrbanConfig({ VITE_URBAN_MODE: mode })
+        )
+    );
+
+    legacy.activateTile("legacy", legacyTile, false);
+    for (const renderer of compiledRenderers)
+      renderer.activateTile("compiled", compiledTile, false);
+
+    expect(legacy.stats.buildings).toBe(2);
+    expect(compiledRenderers.map((renderer) => renderer.stats.buildings)).toEqual([1, 1, 1]);
+    expect(effectiveUrbanTelemetry("compiled-basic", compiledRenderers[0].stats)).toEqual({
+      urbanMode: "compiled-basic",
+      compiledUrbanDescriptors: 1,
+      landmarkBuildings: 0,
+      urbanArchetypeBuckets: 1
+    });
+    expect(parent.parts).toHaveLength(2);
+    legacy.destroy();
+    for (const renderer of compiledRenderers) renderer.destroy();
   });
 
   it("tracks massing generation, uploads, resident hits, and unloads", async () => {

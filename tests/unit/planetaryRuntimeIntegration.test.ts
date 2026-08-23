@@ -28,6 +28,35 @@ function roadEnvelope(features: unknown[], connectors: unknown[] = []) {
   };
 }
 
+function compiledUrbanDescriptor(sourceId: string) {
+  return {
+    descriptorVersion: 1 as const,
+    sourceId,
+    longitude: 0.0005,
+    latitude: 51.0005,
+    heightMeters: 120,
+    footprintWidthMeters: 70,
+    footprintDepthMeters: 60,
+    headingRadians: 0,
+    footprintAreaSquareMeters: 4_200,
+    footprintClass: "simple" as const,
+    buildingClass: "office",
+    morphology: "setback-tower" as const,
+    archetype: "setback-tower" as const,
+    geometryPath: "instanced" as const,
+    variant: 1,
+    materialProfile: 2,
+    facadeProfile: 3,
+    roofProfile: 4,
+    districtProfile: 5,
+    importance: 120,
+    facadeSeed: 11,
+    windowSeed: 12,
+    detailSeed: 13,
+    flags: 0
+  };
+}
+
 describe("planetary tile adapter", () => {
   it("translates a compiler road feature into a runtime graph tile", () => {
     const [tile] = adaptPlanetaryRoadTile(
@@ -169,6 +198,199 @@ describe("planetary tile adapter", () => {
     expect(tile.buildings[0].footprint.polygons[0].outer.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("round-trips c2 names, authority, nested parts, and compiled urban metadata", () => {
+    const feature = {
+      id: "named-parent",
+      name: "Example Landmark",
+      class: "office",
+      height: 120,
+      hasParts: true,
+      authoritative: true,
+      authorityTile: "13/4084/2722",
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 51],
+            [0, 51.001],
+            [0.001, 51.001],
+            [0.001, 51],
+            [0, 51]
+          ]
+        ]
+      },
+      parts: [
+        {
+          id: "named-part",
+          buildingId: "named-parent",
+          height: 36,
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [0.0001, 51.0001],
+                [0.0001, 51.0005],
+                [0.0005, 51.0005],
+                [0.0005, 51.0001],
+                [0.0001, 51.0001]
+              ]
+            ]
+          }
+        }
+      ],
+      urban: compiledUrbanDescriptor("named-parent")
+    };
+    const envelope = {
+      schemaVersion: 1,
+      tileFormatVersion: 1,
+      kind: "buildings" as const,
+      address: { z: 13, x: 4084, y: 2722 },
+      overtureRelease: "2026-07-22.0",
+      generatedAt: "2026-08-17T00:00:00Z",
+      urbanCompilerVersion: "u1",
+      urbanMode: "compiled-basic" as const,
+      features: [feature]
+    };
+
+    const [legacy] = adaptPlanetaryBuildingTile(envelope as never);
+    expect(legacy.parts).toEqual([]);
+    expect(legacy.buildings[0].urban).toBeUndefined();
+    expect(legacy.buildings[0]).not.toHaveProperty("name");
+    expect(legacy.buildings[0]).not.toHaveProperty("authoritative");
+
+    const [compiled] = adaptPlanetaryBuildingTile(envelope as never, {
+      urbanMode: "compiled-basic"
+    });
+    expect(compiled.buildings[0]).toMatchObject({
+      name: "Example Landmark",
+      authoritative: true,
+      authorityTile: "13/4084/2722",
+      hasParts: true,
+      urban: { descriptorVersion: 1, archetype: "setback-tower" }
+    });
+    expect(compiled.parts).toHaveLength(1);
+    expect(compiled.parts[0].buildingId).toBe("named-parent");
+    expect(compiled.buildings[0].parts?.[0]).toBe(compiled.parts[0]);
+    expect(compiled.compiledUrban).toEqual({
+      compilerVersion: "u1",
+      mode: "compiled-basic"
+    });
+  });
+
+  it("rejects a marked c2 tile whose feature descriptor is incomplete", () => {
+    const envelope = {
+      schemaVersion: 1,
+      tileFormatVersion: 1,
+      kind: "buildings" as const,
+      address: { z: 13, x: 4084, y: 2722 },
+      overtureRelease: "2026-07-22.0",
+      generatedAt: "2026-08-17T00:00:00Z",
+      urbanCompilerVersion: "u1",
+      urbanMode: "compiled-basic" as const,
+      features: [
+        {
+          id: "corrupt-parent",
+          authoritative: true,
+          authorityTile: "13/4084/2722",
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [0, 51],
+                [0, 51.001],
+                [0.001, 51.001],
+                [0.001, 51],
+                [0, 51]
+              ]
+            ]
+          },
+          urban: { descriptorVersion: 1 }
+        }
+      ]
+    };
+
+    expect(() =>
+      adaptPlanetaryBuildingTile(envelope as never, { urbanMode: "compiled-basic" })
+    ).toThrow(/Invalid compiled-urban building feature/);
+  });
+
+  it("rejects c2 authority metadata that disagrees with the envelope address", () => {
+    const envelope = {
+      schemaVersion: 1,
+      tileFormatVersion: 1,
+      kind: "buildings" as const,
+      address: { z: 13, x: 4084, y: 2722 },
+      overtureRelease: "2026-07-22.0",
+      generatedAt: "2026-08-17T00:00:00Z",
+      urbanCompilerVersion: "u1",
+      urbanMode: "compiled-basic" as const,
+      features: [
+        {
+          id: "false-authority",
+          authoritative: false,
+          authorityTile: "13/4084/2722",
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [0, 51],
+                [0, 51.001],
+                [0.001, 51.001],
+                [0.001, 51],
+                [0, 51]
+              ]
+            ]
+          },
+          urban: compiledUrbanDescriptor("false-authority")
+        }
+      ]
+    };
+
+    expect(() =>
+      adaptPlanetaryBuildingTile(envelope as never, { urbanMode: "compiled-basic" })
+    ).toThrow(/Invalid compiled-urban building feature/);
+  });
+
+  it("keeps an unmarked regional tile legacy and rejects it under an effective c2 mode", () => {
+    const envelope = {
+      schemaVersion: 1,
+      tileFormatVersion: 1,
+      kind: "buildings" as const,
+      address: { z: 10, x: 301, y: 385 },
+      overtureRelease: "2026-06-17.0",
+      generatedAt: "2026-08-17T00:00:00Z",
+      features: [
+        {
+          id: "regional-parent",
+          name: "Regional Building",
+          authoritative: true,
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [0, 51],
+                [0, 51.001],
+                [0.001, 51.001],
+                [0.001, 51],
+                [0, 51]
+              ]
+            ]
+          },
+          urban: { descriptorVersion: 1 }
+        }
+      ]
+    };
+    const [tile] = adaptPlanetaryBuildingTile(envelope as never);
+
+    expect(tile.parts).toEqual([]);
+    expect(tile.buildings[0]).not.toHaveProperty("name");
+    expect(tile.buildings[0]).not.toHaveProperty("authoritative");
+    expect(tile.buildings[0]).not.toHaveProperty("urban");
+    expect(() =>
+      adaptPlanetaryBuildingTile(envelope as never, { urbanMode: "compiled-basic" })
+    ).toThrow(/unmarked or incompatible building tile/);
+  });
+
   it("decodes a valid READY-empty envelope to an empty graph tile", () => {
     const [roads] = adaptPlanetaryRoadTile(roadEnvelope([]) as never);
     expect(roads.segments).toEqual([]);
@@ -185,20 +407,14 @@ describe("route warm prediction", () => {
   };
 
   it("always demands the aircraft's own near-field", () => {
-    const demand = computeRouteWarmDemand(
-      { ...EGLL, groundSpeedMetersPerSecond: 0 },
-      { zoom: 13 }
-    );
+    const demand = computeRouteWarmDemand({ ...EGLL, groundSpeedMetersPerSecond: 0 }, { zoom: 13 });
     const here = semanticTileKey(webMercatorTileFor(EGLL.latitude, EGLL.longitude, 13));
     expect(demand.some((entry) => semanticTileKey(entry.address) === here)).toBe(true);
     expect(demand.every((entry) => entry.tier === "P0")).toBe(true);
   });
 
   it("does not predict a corridor while stationary on the ramp", () => {
-    const parked = computeRouteWarmDemand(
-      { ...base, groundSpeedMetersPerSecond: 0 },
-      { zoom: 13 }
-    );
+    const parked = computeRouteWarmDemand({ ...base, groundSpeedMetersPerSecond: 0 }, { zoom: 13 });
     // Only the near-field ring and the destination neighbourhood, no forward
     // corridor the aircraft has given no evidence it will fly.
     expect(parked.some((entry) => entry.tier === "P1")).toBe(false);
@@ -209,9 +425,7 @@ describe("route warm prediction", () => {
     const tiers = new Set(demand.map((entry) => entry.tier));
     expect(tiers.has("P0")).toBe(true);
     expect(tiers.has("P1")).toBe(true);
-    const destination = semanticTileKey(
-      webMercatorTileFor(EHRD.latitude, EHRD.longitude, 13)
-    );
+    const destination = semanticTileKey(webMercatorTileFor(EHRD.latitude, EHRD.longitude, 13));
     expect(demand.some((entry) => semanticTileKey(entry.address) === destination)).toBe(true);
   });
 
@@ -367,8 +581,10 @@ describe("graph streamer coverage wiring", () => {
     // Before Stage 3A the graph streamers never forwarded coverageMode, so a
     // global manifest silently ran with indexed-static 404-is-permanent
     // semantics and every not-yet-compiled tile was negative-cached forever.
-    expect((streamer as never as { streamer: { options: { coverageMode: string } } }).streamer
-      .options.coverageMode).toBe("global-addressable");
+    expect(
+      (streamer as never as { streamer: { options: { coverageMode: string } } }).streamer.options
+        .coverageMode
+    ).toBe("global-addressable");
     streamer.destroy();
   });
 
@@ -381,19 +597,25 @@ describe("graph streamer coverage wiring", () => {
       worldRevision: undefined
     };
     const streamer = new RoadGraphStreamer(indexed as never);
-    expect((streamer as never as { streamer: { options: { coverageMode: string } } }).streamer
-      .options.coverageMode).toBe("indexed-static");
+    expect(
+      (streamer as never as { streamer: { options: { coverageMode: string } } }).streamer.options
+        .coverageMode
+    ).toBe("indexed-static");
     // And it must not translate: regional packs already ship the runtime shape.
-    expect((streamer as never as { streamer: { options: { adaptEnvelope?: unknown } } }).streamer
-      .options.adaptEnvelope).toBeUndefined();
+    expect(
+      (streamer as never as { streamer: { options: { adaptEnvelope?: unknown } } }).streamer.options
+        .adaptEnvelope
+    ).toBeUndefined();
     streamer.destroy();
   });
 
   it("adapts planetary envelopes only under global coverage", async () => {
     const { RoadGraphStreamer } = await import("../../src/world/roads/RoadGraphStreamer");
     const streamer = new RoadGraphStreamer(globalManifest as never);
-    expect((streamer as never as { streamer: { options: { adaptEnvelope?: unknown } } }).streamer
-      .options.adaptEnvelope).toBeTypeOf("function");
+    expect(
+      (streamer as never as { streamer: { options: { adaptEnvelope?: unknown } } }).streamer.options
+        .adaptEnvelope
+    ).toBeTypeOf("function");
     streamer.destroy();
   });
 });

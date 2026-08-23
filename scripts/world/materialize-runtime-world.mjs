@@ -3,16 +3,21 @@
  *
  * Stage 2D-A deliberately threw its output away: certifying ten units at once
  * would otherwise have filled the disk, so it retained digests instead of bytes.
- * Those digests are exactly what makes this script trustworthy — every object
- * emitted here is compared against the digest 2D-A certified for that address,
- * so materialization is verified byte-for-byte rather than merely re-run.
+ * In the default c1 path every object is compared with the Stage 2D-A digest.
+ * The explicit c2 path derives a new immutable U1 revision from the same verified
+ * local source and address set; it validates envelopes, deterministic overlaps,
+ * and zero network access. Certified c1 road digests still apply because U1 does
+ * not change road bytes; c1 building digests do not pretend to certify changed
+ * c2 building bytes.
  *
  * Two properties matter:
  *
  *  - CANONICAL. Ten physical compilation units overlap by construction. The
  *    runtime must never learn that "Channel-West" exists, so overlapping
  *    addresses are reduced to one authoritative object per revision/kind/z/x/y
- *    and the byte-identity 2D-A proved is re-asserted here rather than assumed.
+ *    and byte identity is re-asserted across units. C1 additionally matches the
+ *    Stage 2D-A digest oracle; c2 keeps that road oracle and gets its own derived
+ *    building revision and manifest.
  *  - RESUMABLE. A unit already materialized and verified is skipped, so a
  *    30-minute corridor build survives an interruption.
  */
@@ -22,6 +27,16 @@ import { OvertureStacCatalog } from "./overture-stac.mjs";
 import { composeWorldRevision } from "./world-revision.mjs";
 import { sha256 } from "./object-store.mjs";
 import { validateSemanticTileBytes } from "./jlst.mjs";
+import {
+  assertMaterializedEnvelope,
+  canPublishMaterialization,
+  canSkipMaterializationUnit,
+  normalizeMaterializationState,
+  publishedMaterializationDisposition,
+  recordMaterializationUnit,
+  requiresCertifiedDigest,
+  unverifiedMaterializationUnits
+} from "./materialization-policy.mjs";
 /* global URL, Buffer */
 import { mkdir, readFile, writeFile, rename, stat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
@@ -36,12 +51,13 @@ const stamp = () => new Date().toISOString().slice(11, 19);
 const log = (m) => console.log(`[${stamp()}] ${m}`);
 
 function parseArgs(argv) {
-  const out = { only: null, force: false };
+  const out = { only: null, force: false, compilerVersion: null };
   for (const arg of argv) {
     if (arg.startsWith("--only=")) out.only = arg.slice(7).split(",");
     else if (arg === "--force") out.force = true;
     else if (arg.startsWith("--cache=")) out.cache = arg.slice(8);
     else if (arg.startsWith("--out=")) out.out = arg.slice(6);
+    else if (arg.startsWith("--compiler-version=")) out.compilerVersion = arg.slice(19);
   }
   return out;
 }
@@ -55,9 +71,15 @@ const units = JSON.parse(await readFile(join(ROOT, "scripts/world/data/2d-a-unit
 const oracle = JSON.parse(
   await readFile(join(ROOT, "scripts/world/data/2d-a-certified-digests.json"), "utf8")
 );
+const compilerVersion = args.compilerVersion ?? units.compilerVersion;
+if (![units.compilerVersion, "c2"].includes(compilerVersion)) {
+  console.error(`Unsupported materialization compiler ${compilerVersion}; expected c1 or c2.`);
+  process.exit(2);
+}
+const certifiedBytes = compilerVersion === units.compilerVersion;
 const worldRevision = composeWorldRevision({
   overtureRelease: units.overtureRelease,
-  compilerVersion: units.compilerVersion
+  compilerVersion
 });
 const OUT = join(OUT_ROOT, worldRevision);
 
@@ -94,6 +116,11 @@ if (missingParts.length > 0) {
 }
 
 log(`revision ${worldRevision}`);
+log(
+  `byte authority ${
+    certifiedBytes ? "Stage 2D-A c1 digests" : "derived c2/U1 buildings + Stage 2D-A road digests"
+  }`
+);
 log(`source cache ${CACHE} (${cacheManifest.parts.length} verified objects)`);
 log(`runtime cache ${OUT}`);
 
@@ -115,17 +142,41 @@ async function writeObject(kind, address, bytes) {
 }
 
 const stateFile = join(OUT, "materialization-state.json");
-let state = { units: {}, canonical: {} };
+let state = normalizeMaterializationState(undefined);
 if (!args.force) {
   try {
-    state = JSON.parse(await readFile(stateFile, "utf8"));
+    state = normalizeMaterializationState(JSON.parse(await readFile(stateFile, "utf8")));
   } catch {
     /* first run */
   }
 }
+let runtimeManifestExists = false;
+try {
+  await stat(join(OUT, "runtime-manifest.json"));
+  runtimeManifestExists = true;
+} catch {
+  /* unpublished revision */
+}
+try {
+  const disposition = publishedMaterializationDisposition({
+    manifestExists: runtimeManifestExists,
+    force: args.force,
+    state,
+    unitNames: units.units.map((unit) => unit.name)
+  });
+  if (disposition === "sealed") {
+    log(`revision ${worldRevision} is already published and immutable; no files changed`);
+    process.exit(0);
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+}
 async function saveState() {
   await mkdir(OUT, { recursive: true });
-  await writeFile(stateFile, JSON.stringify(state), "utf8");
+  const stagingState = `${stateFile}.staging`;
+  await writeFile(stagingState, JSON.stringify(state), "utf8");
+  await rename(stagingState, stateFile);
 }
 
 const failures = [];
@@ -137,10 +188,16 @@ let networkAttempts = 0;
 const selected = units.units.filter((u) => !args.only || args.only.includes(u.name));
 
 for (const unit of selected) {
-  if (state.units[unit.name]?.verified && !args.force) {
+  if (canSkipMaterializationUnit(state, unit.name) && !args.force) {
     log(`unit ${unit.name}: already materialized (${state.units[unit.name].objects} objects)`);
     continue;
   }
+  const unitErrors = [];
+  const failUnit = (message) => {
+    unitErrors.push(message);
+    failures.push(message);
+  };
+  const networkBefore = networkAttempts;
   const targets = unit.targets.map((key) => {
     const [x, y] = key.split("/").map(Number);
     return { z: units.zoom, x, y };
@@ -158,7 +215,7 @@ for (const unit of selected) {
   const compiler = new PlanetaryTileCompiler({
     release: units.overtureRelease,
     worldRevision,
-    compilerVersion: units.compilerVersion,
+    compilerVersion,
     reader,
     stac,
     scratchDir: SCRATCH,
@@ -176,23 +233,44 @@ for (const unit of selected) {
     const key = `${tile.kind}:${tile.address.z}/${tile.address.x}/${tile.address.y}`;
     const certified = oracle.objects[key];
     if (!certified) {
-      failures.push(`${unit.name}: ${key} was not certified by 2D-A`);
+      failUnit(`${unit.name}: ${key} was not certified by 2D-A`);
       continue;
     }
     const digest = tile.digest ?? sha256(tile.bytes);
-    if (digest !== certified) {
-      failures.push(`${unit.name}: ${key} digest ${digest.slice(0, 12)} != certified ${certified.slice(0, 12)}`);
+    if (
+      requiresCertifiedDigest(compilerVersion, units.compilerVersion, tile.kind) &&
+      digest !== certified
+    ) {
+      failUnit(
+        `${unit.name}: ${key} digest ${digest.slice(0, 12)} != certified ${certified.slice(0, 12)}`
+      );
       continue;
     }
     // The object must also be a valid tile for its own address, so a digest
     // match can never certify bytes the runtime would then refuse to decode.
-    validateSemanticTileBytes(tile.bytes, { kind: tile.kind, ...tile.address });
+    try {
+      const envelope = validateSemanticTileBytes(tile.bytes, {
+        kind: tile.kind,
+        ...tile.address
+      });
+      assertMaterializedEnvelope(envelope, { compilerVersion, kind: tile.kind });
+    } catch (error) {
+      failUnit(
+        `${unit.name}: ${key} failed envelope validation: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      continue;
+    }
 
     const prior = state.canonical[key];
     if (prior) {
       overlapChecks.compared += 1;
       if (prior.digest === digest) overlapChecks.identical += 1;
-      else overlapChecks.conflicting.push({ key, a: prior.unit, b: unit.name });
+      else {
+        overlapChecks.conflicting.push({ key, a: prior.unit, b: unit.name });
+        failUnit(`${unit.name}: ${key} conflicts with canonical unit ${prior.unit}`);
+      }
       continue; // canonical object already written; units must not fight over it
     }
     await writeObject(tile.kind, tile.address, tile.bytes);
@@ -202,20 +280,29 @@ for (const unit of selected) {
     unitObjects += 1;
   }
 
+  const unitNetworkAttempts = networkAttempts - networkBefore;
+  if (unitNetworkAttempts !== 0) {
+    failUnit(`${unit.name}: attempted ${unitNetworkAttempts} source network request(s)`);
+  }
+
   const seconds = Number(((Date.now() - t0) / 1000).toFixed(1));
-  state.units[unit.name] = {
-    verified: true,
-    targets: targets.length,
-    objects: tiles.length,
-    written: unitObjects,
-    seconds,
-    ferry: report?.subtypes?.water ?? 0,
-    peakRssMb: Math.round(process.memoryUsage().rss / 1048576)
-  };
+  const unitState = recordMaterializationUnit(
+    state,
+    unit.name,
+    {
+      targets: targets.length,
+      objects: tiles.length,
+      written: unitObjects,
+      seconds,
+      ferry: report?.subtypes?.water ?? 0,
+      peakRssMb: Math.round(process.memoryUsage().rss / 1048576)
+    },
+    unitErrors
+  );
   await saveState();
   log(
-    `unit ${unit.name}: ${tiles.length} objects (${unitObjects} new) in ${seconds}s ` +
-      `ferry=${state.units[unit.name].ferry}`
+    `unit ${unit.name}: ${unitState.verified ? "verified" : "FAILED"} ` +
+      `${tiles.length} objects (${unitObjects} new) in ${seconds}s ferry=${unitState.ferry}`
   );
 }
 
@@ -230,7 +317,9 @@ console.log(`  roads             ${roads}`);
 console.log(`  buildings         ${buildings}`);
 console.log(`distinct addresses  ${addresses.size}`);
 console.log(`total JLST bytes    ${cachedBytes} (${(cachedBytes / 1048576).toFixed(1)} MiB)`);
-console.log(`objects written     ${objectsWritten} (${(totalBytes / 1048576).toFixed(1)} MiB this run)`);
+console.log(
+  `objects written     ${objectsWritten} (${(totalBytes / 1048576).toFixed(1)} MiB this run)`
+);
 console.log(`overlap comparisons ${overlapChecks.compared} identical=${overlapChecks.identical}`);
 console.log(`source network      ${networkAttempts} attempt(s)`);
 
@@ -239,18 +328,43 @@ const check = (label, ok, detail = "") => {
   console.log(`  [${ok ? "PASS" : "FAIL"}] ${label}${detail ? `  ${detail}` : ""}`);
 };
 console.log("\n=== GATES ===");
-if (!args.only) {
-  check(
-    "canonical object set == 2D-A certified set",
-    canonicalKeys.length === Object.keys(oracle.objects).length,
-    `${canonicalKeys.length} vs ${Object.keys(oracle.objects).length}`
-  );
-}
-check("overlapping addresses byte-identical", overlapChecks.conflicting.length === 0,
-  `${overlapChecks.conflicting.length} conflicts`);
+check(
+  "canonical object set == 2D-A certified set",
+  canonicalKeys.length === Object.keys(oracle.objects).length,
+  `${canonicalKeys.length} vs ${Object.keys(oracle.objects).length}`
+);
+check(
+  "overlapping addresses byte-identical",
+  overlapChecks.conflicting.length === 0,
+  `${overlapChecks.conflicting.length} conflicts`
+);
 check("zero source network attempts", networkAttempts === 0, `${networkAttempts}`);
-check("every address has both kinds", roads === buildings && roads === addresses.size,
-  `roads=${roads} buildings=${buildings} addr=${addresses.size}`);
+check(
+  "every address has both kinds",
+  roads === buildings && roads === addresses.size,
+  `roads=${roads} buildings=${buildings} addr=${addresses.size}`
+);
+const unverifiedUnits = unverifiedMaterializationUnits(
+  state,
+  units.units.map((unit) => unit.name)
+);
+check(
+  "every compilation unit verified",
+  unverifiedUnits.length === 0,
+  unverifiedUnits.length > 0 ? unverifiedUnits.join(", ") : ""
+);
+
+const publishable = canPublishMaterialization({
+  state,
+  unitNames: units.units.map((unit) => unit.name),
+  failures,
+  canonicalObjects: canonicalKeys.length,
+  expectedObjects: Object.keys(oracle.objects).length,
+  roads,
+  buildings,
+  addresses: addresses.size,
+  networkAttempts
+});
 
 // The manifest is the runtime's entry point. It deliberately carries no unit
 // names: which physical compilation unit produced an object is a compiler fact
@@ -259,23 +373,31 @@ const manifest = {
   formatVersion: 1,
   worldRevision,
   overtureRelease: units.overtureRelease,
-  compilerVersion: units.compilerVersion,
+  compilerVersion,
+  ...(compilerVersion === "c2" ? { urbanCompilerVersion: "u1" } : {}),
   zoom: units.zoom,
   generatedAt: new Date().toISOString(),
   objects: canonicalKeys.length,
   addresses: addresses.size,
   bytes: cachedBytes,
-  ready: Object.fromEntries(
-    [...addresses].map((a) => [a, { roads: true, buildings: true }])
-  )
+  ready: Object.fromEntries([...addresses].map((a) => [a, { roads: true, buildings: true }]))
 };
 manifest.digest = sha256(Buffer.from(JSON.stringify(manifest.ready)));
-await writeFile(join(OUT, "runtime-manifest.json"), JSON.stringify(manifest), "utf8");
-console.log(`\nruntime manifest  ${join(OUT, "runtime-manifest.json")}`);
-console.log(`manifest digest   ${manifest.digest}`);
+const manifestPath = join(OUT, "runtime-manifest.json");
+if (publishable) {
+  const stagingManifest = `${manifestPath}.staging`;
+  await writeFile(stagingManifest, JSON.stringify(manifest), "utf8");
+  await rename(stagingManifest, manifestPath);
+  console.log(`\nruntime manifest  ${manifestPath}`);
+  console.log(`manifest digest   ${manifest.digest}`);
+} else {
+  console.log(`\nruntime manifest  NOT PUBLISHED (${manifestPath})`);
+}
 console.log(`world revision    ${worldRevision}`);
 console.log(`overture release  ${units.overtureRelease}`);
 
-console.log(failures.length === 0 ? "\nMATERIALIZATION: PASS" : `\nMATERIALIZATION: FAIL (${failures.length})`);
+console.log(
+  publishable ? "\nMATERIALIZATION: PASS" : `\nMATERIALIZATION: FAIL (${failures.length})`
+);
 for (const f of failures.slice(0, 30)) console.log(`  - ${f}`);
-process.exitCode = failures.length === 0 ? 0 : 1;
+process.exitCode = publishable ? 0 : 1;
