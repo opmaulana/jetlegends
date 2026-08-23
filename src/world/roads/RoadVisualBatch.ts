@@ -110,8 +110,26 @@ export function canReuseRoadRepresentationTier(
   return retained.majorNetwork;
 }
 
+/**
+ * Persistent ownership is production policy from V6 onwards.
+ *
+ * WR1 rebuilt a tile's whole physical representation whenever its road visual
+ * band changed. At 750 kt that band is crossed constantly, so the dominant
+ * rebuild trigger in a dense-London night capture was ROAD_VISUAL_BAND —
+ * 29,810 triggers against zero for NEW_TILE and zero for MPP_RATIO. The
+ * geometry being rebuilt was semantically identical each time.
+ *
+ * `persistent` keeps the retained representation across those transitions and
+ * reattaches it, which is what the band actually needs. The counterbalanced
+ * capture that certified this measured road P50 3.60 -> 0.70 ms, rebuild P50
+ * 2.90 -> 0 ms and 581 -> 361 scene commands on the same semantic workload.
+ *
+ * `incremental` is deliberately NOT the default: it changes first-time FULL
+ * construction and ended captures with unfinished promotion backlog, which
+ * buys a command count that only looks better because work never completed.
+ */
 export function readRoadBatchingArm(): RoadBatchingArm {
-  if (!import.meta.env.DEV) return "wr1";
+  if (!import.meta.env.DEV) return "persistent";
   try {
     const query =
       typeof window === "undefined"
@@ -127,7 +145,7 @@ export function readRoadBatchingArm(): RoadBatchingArm {
     if (stored === "C" || stored === "persistent") return "persistent";
     if (stored === "D" || stored === "incremental") return "incremental";
   } catch {
-    // Storage is absent in tests and workers; retain the accepted WR1 default.
+    // Storage is absent in tests and workers; retain the accepted default.
   }
-  return "wr1";
+  return "persistent";
 }
