@@ -1,8 +1,12 @@
 import type { Cesium3DTileset, Viewer } from "cesium";
 import {
   ProceduralBuildingRenderer,
+  type BuildingRenderOwnership,
   type ProceduralBuildingStats
 } from "./buildings/ProceduralBuildingRenderer";
+
+/** Shared empty owner set for keys that carry no ownership state (generated fill, c1 tiles). */
+const EMPTY_RENDER_DISOWNED: ReadonlySet<string> = new Set<string>();
 import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
 import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
 import {
@@ -39,7 +43,11 @@ import {
 } from "../world/buildings/GeneratedInvalidationArm";
 import { GeneratedRegionScheduler, footprintExtent } from "./GeneratedRegionScheduler";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
-import { buildingActivationLog, buildingActivationProfile } from "../world/buildings/BuildingGraph";
+import {
+  buildingActivationLog,
+  buildingActivationProfile,
+  buildingOwnershipTelemetry
+} from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
 import {
   ProceduralRoadRenderer,
@@ -231,6 +239,17 @@ export interface SemanticCivilizationTelemetry {
   compiledUrbanDescriptors: number;
   landmarkBuildings: number;
   urbanArchetypeBuckets: number;
+  /** Canonical render ownership: distinct stable identities the graph resolves. */
+  semanticIdentities: number;
+  /** Identities with exactly one resident render owner. */
+  renderOwnedIdentities: number;
+  authorityOwnedIdentities: number;
+  coverageFallbackOwnedIdentities: number;
+  /** Resident coverage copies suppressed because a neighbour owns the identity. */
+  preventedDuplicateAdmissions: number;
+  ownerHandoffs: number;
+  authorityToCoverageTransitions: number;
+  coverageToAuthorityTransitions: number;
   premium3dActive: boolean;
   osmNightActive: boolean;
   premiumMatchedIdentities: number;
@@ -636,6 +655,19 @@ export class SemanticCivilizationSystem {
   private readonly buildingIndex = new BuildingSpatialIndex();
 
   /** U1 transports c2 parts as semantics but deliberately renders the legacy parent set. */
+  /**
+   * Ordinary-render ownership for one render-admission key.
+   *
+   * Render keys are `<z>/<x>/<y>:<featureIndex>:<jobIndex>` and graph keys are
+   * `<z>/<x>/<y>:<featureIndex>`, so the graph key is the render key without its last segment.
+   * Tile addresses use slashes, never colons, so the split is unambiguous.
+   */
+  private renderOwnershipFor(renderKey: string): BuildingRenderOwnership {
+    const lastSeparator = renderKey.lastIndexOf(":");
+    if (lastSeparator <= 0) return { disowned: EMPTY_RENDER_DISOWNED, revision: 0 };
+    return this.buildings.graph.renderOwnership(renderKey.slice(0, lastSeparator));
+  }
+
   private includeBuildingPartsInRenderAdmissions(feature: BuildingGraphTile): boolean {
     return feature.compiledUrban?.compilerVersion !== "u1";
   }
@@ -1215,7 +1247,8 @@ export class SemanticCivilizationSystem {
             building.id,
             this.osmCoverage?.matches(building) ?? false,
             nowMs
-          ) === "premium"
+          ) === "premium",
+        this.renderOwnershipFor(admission.key)
       );
     }
     if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
@@ -1302,7 +1335,8 @@ export class SemanticCivilizationSystem {
             building.id,
             this.osmCoverage?.matches(building) ?? false,
             nowMs
-          ) === "premium"
+          ) === "premium",
+        this.renderOwnershipFor(representation.key)
       );
     }
     if (this.profilingEnabled) profile.representationApply = performance.now() - stageStartedAt;
@@ -1771,6 +1805,14 @@ export class SemanticCivilizationSystem {
       buildingTransferredBytes: buildingRender.transferredBytes,
       obstructionLights: buildingRender.obstructionLights,
       ...effectiveUrbanTelemetry(this.buildings.effectiveUrbanMode, buildingRender),
+      semanticIdentities: buildingOwnershipTelemetry.semanticIdentities,
+      renderOwnedIdentities: buildingOwnershipTelemetry.renderOwned,
+      authorityOwnedIdentities: buildingOwnershipTelemetry.authorityOwned,
+      coverageFallbackOwnedIdentities: buildingOwnershipTelemetry.coverageFallbackOwned,
+      preventedDuplicateAdmissions: buildingOwnershipTelemetry.preventedDuplicateAdmissions,
+      ownerHandoffs: buildingOwnershipTelemetry.ownerHandoffs,
+      authorityToCoverageTransitions: buildingOwnershipTelemetry.authorityToCoverage,
+      coverageToAuthorityTransitions: buildingOwnershipTelemetry.coverageToAuthority,
       premium3dActive: this.osmNight !== undefined,
       osmNightActive: this.osmNight?.active ?? false,
       premiumMatchedIdentities: this.osmCoverage?.matchedIdentityCount ?? 0,

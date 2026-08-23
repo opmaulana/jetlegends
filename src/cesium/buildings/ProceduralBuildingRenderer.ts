@@ -54,6 +54,24 @@ interface RenderedBuildingTile {
 
 const MAX_IRREGULAR_BUILDINGS_PER_CHUNK = 1_024;
 
+/**
+ * One graph tile's ordinary-render ownership, supplied by the owner of the BuildingGraph.
+ *
+ * Passed in rather than resolved here so the renderer keeps no reference to the semantic graph
+ * and stays directly testable with a literal set.
+ */
+export interface BuildingRenderOwnership {
+  /** Ids this tile holds but must not draw, because another resident tile owns them. */
+  disowned: ReadonlySet<string>;
+  /**
+   * Bumped when this tile's owned set changes.
+   *
+   * Diagnostic only. It is deliberately NOT part of the admission cache key: keying the cache on
+   * it forced the expensive per-tile derivation to rerun on every neighbour transition.
+   */
+  revision: number;
+}
+
 export interface ProceduralBuildingStats {
   urbanMode: UrbanConfig["mode"];
   compiledUrbanDescriptors: number;
@@ -152,6 +170,8 @@ export interface ProceduralBuildingLifecycleTelemetry {
   rankCacheHits: number;
   rankCacheMisses: number;
   rankBuilds: number;
+  /** Cumulative resident copies not admitted because another tile owns the identity. */
+  duplicateAdmissionsPrevented: number;
   structuralAvailable: number;
   structuralInspected: number;
   representationCalls: number;
@@ -303,6 +323,7 @@ export class ProceduralBuildingRenderer {
     rankCacheHits: 0,
     rankCacheMisses: 0,
     rankBuilds: 0,
+    duplicateAdmissionsPrevented: 0,
     structuralAvailable: 0,
     structuralInspected: 0,
     representationCalls: 0,
@@ -326,12 +347,13 @@ export class ProceduralBuildingRenderer {
     key: string,
     tile: BuildingGraphTile,
     osmTilesetHealthy: boolean,
-    premiumMatch?: (building: SemanticBuilding) => boolean
+    premiumMatch?: (building: SemanticBuilding) => boolean,
+    ownership?: BuildingRenderOwnership
   ): void {
     const admissionStarted = performance.now();
     this.lifecycle.admissionAttempts += 1;
     try {
-      this.activateTileUnmeasured(key, tile, osmTilesetHealthy, premiumMatch);
+      this.activateTileUnmeasured(key, tile, osmTilesetHealthy, premiumMatch, ownership);
     } finally {
       if (this.pendingGeometryStartedAt !== null) {
         this.recordTiming(this.lifecycle.phases.geometry, this.pendingGeometryStartedAt);
@@ -345,9 +367,11 @@ export class ProceduralBuildingRenderer {
     key: string,
     tile: BuildingGraphTile,
     osmTilesetHealthy: boolean,
-    premiumMatch?: (building: SemanticBuilding) => boolean
+    premiumMatch?: (building: SemanticBuilding) => boolean,
+    ownership?: BuildingRenderOwnership
   ): void {
     const identitiesStartedAt = performance.now();
+    const disowned = ownership?.disowned;
     // The semantic tile object is replaced whenever its contents change, so its
     // reference is an exact revision key. Camera, time, quality and premium
     // health never replace it, so none of them invalidate this cache; a WeakMap
@@ -360,8 +384,9 @@ export class ProceduralBuildingRenderer {
       this.lifecycle.identityCacheMisses += 1;
       this.lifecycle.rankCacheMisses += 1;
       const compiledBasicTile = tile.compiledUrban?.compilerVersion === "u1";
+      const owned = tile.buildings;
       const expanded = compiledBasicTile
-        ? [...tile.buildings]
+        ? [...owned]
         : (() => {
             const parts = new Map<string, SemanticBuildingPart[]>();
             for (const part of tile.parts) {
@@ -369,7 +394,7 @@ export class ProceduralBuildingRenderer {
               collection.push(part);
               parts.set(part.buildingId, collection);
             }
-            return tile.buildings.flatMap((building) => {
+            return owned.flatMap((building) => {
               const buildingParts = building.parts ?? parts.get(building.id) ?? [];
               return buildingParts.length > 0
                 ? buildingParts.map((part) => partAsBuilding(part, building))
@@ -401,8 +426,23 @@ export class ProceduralBuildingRenderer {
       this.lifecycle.rankBuilds += 1;
       this.admissionCache.set(tile, admissionData);
     }
-    const identities = admissionData.identities;
-    const ranked = admissionData.ranked;
+    // Canonical render ownership is applied HERE, downstream of the cache, not as part of the
+    // cache key.
+    //
+    // Ownership changes whenever a neighbouring tile arrives or leaves, but the expensive
+    // derivation above - per-building dimension inference plus a full localeCompare sort - depends
+    // only on the tile's contents. Folding ownership into the cache key made that derivation rerun
+    // on every handoff and cost ~20% CPU P95 on a dense-London capture. Masking afterwards is a
+    // linear pass over an already-ordered array, and the overwhelmingly common case (a tile that
+    // owns everything it holds) reuses the cached arrays untouched.
+    const suppressed = disowned && disowned.size > 0 ? disowned : undefined;
+    const identities = suppressed
+      ? admissionData.identities.filter((building) => !suppressed.has(building.id))
+      : admissionData.identities;
+    const ranked = suppressed
+      ? admissionData.ranked.filter((building) => !suppressed.has(building.id))
+      : admissionData.ranked;
+    this.lifecycle.duplicateAdmissionsPrevented += admissionData.identities.length - identities.length;
     const { compiledUrbanDescriptors, landmarkBuildings, urbanArchetypeBuckets } = admissionData;
     this.recordTiming(this.lifecycle.phases.identities, identitiesStartedAt);
     this.lifecycle.identitiesConstructed += identities.length;
