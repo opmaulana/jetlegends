@@ -132,6 +132,18 @@ export function RenderLayersPanel(): JSX.Element | null {
         <em>drawn: fps · cmds · prims — resident: △ · chunks · bldgs</em>
       </div>
 
+      {/*
+        Overture layers only have something to switch off where a compiled world revision
+        actually covers the ground. Outside that footprint they are live but empty, which reads
+        exactly like a broken toggle - so say so instead of leaving the pilot to guess.
+      */}
+      {civilization && layers.overtureBuildings && civilization.proceduralBuildings === 0 ? (
+        <div className="layerPanel__warn">
+          No Overture data here. The compiled world covers its own corridor only — fly there to
+          exercise the Overture and building-detail layers.
+        </div>
+      ) : null}
+
       <div className="layerPanel__status">
         {renderLayersAllEnabled(layers) ? (
           <em>All layers on — shipping visual.</em>
