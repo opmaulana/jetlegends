@@ -20,6 +20,7 @@ import {
   fallbackQueryStats,
   roadClearancePrepareDistribution,
   semanticBuildingTileRadius,
+  type BuildingGraphMutation,
   type BuildingGraphTile,
   type SemanticBuilding,
   type SemanticBuildingPart
@@ -29,6 +30,14 @@ import {
   readBuildingIndexArmFromStorage
 } from "../world/buildings/BuildingSpatialIndex";
 import { localCountArm, readLocalCountArmFromStorage } from "../world/buildings/LocalCountArm";
+import {
+  generatedInvalidationArm,
+  readGeneratedInvalidationArmFromStorage
+} from "../world/buildings/GeneratedInvalidationArm";
+import {
+  GeneratedRegionScheduler,
+  footprintExtent
+} from "./GeneratedRegionScheduler";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
 import { buildingActivationLog, buildingActivationProfile } from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
@@ -582,8 +591,12 @@ export class SemanticCivilizationSystem {
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
   private generatedRefreshQueue: string[] = [];
   private generatedRefreshDirty = false;
+  /** Exact dependency-scoped scheduling; the global wave above is the DEV oracle. */
+  private readonly generatedScheduler = new GeneratedRegionScheduler();
+  private readonly generatedRoadRevisions = new Map<string, number>();
   private readonly buildingIndexArmInit =
     (readBuildingIndexArmFromStorage(),
+    readGeneratedInvalidationArmFromStorage(),
     readLocalCountArmFromStorage(),
     readRegionalFastPathArmFromStorage(),
     true);
@@ -626,6 +639,13 @@ export class SemanticCivilizationSystem {
     roadQueueBuildMs: 0,
     roadQueueBuilds: 0,
     roadFeaturesQueued: 0,
+    // Exact local invalidation (section 25/77 telemetry).
+    dependencyKeysDirtied: 0,
+    certificateHits: 0,
+    resultCacheHits: 0,
+    exactRecomputes: 0,
+    staleEvaluationRetries: 0,
+    referenceArmMismatches: 0,
     localLookupMs: 0,
     fallbackGenerationMs: 0,
     rendererActivationMs: 0,
@@ -884,6 +904,7 @@ export class SemanticCivilizationSystem {
         });
         this.roadRenderKeys.set(baseKey, keys);
         this.roadFeatureKeys.set(baseKey, featureKeys);
+        for (const featureKey of featureKeys) this.registerGeneratedRegion(featureKey);
         this.scheduleGeneratedRefresh();
       },
       (tile) => {
@@ -894,6 +915,7 @@ export class SemanticCivilizationSystem {
         for (const key of this.roadFeatureKeys.get(baseKey) ?? []) {
           this.roadFeatures.delete(key);
           this.generatedBuildings.delete(key);
+          this.generatedScheduler.deactivateRegion(key);
           if (!this.buildingRenderingSuppressed) {
             this.buildingRenderer.deactivateTile(`generated:${key}`);
           }
@@ -927,6 +949,7 @@ export class SemanticCivilizationSystem {
         // graph.values(), which is the population the generator has always seen.
         const afterAdmissionPrep = performance.now();
         this.buildingIndex.applyMutation(mutation);
+        this.invalidateGeneratedForMutation(mutation);
         const afterIndexDelta = performance.now();
         this.syncBuildingIndexStats();
         this.scheduleGeneratedRefresh();
@@ -968,6 +991,7 @@ export class SemanticCivilizationSystem {
         }
         this.lastBuildingMutationMs = performance.now();
         this.buildingIndex.applyMutation(mutation);
+        this.invalidateGeneratedForMutation(mutation);
         this.syncBuildingIndexStats();
         this.scheduleGeneratedRefresh();
       },
@@ -1157,7 +1181,12 @@ export class SemanticCivilizationSystem {
         this.generatedProfile.dirtyWaitTotalMs += queueStartedAt - this.generatedDirtySinceMs;
         this.generatedDirtySinceMs = null;
       }
-      this.generatedRefreshQueue = [...this.roadFeatures.keys()];
+      // The old wave: every active key, regardless of what actually changed.
+      // Retained as the DEV oracle arm so exact invalidation can be A/B'd and
+      // golden-checked against it in a live capture.
+      this.generatedRefreshQueue = generatedInvalidationArm.forceGlobalRefresh
+        ? [...this.roadFeatures.keys()]
+        : [...this.generatedScheduler.dirtyKeys];
       this.generatedProfile.roadQueueBuilds += 1;
       this.generatedProfile.roadFeaturesQueued += this.generatedRefreshQueue.length;
       this.generatedProfile.roadQueueBuildMs += performance.now() - queueStartedAt;
@@ -1725,6 +1754,8 @@ export class SemanticCivilizationSystem {
     this.generatedBuildings.clear();
     this.buildingIndex.clear();
     this.generatedRefreshQueue.length = 0;
+    this.generatedScheduler.clear();
+    this.generatedRoadRevisions.clear();
     this.attributionElement.remove();
   }
 
@@ -1762,11 +1793,61 @@ export class SemanticCivilizationSystem {
     });
   }
 
+  /**
+   * Registers a road feature as a generated region with the dependency
+   * scheduler. The road revision is the tile object identity counter: the
+   * streamer hands a fresh feature object per activation, so a changed object
+   * means candidate geometry and clearance may both differ.
+   */
+  private registerGeneratedRegion(key: string): void {
+    const roadTile = this.roadFeatures.get(key);
+    if (!roadTile) return;
+    const bounds = roadTileBounds(roadTile);
+    if (!bounds) return;
+    const revision = (this.generatedRoadRevisions.get(key) ?? 0) + 1;
+    this.generatedRoadRevisions.set(key, revision);
+    this.generatedScheduler.activateRegion(
+      {
+        key,
+        bounds,
+        roadSegmentCount: roadTile.segments.length,
+        roadRevision: revision
+      },
+      performance.now()
+    );
+    this.generatedScheduler.applyGlobalBuildingCount(
+      this.buildings.graph.buildingCount,
+      performance.now()
+    );
+  }
+
+  /**
+   * Translates one authoritative building delta into exact generated
+   * invalidation. Each op is applied by full footprint extent so a building
+   * reaching a region only through the obstacle bins is not missed.
+   */
+  private invalidateGeneratedForMutation(mutation: BuildingGraphMutation): void {
+    const nowMs = performance.now();
+    for (const op of mutation.ops) {
+      const extent = footprintExtent(op.building.footprint.polygons);
+      if (!extent) continue;
+      this.generatedProfile.dependencyKeysDirtied +=
+        this.generatedScheduler.invalidateBuildingExtent(extent, nowMs);
+    }
+    // The global density term, handled exactly: this is a no-op unless the
+    // count crosses a regime boundary that can actually move a region's value.
+    this.generatedProfile.dependencyKeysDirtied +=
+      this.generatedScheduler.applyGlobalBuildingCount(this.buildings.graph.buildingCount, nowMs);
+  }
+
   private scheduleGeneratedRefresh(): void {
     this.generatedProfile.buildingMutations += 1;
     if (this.generatedRefreshQueue.length > 0) {
-      // Every mutation throws away work already queued. This is the starvation
-      // mechanism: under constant mutation a wave can never finish draining.
+      // Historically this was the starvation mechanism: every mutation threw
+      // away queued work, so under constant mutation a wave never finished
+      // draining. Dirty state now lives in the scheduler rather than in this
+      // array, so clearing it drops nothing -- the queue is rebuilt from the
+      // authoritative dirty set and a pending region stays pending.
       this.generatedProfile.queueClears += 1;
       this.generatedProfile.pendingKeysDropped += this.generatedRefreshQueue.length;
       if (this.generatedWaveActive) {
@@ -1785,6 +1866,26 @@ export class SemanticCivilizationSystem {
     if (!roadTile) return;
     const bounds = roadTileBounds(roadTile);
     if (!bounds) return;
+    // Exact reuse. The stored result stays valid while the region is clean,
+    // because every input that can alter its output propagates dirt to it. This
+    // covers a zero result and a non-zero one identically: the certificate is a
+    // statement about dependency validity, never about density.
+    if (
+      !generatedInvalidationArm.forceGlobalRefresh &&
+      this.generatedScheduler.hasValidCertificate(key) &&
+      this.generatedBuildings.has(key)
+    ) {
+      this.generatedScheduler.recordCertificateHit(this.generatedBuildings.get(key)?.length === 0);
+      this.generatedProfile.certificateHits += 1;
+      if ((this.generatedBuildings.get(key)?.length ?? 0) > 0) {
+        this.generatedProfile.resultCacheHits += 1;
+      }
+      return;
+    }
+    const evaluation = generatedInvalidationArm.forceGlobalRefresh
+      ? undefined
+      : this.generatedScheduler.beginEvaluation(key);
+    this.generatedProfile.exactRecomputes += 1;
     if (!this.seenRoadTiles.has(roadTile)) {
       this.seenRoadTiles.add(roadTile);
       this.uniqueRoadTileObjects += 1;
@@ -1834,6 +1935,20 @@ export class SemanticCivilizationSystem {
     if (this.fallbackSamples.length < 5_000) this.fallbackSamples.push(fallbackElapsed);
     this.generatedProfile.refreshes += 1;
     this.generatedProfile.generatedCreated += generated.length;
+    // Close the evaluation before installing. If a dependency mutated while the
+    // generator was running, the scheduler has already requeued the region with
+    // its newer state and this result is stale, so it must not be installed.
+    if (evaluation) {
+      const accepted = this.generatedScheduler.completeEvaluation(
+        key,
+        evaluation.epoch,
+        evaluation.density
+      );
+      if (!accepted) {
+        this.generatedProfile.staleEvaluationRetries += 1;
+        return;
+      }
+    }
     this.generatedBuildings.set(key, generated);
     const activationStartedAt = performance.now();
     this.buildingRenderer.activateTile(
