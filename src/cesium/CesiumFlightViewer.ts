@@ -25,6 +25,7 @@ import {
   sampleTerrainMostDetailed
 } from "cesium";
 import type { SkyModelState } from "../game/SkyModel";
+import type { RenderLayerState } from "../game/RenderLayers";
 import { civilizationLodWeights, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 import { getWorldPerfIsolationAtBoot } from "../game/WorldPerfBenchmarkConfig";
@@ -188,6 +189,8 @@ export interface CesiumFlightRuntime {
   surface: CesiumSurfaceSampler;
   /** Apply the same Three.js SkyMesh scattering contract to Cesium's sky. */
   setSkyModel(state: Readonly<SkyModelState>): void;
+  /** Live per-layer render switchboard, for in-game attribution of draw cost. */
+  setRenderLayers(layers: RenderLayerState): void;
   /** Undefined when ion is not configured or the tileset failed to load. */
   osmBuildings?: Cesium3DTileset;
   /** Google Photorealistic 3D Tiles, ion asset 2275207. */
@@ -747,6 +750,9 @@ export async function createCesiumFlightViewer(
       osmBuildings,
       googlePhotorealistic,
       semanticCivilization,
+      setRenderLayers(layers) {
+        performance.setRenderLayers(layers);
+      },
       warmSemanticSpawn(latitude, longitude, timeoutMs) {
         return performance.warmSemanticSpawn(latitude, longitude, timeoutMs);
       },
@@ -1161,6 +1167,22 @@ export class CesiumFlightPerformanceController {
 
   setCivilizationDebug(mode: CivilizationDebugMode): void {
     this.semanticCivilization?.setCivilizationDebugMode(mode);
+  }
+
+  /**
+   * Apply the live per-layer render switchboard.
+   *
+   * Base-map layers are owned here because the globe and its imagery belong to the viewer, not
+   * to the civilization system; everything civilization-shaped is delegated. Purely subtractive:
+   * a layer that is already off for range, quality or world-source reasons stays off.
+   */
+  setRenderLayers(layers: RenderLayerState): void {
+    const globe = this.viewer.scene.globe;
+    if (globe) globe.show = layers.baseTerrain;
+    for (const layer of [this.sentinelLayer, this.detailLayer]) {
+      if (layer) layer.show = layers.baseImagery;
+    }
+    this.semanticCivilization?.setRenderLayers(layers);
   }
 
   destroy(): void {

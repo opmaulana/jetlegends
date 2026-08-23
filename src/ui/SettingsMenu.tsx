@@ -290,6 +290,22 @@ export function SettingsMenu(): JSX.Element {
         </div>
 
         <div className="field">
+          <div>
+            <div className="field__label">Render layers (F6)</div>
+            <span className="field__hint">
+              Switch individual layers off in flight — base map, Overture city, OSM buildings,
+              building tiers, road detail, night lighting, water — and watch fps, Cesium commands
+              and triangles respond. Draw only: streaming and semantics keep running.
+            </span>
+          </div>
+          <Toggle
+            label="Render layers"
+            on={settings.renderLayersPanel}
+            onChange={(value) => updateSettings({ renderLayersPanel: value })}
+          />
+        </div>
+
+        <div className="field">
           <div className="field__label">Volume</div>
           <input
             type="range"

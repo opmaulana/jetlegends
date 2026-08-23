@@ -2051,3 +2051,120 @@ kbd {
   margin: 5px 0 0;
   color: var(--text);
 }
+
+/* Live render-layer switchboard. Mirrors .devPanel, docked right so the two can be read
+   side by side while attributing a layer's draw cost in flight. */
+.layerPanel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 260px;
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--stroke);
+  background: rgba(6, 10, 16, 0.82);
+  backdrop-filter: blur(14px);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  pointer-events: auto;
+  z-index: 30;
+}
+
+.layerPanel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.layerPanel__head strong {
+  color: var(--text);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 10px;
+}
+
+.layerPanel__head button,
+.layerPanel__groupHead button,
+.layerPanel__reset {
+  border: 1px solid var(--stroke);
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.layerPanel__head button:hover,
+.layerPanel__groupHead button:hover,
+.layerPanel__reset:hover {
+  color: var(--text);
+  border-color: var(--text-dim);
+}
+
+.layerPanel__meters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 8px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.layerPanel__meters b {
+  color: var(--text);
+  margin-left: 4px;
+}
+
+.layerPanel__status {
+  margin-bottom: 8px;
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.layerPanel__group {
+  margin-bottom: 10px;
+}
+
+.layerPanel__groupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  color: var(--text);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.75;
+}
+
+.layerPanel__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 0;
+  cursor: pointer;
+}
+
+.layerPanel__row input {
+  accent-color: var(--accent, #7dd3fc);
+  cursor: pointer;
+}
+
+.layerPanel__reset {
+  width: 100%;
+  margin-top: 4px;
+  padding: 4px;
+}
+
+.layerPanel__legend {
+  margin-bottom: 6px;
+  font-size: 9px;
+  opacity: 0.55;
+}

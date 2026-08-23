@@ -7,6 +7,11 @@ import type { CesiumWorldSource } from "../cesium/CesiumWorldSource";
 import type { ControlLawMode } from "../aircraft/FlyByWire";
 import type { TerrainContour } from "../ui/RegionalTerrainMap";
 import type { TrainingLessonId, TrainingPhase } from "./TrainingDirector";
+import {
+  defaultRenderLayers,
+  normalizeRenderLayers,
+  type RenderLayerState
+} from "./RenderLayers";
 
 export type QualityPreset = "low" | "medium" | "high" | "ultra";
 export type UiPanel = "none" | "airports" | "settings" | "controls" | "zen" | "training";
@@ -141,6 +146,15 @@ export interface GameSettings {
   mouseFlight: boolean;
   /** Show the development control/exhaust telemetry panel. */
   devTelemetry: boolean;
+  /**
+   * Per-layer render switchboard.
+   *
+   * Live and unrestricted, so a layer's frame cost can be attributed during ordinary play.
+   * Independent of `WorldPerformanceIsolation`, which stays immutable for a whole capture.
+   */
+  renderLayers: RenderLayerState;
+  /** Show the live render-layer switchboard during flight. */
+  renderLayersPanel: boolean;
   /**
    * Envelope protection on the roll axis: hold the aircraft inside its bank
    * limit and ease a steep bank back to the hold band when the stick is centred.
@@ -928,6 +942,8 @@ const defaultSettings: GameSettings = {
   // pointer. Camera-only is what an unconfigured pointer should do.
   mouseFlight: false,
   devTelemetry: false,
+  renderLayers: defaultRenderLayers(),
+  renderLayersPanel: false,
   envelopeProtection: true,
   infiniteFuel: true,
   crashesEnabled: true,
@@ -1186,7 +1202,14 @@ export const useGameStore = create<GameState>()(
         return {
           ...current,
           ...saved,
-          settings: { ...defaultSettings, ...(saved.settings ?? {}), weather: "auto" }
+          settings: {
+            ...defaultSettings,
+            ...(saved.settings ?? {}),
+            weather: "auto",
+            // A save written before a layer existed must not leave it undefined,
+            // which would read as "off" and silently hide a layer.
+            renderLayers: normalizeRenderLayers(saved.settings?.renderLayers)
+          }
         };
       }
     }

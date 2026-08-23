@@ -1034,6 +1034,9 @@ export class Game {
             : "Cesium World Terrain + aerial imagery"
       });
       this.cesium = runtime;
+      // A rebuilt world starts from the shipping visual, so re-apply the player's layer
+      // switches; otherwise a world-source change would silently turn hidden layers back on.
+      runtime.setRenderLayers(this.settings.renderLayers);
       this.cesiumBridge = new CesiumCameraBridge(runtime.viewer);
       // The exhaust's heat refraction distorts the *world* render, which lives
       // in Cesium's context, so its post-process stage has to be re-attached
@@ -1160,7 +1163,16 @@ export class Game {
     this.settings = next;
     this.renderer.applySettings(next);
     this.audio.updateSettings(next);
-    if (!next.devTelemetry && previous.devTelemetry) useGameStore.getState().setTelemetry(null);
+    if (
+      !next.devTelemetry &&
+      !next.renderLayersPanel &&
+      (previous.devTelemetry || previous.renderLayersPanel)
+    ) {
+      useGameStore.getState().setTelemetry(null);
+    }
+    if (next.renderLayers !== previous.renderLayers) {
+      this.cesium?.setRenderLayers(next.renderLayers);
+    }
     this.atmosphere.cycleEnabled = next.dayCycle;
     if (!next.dayCycle && next.timeOfDay !== previous.timeOfDay) {
       this.atmosphere.timeOfDay = next.timeOfDay;
@@ -3666,7 +3678,14 @@ export class Game {
     this.threeCpuEmaMs = this.ema(this.threeCpuEmaMs, threeCpuMs);
     if (cpuStages) cpuStages.threeRender = threeCpuMs;
     stageStartedAt = performance.now();
-    if (!this.systemCesiumFloor && this.settings.devTelemetry) this.publishTelemetry(controls, store);
+    // The render-layer panel reads command/primitive/triangle counts to attribute a layer's
+    // draw cost, so it needs the same telemetry the dev panel does.
+    if (
+      !this.systemCesiumFloor &&
+      (this.settings.devTelemetry || this.settings.renderLayersPanel)
+    ) {
+      this.publishTelemetry(controls, store);
+    }
     if (cpuStages) cpuStages.telemetry = performance.now() - stageStartedAt;
     const frameCpuMs = performance.now() - frameStartedAt;
     this.frameCpuEmaMs = this.ema(this.frameCpuEmaMs, frameCpuMs);

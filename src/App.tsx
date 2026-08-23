@@ -17,6 +17,7 @@ import {
 import { useGameStore } from "./game/store";
 import { ControlsPanel } from "./ui/ControlsPanel";
 import { DevTelemetryPanel } from "./ui/DevTelemetryPanel";
+import { RenderLayersPanel } from "./ui/RenderLayersPanel";
 import { LiveEnvironmentDebugMap } from "./ui/LiveEnvironmentDebugMap";
 import { FlightOnboarding } from "./ui/FlightOnboarding";
 import { Hud } from "./ui/Hud";
@@ -482,6 +483,7 @@ export function App(): JSX.Element {
       {ready && phase === "flying" ? <Hud /> : null}
       {ready && phase === "flying" ? <FlightOnboarding /> : null}
       {ready ? <DevTelemetryPanel /> : null}
+      {ready ? <RenderLayersPanel /> : null}
       {ready ? <LiveEnvironmentDebugMap /> : null}
       {ready && phase === "flying" && !zenActive ? <TouchControls /> : null}
       {ready && phase === "flying" && paused ? <PauseMenu /> : null}

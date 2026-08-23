@@ -37,6 +37,8 @@ export interface CesiumHydroRendererStats {
 
 /** Batched, screen-space LOD rendering for streamed HydroRIVERS/HydroLAKES tiles. */
 export class CesiumHydroRenderer {
+  private riversEnabled = true;
+  private lakesEnabled = true;
   private readonly rivers = new Map<string, ResidentHydroPrimitive[]>();
   private readonly lakes = new Map<string, ResidentHydroPrimitive[]>();
   private metresPerPixel = 0;
@@ -86,7 +88,7 @@ export class CesiumHydroRenderer {
         asynchronous: true,
         allowPicking: false,
         releaseGeometryInstances: true,
-        show: this.visible(tier)
+        show: this.visible(tier, "river")
       });
       this.viewer.scene.groundPrimitives.add(primitive);
       resident.push({ primitive, tier, features: instances.length });
@@ -137,7 +139,7 @@ export class CesiumHydroRenderer {
         asynchronous: true,
         allowPicking: false,
         releaseGeometryInstances: true,
-        show: this.visible(tier)
+        show: this.visible(tier, "lake")
       });
       this.viewer.scene.groundPrimitives.add(primitive);
       resident.push({ primitive, tier, features: instances.length });
@@ -160,8 +162,7 @@ export class CesiumHydroRenderer {
     // Avoid walking and dirtying Cesium ground commands on every flight frame.
     if (nextBand === this.lodBand) return;
     this.lodBand = nextBand;
-    for (const entries of [...this.rivers.values(), ...this.lakes.values()])
-      for (const entry of entries) entry.primitive.show = this.visible(entry.tier);
+    this.refreshVisibility();
   }
 
   get stats(): CesiumHydroRendererStats {
@@ -180,7 +181,28 @@ export class CesiumHydroRenderer {
     for (const key of [...this.lakes.keys()]) this.remove(this.lakes, key);
   }
 
-  private visible(tier: HydroTier): boolean {
+  /** Player layer switches. Subtractive: a tier already hidden by range stays hidden. */
+  setLayerVisibility(input: { rivers: boolean; lakes: boolean }): void {
+    if (input.rivers === this.riversEnabled && input.lakes === this.lakesEnabled) return;
+    this.riversEnabled = input.rivers;
+    this.lakesEnabled = input.lakes;
+    this.refreshVisibility();
+  }
+
+  /** Re-apply show state to every resident primitive. Only on a band or layer change. */
+  private refreshVisibility(): void {
+    for (const [map, kind] of [
+      [this.rivers, "river"],
+      [this.lakes, "lake"]
+    ] as const) {
+      for (const entries of map.values()) {
+        for (const entry of entries) entry.primitive.show = this.visible(entry.tier, kind);
+      }
+    }
+  }
+
+  private visible(tier: HydroTier, kind: "river" | "lake" = "river"): boolean {
+    if (kind === "river" ? !this.riversEnabled : !this.lakesEnabled) return false;
     return (
       !this.systemVisualsSuppressed &&
       (tier === "major" ||

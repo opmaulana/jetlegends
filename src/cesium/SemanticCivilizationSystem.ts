@@ -43,6 +43,7 @@ import {
 } from "../world/buildings/GeneratedInvalidationArm";
 import { GeneratedRegionScheduler, footprintExtent } from "./GeneratedRegionScheduler";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
+import { defaultRenderLayers, type RenderLayerState } from "../game/RenderLayers";
 import {
   buildingActivationLog,
   buildingActivationProfile,
@@ -794,6 +795,19 @@ export class SemanticCivilizationSystem {
   }
   private lastBuildingMutationMs = 0;
   private debugMode: CivilizationDebugMode = "final";
+  /**
+   * Live per-layer render switchboard.
+   *
+   * Applied where each layer's visibility is already decided, so a toggle can only ever
+   * subtract from what the engine chose to draw. Semantics, streaming and admission keep
+   * running, which is what makes a toggle a clean attribution of DRAW cost.
+   */
+  private renderLayers: RenderLayerState = defaultRenderLayers();
+
+  /** Replace the live layer switchboard. Cheap; safe to call every frame. */
+  setRenderLayers(layers: RenderLayerState): void {
+    this.renderLayers = layers;
+  }
   /** Immutable per-page diagnostic configuration; never exposed as a gameplay option. */
   private readonly worldPerformanceIsolation: WorldPerformanceIsolation;
   private streamLatitude = Number.NaN;
@@ -1365,6 +1379,21 @@ export class SemanticCivilizationSystem {
       trafficWeight: isolate("trafficWeight", "traffic-only"),
       localLightInteractionWeight: isolate("localLightInteractionWeight", "local-spill-only")
     };
+    // Player layer switches. Subtractive only: a layer the ladder already faded to zero stays
+    // zero, and switching one off never brightens another.
+    const layers = this.renderLayers;
+    if (!layers.nightWindows) renderState.windowWeight = 0;
+    if (!layers.nightFloors) renderState.floorWeight = 0;
+    if (!layers.nightAggregate) renderState.buildingAggregateWeight = 0;
+    if (!layers.nightProxy) renderState.buildingProxyWeight = 0;
+    if (!layers.nightSpill) renderState.localLightInteractionWeight = 0;
+    if (!layers.earthNight) renderState.earthNightWeight = 0;
+    if (!layers.roadGlow) {
+      renderState.majorRoadGlowWeight = 0;
+      renderState.localRoadGlowWeight = 0;
+    }
+    if (!layers.roadLamps) renderState.streetLampWeight = 0;
+    if (!layers.roadTraffic) renderState.trafficWeight = 0;
     if (this.worldPerformanceIsolation === "no-building-emission") {
       renderState.buildingProxyWeight = 0;
       renderState.buildingAggregateWeight = 0;
@@ -1493,37 +1522,52 @@ export class SemanticCivilizationSystem {
       "system-no-civilization-visuals"
     ].includes(iso);
     this.roadRenderer.setVisibility(
-      roadsVisible && !(noRoadAll || iso === "nb1-no-road-surface"),
-      roadLightsVisible && !(noRoadAll || iso === "nb4-no-road-lights"),
-      roadGlowVisible && !(noRoadAll || iso === "nb2-no-road-glow"),
-      trafficVisible && !(noRoadAll || iso === "nb3-no-traffic")
+      roadsVisible && layers.overtureRoads && !(noRoadAll || iso === "nb1-no-road-surface"),
+      roadLightsVisible && layers.roadLamps && !(noRoadAll || iso === "nb4-no-road-lights"),
+      roadGlowVisible && layers.roadGlow && !(noRoadAll || iso === "nb2-no-road-glow"),
+      trafficVisible && layers.roadTraffic && !(noRoadAll || iso === "nb3-no-traffic")
     );
     // Render-only isolation: the semantic streamer, admission, ranking and
     // generated-fill work all continue; only the draw is withheld.
     const suppressAllCustomCivilizationVisuals = iso === "system-no-civilization-visuals";
     const drawProcedural =
-      proceduralVisible && !proceduralRenderOff && !suppressAllCustomCivilizationVisuals;
+      proceduralVisible &&
+      layers.overtureBuildings &&
+      !proceduralRenderOff &&
+      !suppressAllCustomCivilizationVisuals;
     this.buildingRenderer.setVisibility(
       drawProcedural,
       drawProcedural,
       drawProcedural &&
+        layers.buildingObstruction &&
         ["final", "obstruction-lights-only"].includes(this.debugMode) &&
         this.worldPerformanceIsolation !== "massing-only"
     );
     this.buildingRenderer.setTierVisibility({
-      massing: drawProcedural && !["building-structural", "building-full"].includes(this.debugMode),
+      massing:
+        drawProcedural &&
+        layers.buildingMassing &&
+        !["building-structural", "building-full"].includes(this.debugMode),
       structural:
         drawProcedural &&
+        layers.buildingStructural &&
         this.worldPerformanceIsolation !== "massing-only" &&
         !["building-massing", "building-full"].includes(this.debugMode),
       full:
         drawProcedural &&
+        layers.buildingFull &&
         this.worldPerformanceIsolation !== "massing-only" &&
         !["building-massing", "building-structural"].includes(this.debugMode)
     });
     // S2 deliberately retains OSM as part of the Cesium base scene. S3 and
     // lighter arms remove the tileset at construction time.
-    if (this.osmBuildings) this.osmBuildings.show = premiumVisible && !osmRenderOff;
+    if (this.osmBuildings) {
+      this.osmBuildings.show = premiumVisible && layers.osmBuildings && !osmRenderOff;
+    }
+    this.hydroRenderer.setLayerVisibility({
+      rivers: layers.hydroRivers,
+      lakes: layers.hydroLakes
+    });
     if (this.profilingEnabled) {
       profile.visibility = performance.now() - stageStartedAt;
       profile.renderers = performance.now() - renderersStartedAt;
