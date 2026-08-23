@@ -95,8 +95,19 @@ import {
   DeferredRetirementQueue,
   RoadRepresentationLifecycle,
   emptyRoadLifecycleCounters,
-  type RoadLifecycleCounters
+  type RoadLifecycleCounters,
+  type RoadTransitionRequest
 } from "./RoadRepresentationLifecycle";
+import {
+  IncrementalRoadMetricPreparation,
+  PreparedRoadMetricGeometryCache,
+  emptyPreparedRoadMetricCacheTelemetry,
+  preparedRoadMetricGeometryKey,
+  preparedRoadMetricPayloadKey,
+  type PreparedRoadMetricGeometry,
+  type PreparedRoadMetricGeometryKeyInput,
+  type PreparedRoadMetricPayload
+} from "./PreparedRoadMetricGeometry";
 
 export {
   LAMP_ALTITUDE_PROFILES,
@@ -196,6 +207,22 @@ export const LAMP_PLAN_MOVE_METERS = 400;
 export const LAMP_PLAN_REBASE_METERS = 20_000;
 /** Small visual-only materialization budget; semantic readiness never waits on it. */
 export const ROAD_VISUAL_PROMOTION_BUDGET_MS = 2;
+export const ROAD_FULL_PREPARATION_BUDGET_MS = 1.5;
+export const ROAD_FULL_PREPARED_CACHE_MAX_BYTES = 80 * 1024 * 1024;
+
+function usesPersistentRoadOwnership(arm: RoadBatchingArm): boolean {
+  return arm === "persistent" || arm === "incremental";
+}
+
+function readFullPreparationBudgetMs(): number {
+  if (!import.meta.env.DEV || typeof window === "undefined") {
+    return ROAD_FULL_PREPARATION_BUDGET_MS;
+  }
+  const value = Number(new URLSearchParams(window.location.search).get("fullPreparationBudgetMs"));
+  return Number.isFinite(value)
+    ? Math.max(0.1, Math.min(4, value))
+    : ROAD_FULL_PREPARATION_BUDGET_MS;
+}
 
 interface RenderedRoadTile {
   key: string;
@@ -246,6 +273,7 @@ interface RenderedRoadTile {
   semanticRevision: number;
   lifecycle: RoadRepresentationLifecycle;
   retainedFullMetrics?: PersistentRoadMetrics;
+  pendingFullCandidate?: PendingFullRoadCandidate;
   lastTierTransitionMs: number;
   lastTransitionReason: string;
   /** Reasons accumulated since this tile was last rebuilt. */
@@ -308,6 +336,31 @@ interface PersistentRoadMetrics {
   readonly connectorJunctionTriangles: number;
   readonly materializedLampFixtures: number;
   readonly materializedConnectorLamps: number;
+}
+
+interface FullMetricPreparationJob {
+  request: RoadTransitionRequest;
+  readonly cacheKey: string;
+  readonly styleRevision: string;
+  readonly mpp: number;
+  readonly task: IncrementalRoadMetricPreparation<number>;
+  readonly contextBytes: () => number;
+  paused: boolean;
+}
+
+interface PendingFullRoadCandidate {
+  readonly request: RoadTransitionRequest;
+  readonly desiredBand: WorldRelevanceBand;
+  readonly metrics: PersistentRoadMetrics;
+  readonly classCounts: RoadClassAttributionTelemetry;
+  readonly admittedAtMs: number;
+}
+
+interface PreparedMetricSegmentContext {
+  readonly origin: RoadSegment["geometry"][number];
+  readonly cosLatitude: number;
+  readonly centerline: readonly { xMeters: number; yMeters: number }[];
+  readonly surfaceHeights: readonly number[];
 }
 
 interface RoadPrimitiveCollection<T extends object> {
@@ -489,6 +542,41 @@ export interface RoadRelevanceTelemetry {
     destroyMs: number;
     preparationMs: number;
     swapMs: number;
+  };
+  fullPreparation: ReturnType<typeof emptyPreparedRoadMetricCacheTelemetry> & {
+    budgetMs: number;
+    queueDepth: number;
+    queuePeak: number;
+    candidateQueueDepth: number;
+    candidateQueuePeak: number;
+    frameSamples: number;
+    frameP50Ms: number;
+    frameP95Ms: number;
+    frameP99Ms: number;
+    frameMaxMs: number;
+    budgetOverruns: number;
+    budgetOverrunMaxMs: number;
+    worstMicroBatchMs: number;
+    cacheCpuSavedMs: number;
+    readySwaps: number;
+    waitReadyTotalMs: number;
+    waitReadyMaxMs: number;
+    staleCandidateInstalls: number;
+    fullBuilds: number;
+    geometryHydrationMs: number;
+    connectorsMs: number;
+    primitiveConstructorMs: number;
+    primitiveConstructorP50Ms: number;
+    primitiveConstructorP95Ms: number;
+    primitiveConstructorMaxMs: number;
+    groundConstructorMs: number;
+    groundConstructorP50Ms: number;
+    groundConstructorP95Ms: number;
+    groundConstructorMaxMs: number;
+    sceneAddMs: number;
+    physicalPrimitiveChunks: number;
+    instancesBuilt: number;
+    verticesBuilt: number;
   };
 }
 
@@ -716,6 +804,16 @@ function emptyRoadClassAttribution(): RoadClassAttributionTelemetry {
     tertiary: emptyRoadClassTelemetry(),
     "residential-local": emptyRoadClassTelemetry()
   };
+}
+
+function cloneRoadClassAttribution(
+  source: RoadClassAttributionTelemetry
+): RoadClassAttributionTelemetry {
+  const clone = emptyRoadClassAttribution();
+  for (const roadClass of ROAD_ATTRIBUTION_CLASSES) {
+    Object.assign(clone[roadClass], source[roadClass]);
+  }
+  return clone;
 }
 
 function emptyBandCounts(): Record<WorldRelevanceBand, number> {
@@ -1159,6 +1257,7 @@ export class ProceduralRoadRenderer {
   private readonly attribution: RoadAttributionTelemetry;
   private readonly worldRelevanceArm: WorldRelevanceRoadArm;
   private readonly batchingArm: RoadBatchingArm;
+  private readonly fullPreparationBudgetMs: number;
   readonly relevanceTelemetry: RoadRelevanceTelemetry;
   /** Resident road tiles currently inside the individual-fixture horizon. */
   private lampHorizonTiles = 0;
@@ -1272,6 +1371,18 @@ export class ProceduralRoadRenderer {
   private readonly lifecycleCounters = emptyRoadLifecycleCounters();
   private readonly retirementQueue = new DeferredRetirementQueue<RoadRetirablePrimitive>();
   private readonly transitionFrameSamples: number[] = [];
+  private readonly fullPreparationFrameSamples: number[] = [];
+  private readonly fullPrimitiveConstructionSamples: number[] = [];
+  private readonly fullGroundConstructionSamples: number[] = [];
+  private readonly fullMetricCacheTelemetry = emptyPreparedRoadMetricCacheTelemetry();
+  private readonly fullMetricCache = new PreparedRoadMetricGeometryCache(
+    ROAD_FULL_PREPARED_CACHE_MAX_BYTES,
+    this.fullMetricCacheTelemetry
+  );
+  private readonly fullMetricCacheConsumers = new Set<string>();
+  private readonly fullMetricPreparations = new Map<string, FullMetricPreparationJob>();
+  private readonly fullMetricPreparationQueue = new Set<string>();
+  private readonly fullMetricCandidateQueue = new Set<string>();
   private nextSemanticRevision = 1;
   private state?: NightLightingState;
   private budget?: CivilizationRenderBudget;
@@ -1323,6 +1434,7 @@ export class ProceduralRoadRenderer {
     this.attribution = createRoadAttributionTelemetry(this.isolationMode, this.isolation);
     this.worldRelevanceArm = readWorldRelevanceRoadArm();
     this.batchingArm = readRoadBatchingArm();
+    this.fullPreparationBudgetMs = readFullPreparationBudgetMs();
     this.relevanceTelemetry = {
       arm: this.worldRelevanceArm,
       batchingArm: this.batchingArm,
@@ -1363,12 +1475,52 @@ export class ProceduralRoadRenderer {
         destroyMs: 0,
         preparationMs: 0,
         swapMs: 0
+      }),
+      fullPreparation: Object.assign(this.fullMetricCacheTelemetry, {
+        budgetMs: this.fullPreparationBudgetMs,
+        queueDepth: 0,
+        queuePeak: 0,
+        candidateQueueDepth: 0,
+        candidateQueuePeak: 0,
+        frameSamples: 0,
+        frameP50Ms: 0,
+        frameP95Ms: 0,
+        frameP99Ms: 0,
+        frameMaxMs: 0,
+        budgetOverruns: 0,
+        budgetOverrunMaxMs: 0,
+        worstMicroBatchMs: 0,
+        cacheCpuSavedMs: 0,
+        readySwaps: 0,
+        waitReadyTotalMs: 0,
+        waitReadyMaxMs: 0,
+        staleCandidateInstalls: 0,
+        fullBuilds: 0,
+        geometryHydrationMs: 0,
+        connectorsMs: 0,
+        primitiveConstructorMs: 0,
+        primitiveConstructorP50Ms: 0,
+        primitiveConstructorP95Ms: 0,
+        primitiveConstructorMaxMs: 0,
+        groundConstructorMs: 0,
+        groundConstructorP50Ms: 0,
+        groundConstructorP95Ms: 0,
+        groundConstructorMaxMs: 0,
+        sceneAddMs: 0,
+        physicalPrimitiveChunks: 0,
+        instancesBuilt: 0,
+        verticesBuilt: 0
       })
     };
   }
 
   get rebuildQueueDepth(): number {
-    return this.rebuildQueue.size + this.persistentTransitionQueue.size;
+    return (
+      this.rebuildQueue.size +
+      this.persistentTransitionQueue.size +
+      this.fullMetricPreparationQueue.size +
+      this.fullMetricCandidateQueue.size
+    );
   }
 
   /** O(1) diagnostic snapshot; the same object is updated incrementally in DEV. */
@@ -1381,6 +1533,22 @@ export class ProceduralRoadRenderer {
     lifecycle.transitionFrameP50Ms = samplePercentile(this.transitionFrameSamples, 0.5);
     lifecycle.transitionFrameP95Ms = samplePercentile(this.transitionFrameSamples, 0.95);
     lifecycle.transitionFrameP99Ms = samplePercentile(this.transitionFrameSamples, 0.99);
+    const preparation = this.relevanceTelemetry.fullPreparation;
+    preparation.queueDepth = this.fullMetricPreparationQueue.size;
+    preparation.candidateQueueDepth = this.fullMetricCandidateQueue.size;
+    preparation.frameP50Ms = samplePercentile(this.fullPreparationFrameSamples, 0.5);
+    preparation.frameP95Ms = samplePercentile(this.fullPreparationFrameSamples, 0.95);
+    preparation.frameP99Ms = samplePercentile(this.fullPreparationFrameSamples, 0.99);
+    preparation.primitiveConstructorP50Ms = samplePercentile(
+      this.fullPrimitiveConstructionSamples,
+      0.5
+    );
+    preparation.primitiveConstructorP95Ms = samplePercentile(
+      this.fullPrimitiveConstructionSamples,
+      0.95
+    );
+    preparation.groundConstructorP50Ms = samplePercentile(this.fullGroundConstructionSamples, 0.5);
+    preparation.groundConstructorP95Ms = samplePercentile(this.fullGroundConstructionSamples, 0.95);
     return this.attribution;
   }
 
@@ -1587,21 +1755,24 @@ export class ProceduralRoadRenderer {
   private removeTileRepresentations(
     tile: RenderedRoadTile,
     scope: "all" | "lighting" = "all",
-    deferred = false
+    deferred = false,
+    preserveCorridor = false
   ): void {
-    this.recordRepresentations(tile, "removed");
+    if (!preserveCorridor) this.recordRepresentations(tile, "removed");
     const geometryCore = scope === "all";
     const removeScene = <T extends { isDestroyed(): boolean; destroy(): unknown }>(
       primitive: T | undefined
     ) => {
       if (!primitive) return;
       const removed = this.viewer.scene.primitives.remove(primitive);
-      if (!removed && this.batchingArm === "persistent" && !deferred) destroyPrimitive(primitive);
+      if (!removed && usesPersistentRoadOwnership(this.batchingArm) && !deferred)
+        destroyPrimitive(primitive);
     };
     const removeGround = (primitive: GroundPolylinePrimitive | undefined) => {
       if (!primitive) return;
       const removed = this.viewer.scene.groundPrimitives.remove(primitive);
-      if (!removed && this.batchingArm === "persistent" && !deferred) destroyPrimitive(primitive);
+      if (!removed && usesPersistentRoadOwnership(this.batchingArm) && !deferred)
+        destroyPrimitive(primitive);
     };
     if (geometryCore) {
       removeGround(tile.surface);
@@ -1609,7 +1780,7 @@ export class ProceduralRoadRenderer {
       removeScene(tile.nearSurface);
       removeScene(tile.markings);
       removeScene(tile.bridges);
-      removeScene(tile.cheapCorridor);
+      if (!preserveCorridor) removeScene(tile.cheapCorridor);
     }
     if (tile.lights) {
       removeScene(tile.lights);
@@ -1626,8 +1797,10 @@ export class ProceduralRoadRenderer {
       tile.nearSurface = undefined;
       tile.markings = undefined;
       tile.bridges = undefined;
-      tile.cheapCorridor = undefined;
-      tile.cheapCorridorTier = undefined;
+      if (!preserveCorridor) {
+        tile.cheapCorridor = undefined;
+        tile.cheapCorridorTier = undefined;
+      }
       tile.semantics = undefined;
       tile.retainedFullMetric = false;
       tile.retainedSurface = false;
@@ -1775,7 +1948,7 @@ export class ProceduralRoadRenderer {
   }
 
   private assertPersistentOwnership(tile: RenderedRoadTile): void {
-    if (!import.meta.env.DEV || this.batchingArm !== "persistent") return;
+    if (!import.meta.env.DEV || !usesPersistentRoadOwnership(this.batchingArm)) return;
     const expensiveVisible = [
       tile.surface,
       tile.nearSurface,
@@ -1907,15 +2080,494 @@ export class ProceduralRoadRenderer {
     }
   }
 
+  private fullMetricStyleRevision(): string {
+    const quality = this.state?.quality ?? "high";
+    const budget = this.budget;
+    // Camera position, heading, relevance band and FPS are intentionally absent.
+    // These values are the actual visual-semantic/config inputs that decide
+    // whether a metric component exists.
+    return [
+      "full-metric-v1",
+      this.representation,
+      quality,
+      budget?.roadDetail ?? 1,
+      budget?.roadShoulderDetail ?? 1,
+      budget?.roadMarkingDetail ?? 1,
+      Number(this.isolation.surfaces),
+      Number(this.isolation.shoulders),
+      Number(this.isolation.markings),
+      Number(this.isolation.bridges)
+    ].join("|");
+  }
+
+  private fullMetricCacheKeyInput(tile: RenderedRoadTile): PreparedRoadMetricGeometryKeyInput {
+    return {
+      batchId: tile.key,
+      semanticRevision: tile.semanticRevision,
+      tier: "FULL_METRIC",
+      styleRevision: this.fullMetricStyleRevision()
+    };
+  }
+
+  private metricRibbonPayload(
+    id: string,
+    component: PreparedRoadMetricPayload["component"],
+    segment: RoadSegment,
+    widthMeters: number,
+    extraHeightMeters = 0,
+    preparedContext?: PreparedMetricSegmentContext
+  ): PreparedRoadMetricPayload | undefined {
+    const origin = segment.geometry[0];
+    if (!origin || segment.geometry.length < 2) return undefined;
+    const context = preparedContext ?? this.prepareMetricSegmentContext(segment);
+    const cosLatitude = context.cosLatitude;
+    const centerline = context.centerline;
+    const ribbon = buildMetricRoadRibbon(centerline, widthMeters);
+    if (ribbon.vertices.length < 4 || ribbon.indices.length < 6) return undefined;
+
+    const values = new Float64Array(ribbon.vertices.length * 3);
+    for (let index = 0; index < ribbon.vertices.length; index += 1) {
+      const vertex = ribbon.vertices[index];
+      const position = Cartesian3.fromDegrees(
+        origin.longitude + vertex.xMeters / (111_320 * cosLatitude),
+        origin.latitude + vertex.yMeters / 110_540,
+        context.surfaceHeights[vertex.centerlineIndex] +
+          ROAD_SURFACE_BIAS_METERS +
+          extraHeightMeters
+      );
+      values[index * 3] = position.x;
+      values[index * 3 + 1] = position.y;
+      values[index * 3 + 2] = position.z;
+    }
+    const indices =
+      ribbon.vertices.length > 65_535
+        ? new Uint32Array(ribbon.indices)
+        : new Uint16Array(ribbon.indices);
+    // Cesium's runtime accepts any indexed numeric array here; its declaration
+    // unnecessarily narrows the input to mutable number[]. Avoid materialising
+    // a second JS number array beside the cache's typed payload.
+    const sphere = BoundingSphere.fromVertices(values as unknown as number[]);
+    return {
+      id,
+      component,
+      values,
+      indices,
+      boundingCenter: [sphere.center.x, sphere.center.y, sphere.center.z],
+      boundingRadius: sphere.radius,
+      vertices: ribbon.vertices.length,
+      triangles: ribbon.indices.length / 3
+    };
+  }
+
+  private prepareMetricSegmentContext(segment: RoadSegment): PreparedMetricSegmentContext {
+    const origin = segment.geometry[0];
+    const cosLatitude = Math.max(0.05, Math.cos((origin.latitude * Math.PI) / 180));
+    return {
+      origin,
+      cosLatitude,
+      centerline: segment.geometry.map((point) => ({
+        xMeters: (point.longitude - origin.longitude) * 111_320 * cosLatitude,
+        yMeters: (point.latitude - origin.latitude) * 110_540
+      })),
+      surfaceHeights: segment.geometry.map((point) => this.surfaceHeightAt(point))
+    };
+  }
+
+  private prepareFullMetricSegment(
+    tile: RenderedRoadTile,
+    segment: RoadSegment,
+    mpp: number,
+    componentIndex: number,
+    contexts: Map<string, PreparedMetricSegmentContext>
+  ): readonly PreparedRoadMetricPayload[] {
+    if (!this.isolation.surfaces) return [];
+    const width = resolveRoadWidth(segment);
+    if (roadLodFor(segment.roadClass, width, mpp) !== "near" || !tile.nearDetail) return [];
+    if (
+      !roadSurfaceEnabledAt(
+        segment.roadClass,
+        mpp,
+        this.state?.quality ?? "high",
+        this.budget?.roadDetail ?? 1
+      )
+    )
+      return [];
+    const flags = activeRoadFlags(segment);
+    if (flags.has("tunnel") || flags.has("indoor")) return [];
+    const fullPolicy = roadVisualPolicyForBand("CORE", this.currentAltitudeMeters);
+    if (!roadSegmentVisibleInPolicy(segment, fullPolicy)) return [];
+
+    const payloads: PreparedRoadMetricPayload[] = [];
+    let context = contexts.get(segment.id);
+    if (!context) {
+      context = this.prepareMetricSegmentContext(segment);
+      contexts.set(segment.id, context);
+    }
+    const surface = roadSurfaceAt(segment);
+    const bridgeHeight = flags.has("bridge")
+      ? Math.max(1, segment.levelRules?.[0]?.value ?? 1) * 3.5
+      : 0;
+    if (componentIndex === 0) {
+      const pavement = this.metricRibbonPayload(
+        segment.id,
+        "pavement",
+        segment,
+        width,
+        bridgeHeight,
+        context
+      );
+      if (pavement) payloads.push(pavement);
+      return payloads;
+    }
+    if (
+      componentIndex === 1 &&
+      !flags.has("bridge") &&
+      this.isolation.shoulders &&
+      (this.state?.quality ?? "high") === "ultra" &&
+      (this.budget?.roadShoulderDetail ?? 1) > 0.62 &&
+      ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass)
+    ) {
+      const shoulder = this.metricRibbonPayload(
+        `${segment.id}:shoulder`,
+        "shoulder",
+        segment,
+        width + (segment.roadClass === "motorway" ? 3 : 1.6),
+        -0.015,
+        context
+      );
+      if (shoulder) payloads.push(shoulder);
+      return payloads;
+    }
+    if (
+      componentIndex === 2 &&
+      !flags.has("bridge") &&
+      this.isolation.markings &&
+      (this.budget?.roadMarkingDetail ?? 1) > 0.42 &&
+      width >= 6 &&
+      ["motorway", "trunk", "primary", "secondary", "tertiary"].includes(segment.roadClass) &&
+      surface !== "dirt" &&
+      surface !== "gravel"
+    ) {
+      const marking = this.metricRibbonPayload(
+        `${segment.id}:centerline`,
+        "marking",
+        segment,
+        segment.direction === "both" ? 0.16 : 0.11,
+        0.015,
+        context
+      );
+      if (marking) payloads.push(marking);
+    }
+    return payloads;
+  }
+
+  private ensureFullMetricPreparation(
+    tile: RenderedRoadTile,
+    request: RoadTransitionRequest
+  ): boolean {
+    const keyInput = this.fullMetricCacheKeyInput(tile);
+    const cacheKey = preparedRoadMetricGeometryKey(keyInput);
+    const existing = this.fullMetricPreparations.get(tile.key);
+    if (existing?.cacheKey === cacheKey) {
+      if (existing.request.revision !== request.revision) {
+        if (!tile.lifecycle.beginPreparation(request)) return true;
+        existing.request = request;
+        existing.paused = false;
+        this.fullMetricCacheTelemetry.partialHits += 1;
+        this.fullMetricCacheTelemetry.resumedPreparations += 1;
+      }
+      this.fullMetricPreparationQueue.add(tile.key);
+      return true;
+    }
+    const cacheConsumer = `${cacheKey}|request:${request.revision}`;
+    const alreadyConsumed = this.fullMetricCacheConsumers.has(cacheConsumer);
+    const cached = alreadyConsumed
+      ? this.fullMetricCache.peek(cacheKey)
+      : this.fullMetricCache.get(cacheKey);
+    if (cached) {
+      if (!alreadyConsumed) {
+        this.fullMetricCacheConsumers.add(cacheConsumer);
+        this.relevanceTelemetry.fullPreparation.cacheCpuSavedMs += cached.prepareCpuMs;
+      }
+      return false;
+    }
+    if (existing) {
+      this.fullMetricPreparations.delete(tile.key);
+      this.fullMetricPreparationQueue.delete(tile.key);
+      this.fullMetricCacheTelemetry.cancelledPreparations += 1;
+    }
+    if (!tile.lifecycle.beginPreparation(request)) return true;
+    const mpp = this.state?.groundMetresPerPixel ?? tile.lastMpp;
+    const sourceUnits = Array.from({ length: tile.data.segments.length * 3 }, (_, index) => index);
+    const contexts = new Map<string, PreparedMetricSegmentContext>();
+    const contextAccounting = { bytes: 0 };
+    const task = new IncrementalRoadMetricPreparation({
+      key: keyInput,
+      sources: sourceUnits,
+      prepare: (unit) => {
+        const segment = tile.data.segments[Math.floor(unit / 3)];
+        const hadContext = contexts.has(segment.id);
+        const payloads = this.prepareFullMetricSegment(tile, segment, mpp, unit % 3, contexts);
+        if (!hadContext && contexts.has(segment.id)) {
+          contextAccounting.bytes += segment.geometry.length * 24 + 64;
+        }
+        return payloads;
+      }
+    });
+    this.fullMetricPreparations.set(tile.key, {
+      request,
+      cacheKey,
+      styleRevision: keyInput.styleRevision,
+      mpp,
+      task,
+      contextBytes: () => contextAccounting.bytes,
+      paused: false
+    });
+    this.fullMetricPreparationQueue.add(tile.key);
+    this.relevanceTelemetry.fullPreparation.queuePeak = Math.max(
+      this.relevanceTelemetry.fullPreparation.queuePeak,
+      this.fullMetricPreparationQueue.size
+    );
+    return true;
+  }
+
+  private processFullMetricPreparations(budgetMs = this.fullPreparationBudgetMs): void {
+    if (
+      budgetMs <= 0 ||
+      this.batchingArm !== "incremental" ||
+      this.fullMetricPreparationQueue.size === 0
+    ) {
+      this.fullMetricCacheTelemetry.partialPreparationBytes = [
+        ...this.fullMetricPreparations.values()
+      ].reduce((sum, job) => sum + job.task.partialBytes + job.contextBytes(), 0);
+      return;
+    }
+    const frameStarted = performance.now();
+    let remainingBudget = budgetMs;
+    while (remainingBudget > 0) {
+      const key = this.nextRebuildKey(this.fullMetricPreparationQueue);
+      if (!key) break;
+      const tile = this.tiles.get(key);
+      const job = this.fullMetricPreparations.get(key);
+      if (!tile || !job || tile.semanticRevision !== job.request.semanticRevision) {
+        this.fullMetricPreparationQueue.delete(key);
+        this.fullMetricPreparations.delete(key);
+        this.fullMetricCacheTelemetry.cancelledPreparations += 1;
+        continue;
+      }
+      if (tile.lifecycle.desiredTier !== "FULL_METRIC") {
+        job.paused = true;
+        this.fullMetricPreparationQueue.delete(key);
+        continue;
+      }
+      const result = job.task.step({
+        budgetMs: remainingBudget,
+        maxSources: 192,
+        now: () => performance.now()
+      });
+      this.relevanceTelemetry.lifecycle.preparationMs += result.elapsedMs;
+      this.relevanceTelemetry.promotionMs += result.elapsedMs;
+      this.relevanceTelemetry.fullPreparation.worstMicroBatchMs = Math.max(
+        this.relevanceTelemetry.fullPreparation.worstMicroBatchMs,
+        result.worstMicroBatchMs
+      );
+      if (result.overrunMs > 0) {
+        this.relevanceTelemetry.fullPreparation.budgetOverruns += 1;
+        this.relevanceTelemetry.fullPreparation.budgetOverrunMaxMs = Math.max(
+          this.relevanceTelemetry.fullPreparation.budgetOverrunMaxMs,
+          result.overrunMs
+        );
+      }
+      if (result.completed) {
+        this.fullMetricCache.set(job.task.finish());
+        this.fullMetricPreparationQueue.delete(key);
+        this.fullMetricPreparations.delete(key);
+        // Re-enter the normal persistent transition path. It will consume the
+        // prepared payload and construct the Cesium owner exactly once.
+        this.persistentTransitionQueue.add(key);
+      }
+      remainingBudget = Math.max(0, budgetMs - (performance.now() - frameStarted));
+      if (!result.completed) break;
+    }
+    const frameMs = performance.now() - frameStarted;
+    this.fullPreparationFrameSamples.push(frameMs);
+    if (this.fullPreparationFrameSamples.length > 512) this.fullPreparationFrameSamples.shift();
+    const telemetry = this.relevanceTelemetry.fullPreparation;
+    telemetry.frameSamples += 1;
+    telemetry.frameMaxMs = Math.max(telemetry.frameMaxMs, frameMs);
+    telemetry.queueDepth = this.fullMetricPreparationQueue.size;
+    this.fullMetricCacheTelemetry.partialPreparationBytes = [
+      ...this.fullMetricPreparations.values()
+    ].reduce((sum, job) => sum + job.task.partialBytes + job.contextBytes(), 0);
+  }
+
+  private retirePendingFullCandidate(tile: RenderedRoadTile, stale = false, force = false): void {
+    if (!tile.pendingFullCandidate && !force) return;
+    const scene = this.viewer.scene.primitives as unknown as RoadPrimitiveCollection<
+      Primitive | PolylineCollection | BillboardCollection
+    >;
+    const ground = this.viewer.scene
+      .groundPrimitives as unknown as RoadPrimitiveCollection<GroundPolylinePrimitive>;
+    this.queuePrimitiveRetirement(ground, tile.surface);
+    this.queuePrimitiveRetirement(scene, tile.shoulders);
+    this.queuePrimitiveRetirement(scene, tile.nearSurface);
+    this.queuePrimitiveRetirement(scene, tile.markings);
+    this.queuePrimitiveRetirement(scene, tile.bridges);
+    this.queuePrimitiveRetirement(scene, tile.lights);
+    this.queuePrimitiveRetirement(ground, tile.glow);
+    this.queuePrimitiveRetirement(scene, tile.traffic);
+    this.queuePrimitiveRetirement(ground, tile.semantics);
+    tile.surface = undefined;
+    tile.shoulders = undefined;
+    tile.nearSurface = undefined;
+    tile.markings = undefined;
+    tile.bridges = undefined;
+    tile.lights = undefined;
+    tile.glow = undefined;
+    tile.traffic = undefined;
+    tile.semantics = undefined;
+    tile.pendingFullCandidate = undefined;
+    this.fullMetricCandidateQueue.delete(tile.key);
+    if (stale) this.relevanceTelemetry.fullPreparation.staleCandidateInstalls += 1;
+  }
+
+  private fullCandidateReady(tile: RenderedRoadTile): boolean {
+    return [
+      tile.surface,
+      tile.shoulders,
+      tile.nearSurface,
+      tile.markings,
+      tile.glow,
+      tile.semantics
+    ].every((primitive) => !primitive || primitive.ready);
+  }
+
+  private processFullMetricCandidateReadiness(): void {
+    if (this.batchingArm !== "incremental" || this.fullMetricCandidateQueue.size === 0) return;
+    for (const key of [...this.fullMetricCandidateQueue]) {
+      const tile = this.tiles.get(key);
+      const candidate = tile?.pendingFullCandidate;
+      if (!tile || !candidate) {
+        this.fullMetricCandidateQueue.delete(key);
+        continue;
+      }
+      if (
+        tile.semanticRevision !== candidate.request.semanticRevision ||
+        tile.lifecycle.desiredRevision !== candidate.request.revision ||
+        tile.lifecycle.desiredTier !== "FULL_METRIC"
+      ) {
+        this.retirePendingFullCandidate(tile, true);
+        continue;
+      }
+      if (!this.fullCandidateReady(tile)) continue;
+      if (!tile.lifecycle.markReady(candidate.request)) {
+        this.retirePendingFullCandidate(tile, true);
+        continue;
+      }
+      const previousBand = tile.materializedRelevanceBand;
+      const previousTier = tile.materializedRepresentationTier;
+      const swapStarted = this.attributionNow();
+      this.recordRepresentations(tile, "removed");
+      this.restorePersistentMetrics(tile, candidate.metrics);
+      tile.classCounts = candidate.classCounts;
+      tile.materializedNearDetail = tile.nearDetail;
+      tile.materializedTrafficDetail = tile.trafficDetail;
+      tile.materializedRelevanceBand = candidate.desiredBand;
+      tile.materializedRepresentationTier = "FULL_METRIC";
+      tile.retainedFullMetric = true;
+      tile.retainedSurface = true;
+      tile.retainedFullMetrics = undefined;
+      tile.geometryBuilt = true;
+      this.setPersistentResourceAttachment(tile, "FULL_METRIC");
+      this.applyTileRepresentationVisibility(tile);
+      this.assertPersistentOwnership(tile);
+      tile.lifecycle.retain(previousTier);
+      tile.lifecycle.completeSwap(candidate.request, false);
+      tile.pendingFullCandidate = undefined;
+      this.fullMetricCandidateQueue.delete(key);
+      this.relevanceTelemetry.rebuildsByTier.FULL_METRIC += 1;
+      this.recordRepresentations(tile, "built");
+      const swapMs = this.attributionNow() - swapStarted;
+      this.relevanceTelemetry.lifecycle.swapMs += swapMs;
+      this.relevanceTelemetry.transitionMs += swapMs;
+      if (WORLD_RELEVANCE_RANK[candidate.desiredBand] < WORLD_RELEVANCE_RANK[previousBand]) {
+        this.relevanceTelemetry.promotionMs += swapMs;
+      }
+      const readyLatency = performance.now() - candidate.admittedAtMs;
+      const telemetry = this.relevanceTelemetry.fullPreparation;
+      telemetry.readySwaps += 1;
+      telemetry.waitReadyTotalMs += readyLatency;
+      telemetry.waitReadyMaxMs = Math.max(telemetry.waitReadyMaxMs, readyLatency);
+      if (tile.pendingRebuildReasons !== 0) this.rebuildQueue.add(tile.key);
+    }
+  }
+
+  private installIncrementalFullFallback(tile: RenderedRoadTile, mpp: number): boolean {
+    if (tile.materializedRepresentationTier !== "NONE" || tile.cheapCorridor) return true;
+    let prepared:
+      | { primitive: PolylineCollection; segments: number; vertices: number; bridges: number }
+      | undefined;
+    try {
+      prepared = this.prepareCheapCorridor(tile, "CORRIDOR", mpp);
+    } catch {
+      return false;
+    }
+    tile.cheapCorridor = prepared.primitive;
+    tile.cheapCorridorTier = "CORRIDOR";
+    tile.cheapCorridorSegments = prepared.segments;
+    tile.renderedSegments = prepared.segments;
+    tile.renderedVertices = prepared.vertices;
+    tile.renderedTriangles = Math.max(0, prepared.vertices - prepared.segments) * 2;
+    tile.metricVertices = 0;
+    tile.metricTriangles = 0;
+    tile.farSurfaceSegments = prepared.segments;
+    tile.nearSurfaceSegments = 0;
+    tile.shoulderSegments = 0;
+    tile.markingSegments = 0;
+    tile.bridgeSegments = prepared.bridges;
+    tile.materializedRepresentationTier = "CORRIDOR";
+    tile.lifecycle.currentTier = "CORRIDOR";
+    tile.lifecycle.desiredTier = "CORRIDOR";
+    tile.lifecycle.state = "STABLE";
+    this.attachPersistentPrimitive(
+      this.viewer.scene.primitives as unknown as RoadPrimitiveCollection<PolylineCollection>,
+      prepared.primitive
+    );
+    this.applyTileRepresentationVisibility(tile);
+    this.recordRepresentations(tile, "built");
+    this.relevanceTelemetry.rebuildsByTier.CORRIDOR += 1;
+    return true;
+  }
+
+  /** Routes every first-time D FULL build around the destructive monolith. */
+  private deferIncrementalFullRebuild(tile: RenderedRoadTile, mpp: number): boolean {
+    if (
+      this.batchingArm !== "incremental" ||
+      tile.pendingFullCandidate ||
+      tile.materializedRepresentationTier === "FULL_METRIC"
+    )
+      return false;
+    const desiredTier = roadVisualPolicyForBand(
+      tile.relevanceBand,
+      this.currentAltitudeMeters
+    ).tier;
+    if (desiredTier !== "FULL_METRIC") return false;
+    if (!this.installIncrementalFullFallback(tile, mpp)) return false;
+    const request = tile.lifecycle.request("FULL_METRIC", tile.semanticRevision);
+    return this.ensureFullMetricPreparation(tile, request);
+  }
+
   private reusePersistentRepresentation(tile: RenderedRoadTile): boolean {
     const desiredBand = tile.relevanceBand;
     const desiredTier = roadVisualPolicyForBand(desiredBand, this.currentAltitudeMeters).tier;
     if (desiredTier === tile.materializedRepresentationTier) {
+      if (tile.pendingFullCandidate) this.retirePendingFullCandidate(tile, true);
       tile.materializedRelevanceBand = desiredBand;
       tile.lifecycle.currentTier = desiredTier;
       tile.lifecycle.desiredTier = desiredTier;
       return true;
     }
+    if (desiredTier === "FULL_METRIC" && tile.pendingFullCandidate) return true;
     const request = tile.lifecycle.request(desiredTier, tile.semanticRevision);
     const previousBand = tile.materializedRelevanceBand;
     const previousTier = tile.materializedRepresentationTier;
@@ -1933,7 +2585,12 @@ export class ProceduralRoadRenderer {
       | undefined;
     let reused = reusable;
     if (!reusable) {
-      this.lifecycleCounters.retainedTierMisses += 1;
+      if (tile.lifecycle.state === "PREPARE_REQUESTED") {
+        this.lifecycleCounters.retainedTierMisses += 1;
+      }
+      if (this.batchingArm === "incremental" && desiredTier === "FULL_METRIC") {
+        return this.ensureFullMetricPreparation(tile, request);
+      }
       if (desiredTier !== "CORRIDOR" && desiredTier !== "MAJOR_NETWORK") return false;
       if (!tile.lifecycle.beginPreparation(request)) return true;
       const preparationStartedMs = this.attributionNow();
@@ -2031,7 +2688,8 @@ export class ProceduralRoadRenderer {
 
   private reuseRetainedRepresentation(tile: RenderedRoadTile): boolean {
     if (this.batchingArm === "wr1") return false;
-    if (this.batchingArm === "persistent") return this.reusePersistentRepresentation(tile);
+    if (usesPersistentRoadOwnership(this.batchingArm))
+      return this.reusePersistentRepresentation(tile);
     const desiredBand = tile.relevanceBand;
     const desiredTier = roadVisualPolicyForBand(desiredBand, this.currentAltitudeMeters).tier;
     if (desiredTier === tile.materializedRepresentationTier) {
@@ -2184,7 +2842,17 @@ export class ProceduralRoadRenderer {
     const tile = this.tiles.get(key);
     if (!tile) return;
     const startedMs = this.attributionNow();
-    if (this.batchingArm === "persistent") this.retirePersistentTileRepresentations(tile);
+    if (this.fullMetricPreparations.delete(key)) {
+      this.fullMetricCacheTelemetry.cancelledPreparations += 1;
+    }
+    this.fullMetricPreparationQueue.delete(key);
+    this.fullMetricCandidateQueue.delete(key);
+    this.fullMetricCache.deleteBatch(key, true);
+    for (const consumer of [...this.fullMetricCacheConsumers]) {
+      if (consumer.startsWith(`${key}|`)) this.fullMetricCacheConsumers.delete(consumer);
+    }
+    if (usesPersistentRoadOwnership(this.batchingArm))
+      this.retirePersistentTileRepresentations(tile);
     else this.removeTileRepresentations(tile);
     this.recordResidentRoadClasses(tile, "removed");
     this.rebuildQueue.delete(key);
@@ -2442,7 +3110,7 @@ export class ProceduralRoadRenderer {
       const ratio = mppDriftRatio(tile.lastMpp, state.groundMetresPerPixel);
       let persistentTransitionHandled = false;
       if (tile.relevanceBand !== tile.materializedRelevanceBand) {
-        if (this.batchingArm === "persistent") {
+        if (usesPersistentRoadOwnership(this.batchingArm)) {
           if (!this.rebuildQueue.has(key)) this.persistentTransitionQueue.add(key);
           persistentTransitionHandled = true;
         } else {
@@ -2457,7 +3125,10 @@ export class ProceduralRoadRenderer {
       // Classify every trigger that fires, not just the first: a rebuild caused
       // by three simultaneous causes is a different problem from three rebuilds.
       let reasons = 0;
-      if (visualBandChanged && !(this.batchingArm === "persistent" && persistentTransitionHandled))
+      if (
+        visualBandChanged &&
+        !(usesPersistentRoadOwnership(this.batchingArm) && persistentTransitionHandled)
+      )
         reasons |= REBUILD_REASON.ROAD_VISUAL_BAND;
       if (surfaceRefresh && ratio > MPP_REBUILD_RATIO) reasons |= REBUILD_REASON.MPP_RATIO;
       if (nightRefresh && nightBand !== tile.lastNightBand) reasons |= REBUILD_REASON.NIGHT_BAND;
@@ -2489,7 +3160,8 @@ export class ProceduralRoadRenderer {
       }
     }
     const transitionBudgetStartedMs = performance.now();
-    if (this.batchingArm === "persistent") {
+    if (usesPersistentRoadOwnership(this.batchingArm)) {
+      if (this.batchingArm === "incremental") this.processFullMetricCandidateReadiness();
       for (let completed = 0; completed < 8; completed += 1) {
         const nextKey = this.nextRebuildKey(this.persistentTransitionQueue);
         if (!nextKey) break;
@@ -2500,6 +3172,14 @@ export class ProceduralRoadRenderer {
           this.rebuildQueue.add(nextKey);
         }
         if (performance.now() - transitionBudgetStartedMs >= 1.5) break;
+      }
+      if (this.batchingArm === "incremental") {
+        this.processFullMetricPreparations(
+          Math.max(
+            0,
+            this.fullPreparationBudgetMs - (performance.now() - transitionBudgetStartedMs)
+          )
+        );
       }
       if (
         performance.now() - transitionBudgetStartedMs < ROAD_VISUAL_PROMOTION_BUDGET_MS &&
@@ -2527,10 +3207,14 @@ export class ProceduralRoadRenderer {
     // continue while the small time budget remains; expensive CORE promotion
     // naturally consumes the frame's allowance by itself.
     const promotionStartedMs =
-      this.batchingArm === "persistent" ? transitionBudgetStartedMs : performance.now();
+      this.batchingArm === "incremental"
+        ? performance.now()
+        : usesPersistentRoadOwnership(this.batchingArm)
+          ? transitionBudgetStartedMs
+          : performance.now();
     for (let completed = 0; completed < 8; completed += 1) {
       if (
-        this.batchingArm === "persistent" &&
+        usesPersistentRoadOwnership(this.batchingArm) &&
         performance.now() - promotionStartedMs >= ROAD_VISUAL_PROMOTION_BUDGET_MS
       )
         break;
@@ -2539,6 +3223,7 @@ export class ProceduralRoadRenderer {
       this.rebuildQueue.delete(nextKey);
       const tile = this.tiles.get(nextKey);
       if (tile) {
+        if (tile.pendingFullCandidate) continue;
         // Lighting-only when every pending reason is a lighting band AND the
         // tile already has geometry. Any other reason — first materialization,
         // visual band, MPP, quality, budget — still reconstructs geometry (§10).
@@ -2548,8 +3233,22 @@ export class ProceduralRoadRenderer {
             tile.geometryBuilt,
             tile.bridgeSegments > 0 || !!tile.cheapCorridor
           ) === "lighting";
+        if (!lightingOnly && this.deferIncrementalFullRebuild(tile, state.groundMetresPerPixel)) {
+          continue;
+        }
         if (lightingOnly) this.lightingRefreshStats.lightingRefreshAttempts += 1;
         const startedMs = this.attributionNow();
+        const stagedAttempt =
+          this.batchingArm === "incremental" &&
+          !lightingOnly &&
+          tile.lifecycle.desiredTier === "FULL_METRIC" &&
+          (tile.materializedRepresentationTier === "CORRIDOR" ||
+            tile.materializedRepresentationTier === "MAJOR_NETWORK") &&
+          !!tile.cheapCorridor;
+        const rollbackMetrics = stagedAttempt ? this.capturePersistentMetrics(tile) : undefined;
+        const rollbackClassCounts = stagedAttempt
+          ? cloneRoadClassAttribution(tile.classCounts)
+          : undefined;
         try {
           this.rebuild(tile, state.groundMetresPerPixel, lightingOnly ? "lighting" : "full");
         } catch (error) {
@@ -2557,6 +3256,14 @@ export class ProceduralRoadRenderer {
           // counters and left the tile stripped, which read as a 41% win.
           if (lightingOnly) this.lightingRefreshStats.lightingRefreshFailures += 1;
           else this.lightingRefreshStats.geometryBuildFailures += 1;
+          if (stagedAttempt && rollbackMetrics && rollbackClassCounts) {
+            this.retirePendingFullCandidate(tile, false, true);
+            this.restorePersistentMetrics(tile, rollbackMetrics);
+            tile.classCounts = rollbackClassCounts;
+            if (tile.lifecycle.prepared) tile.lifecycle.fail(tile.lifecycle.prepared);
+            this.applyTileRepresentationVisibility(tile);
+            continue;
+          }
           throw error;
         }
         // Success counters describe completed work only.
@@ -2572,7 +3279,7 @@ export class ProceduralRoadRenderer {
       }
       if (performance.now() - promotionStartedMs >= ROAD_VISUAL_PROMOTION_BUDGET_MS) break;
     }
-    if (this.batchingArm === "persistent") {
+    if (usesPersistentRoadOwnership(this.batchingArm)) {
       const transitionFrameMs = persistentLifecycleFrameMs;
       this.transitionFrameSamples.push(transitionFrameMs);
       if (this.transitionFrameSamples.length > 512) this.transitionFrameSamples.shift();
@@ -2759,7 +3466,9 @@ export class ProceduralRoadRenderer {
 
   destroy(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
-    if (this.batchingArm === "persistent") this.retirementQueue.drainAll();
+    if (usesPersistentRoadOwnership(this.batchingArm)) this.retirementQueue.drainAll();
+    this.fullMetricCache.clear();
+    this.fullMetricCacheConsumers.clear();
   }
 
   /**
@@ -2774,10 +3483,32 @@ export class ProceduralRoadRenderer {
     // path. Dense London measured zero bridge collections, so this costs
     // nothing there while staying correct where bridges exist.
     const lightingOnly = mode === "lighting";
+    const desiredRelevanceBand = tile.relevanceBand ?? "CORE";
+    const relevancePolicy = roadVisualPolicyForBand(
+      desiredRelevanceBand,
+      this.currentAltitudeMeters
+    );
+    const stagedFullPromotion =
+      this.batchingArm === "incremental" &&
+      !lightingOnly &&
+      relevancePolicy.tier === "FULL_METRIC" &&
+      (tile.materializedRepresentationTier === "CORRIDOR" ||
+        tile.materializedRepresentationTier === "MAJOR_NETWORK") &&
+      !!tile.cheapCorridor &&
+      !!tile.lifecycle.prepared;
+    const previousMetrics = stagedFullPromotion ? this.capturePersistentMetrics(tile) : undefined;
+    const previousClassCounts = stagedFullPromotion
+      ? cloneRoadClassAttribution(tile.classCounts)
+      : undefined;
     const rebuildStartedMs = this.attributionNow();
     const rebuildPhases = this.attributionEnabled ? emptyRebuildPhases() : undefined;
     const teardownStartedMs = this.attributionNow();
-    this.removeTileRepresentations(tile, lightingOnly ? "lighting" : "all");
+    this.removeTileRepresentations(
+      tile,
+      lightingOnly ? "lighting" : "all",
+      false,
+      stagedFullPromotion
+    );
     const teardownMs = this.attributionNow() - teardownStartedMs;
     if (rebuildPhases) rebuildPhases.teardownMs = teardownMs;
     this.recordRebuildPhase("teardownMs", teardownMs);
@@ -2792,11 +3523,12 @@ export class ProceduralRoadRenderer {
     const glowInstances: GeometryInstance[] = [];
     const glowColors = new Map<string, Color>();
     const bridges = this.isolation.bridges ? new PolylineCollection() : undefined;
-    const desiredRelevanceBand = tile.relevanceBand ?? "CORE";
-    const relevancePolicy = roadVisualPolicyForBand(
-      desiredRelevanceBand,
-      this.currentAltitudeMeters
-    );
+    const preparedFullMetric =
+      this.batchingArm === "incremental" && !lightingOnly && relevancePolicy.tier === "FULL_METRIC"
+        ? this.fullMetricCache.peek(
+            preparedRoadMetricGeometryKey(this.fullMetricCacheKeyInput(tile))
+          )
+        : undefined;
     const relevanceDriven = this.worldRelevanceArm === "relevance";
     const previousMaterializedBand = tile.materializedRelevanceBand ?? "CORE";
     const activeCorridorTier =
@@ -2862,7 +3594,17 @@ export class ProceduralRoadRenderer {
     ): boolean => {
       // The whole point of lighting mode: no metric vertex reconstruction.
       if (lightingOnly) return false;
-      const geometry = this.metricRibbonGeometry(segment, widthMeters, extraHeightMeters);
+      const component: PreparedRoadMetricPayload["component"] = id.endsWith(":shoulder")
+        ? "shoulder"
+        : id.endsWith(":centerline")
+          ? "marking"
+          : "pavement";
+      const preparedPayload = preparedFullMetric?.payloads.get(
+        preparedRoadMetricPayloadKey(component, id)
+      );
+      const geometry = preparedPayload
+        ? this.metricGeometryFromPreparedPayload(preparedPayload)
+        : this.metricRibbonGeometry(segment, widthMeters, extraHeightMeters);
       if (!geometry) return false;
       target.push(
         new GeometryInstance({
@@ -3212,30 +3954,55 @@ export class ProceduralRoadRenderer {
     this.recordRebuildPhase("connectorsMs", connectorsMs);
 
     const primitiveAdmissionStartedMs = this.attributionNow();
+    let primitiveConstructorMs = 0;
+    let groundConstructorMs = 0;
+    let sceneAddMs = 0;
+    const recordGroundConstructor = (startedMs: number): void => {
+      const elapsedMs = performance.now() - startedMs;
+      groundConstructorMs += elapsedMs;
+      if (preparedFullMetric) {
+        this.fullGroundConstructionSamples.push(elapsedMs);
+        if (this.fullGroundConstructionSamples.length > 512) {
+          this.fullGroundConstructionSamples.shift();
+        }
+      }
+    };
+    const recordSceneAdd = (startedMs: number): void => {
+      sceneAddMs += performance.now() - startedMs;
+    };
     if (semanticLines.length > 0 && !lightingOnly) {
+      const constructorStartedMs = performance.now();
       tile.semantics = new GroundPolylinePrimitive({
         geometryInstances: semanticLines,
         appearance: new PolylineColorAppearance(),
         asynchronous: true,
         allowPicking: false,
         releaseGeometryInstances: true,
-        show: this.roadsVisible
+        show: !stagedFullPromotion && this.roadsVisible
       });
+      recordGroundConstructor(constructorStartedMs);
+      const addStartedMs = performance.now();
       this.viewer.scene.groundPrimitives.add(tile.semantics);
+      recordSceneAdd(addStartedMs);
     }
     if (surfaces.length > 0 && !lightingOnly) {
+      const constructorStartedMs = performance.now();
       tile.surface = new GroundPolylinePrimitive({
         geometryInstances: surfaces,
         appearance: new PolylineColorAppearance(),
         asynchronous: true,
         allowPicking: false,
         releaseGeometryInstances: true,
-        show: true
+        show: !stagedFullPromotion
       });
+      recordGroundConstructor(constructorStartedMs);
+      const addStartedMs = performance.now();
       this.viewer.scene.groundPrimitives.add(tile.surface);
+      recordSceneAdd(addStartedMs);
     }
     const createMetricBatch = (instances: GeometryInstance[]): Primitive | undefined => {
       if (instances.length === 0) return undefined;
+      const constructorStartedMs = performance.now();
       const primitive = new Primitive({
         geometryInstances: instances,
         appearance: new PerInstanceColorAppearance({
@@ -3248,9 +4015,20 @@ export class ProceduralRoadRenderer {
         // serialize it to a worker throws before the first render.
         asynchronous: false,
         allowPicking: false,
-        releaseGeometryInstances: true
+        releaseGeometryInstances: true,
+        show: !stagedFullPromotion
       });
+      const constructorElapsedMs = performance.now() - constructorStartedMs;
+      primitiveConstructorMs += constructorElapsedMs;
+      if (preparedFullMetric) {
+        this.fullPrimitiveConstructionSamples.push(constructorElapsedMs);
+        if (this.fullPrimitiveConstructionSamples.length > 512) {
+          this.fullPrimitiveConstructionSamples.shift();
+        }
+      }
+      const addStartedMs = performance.now();
       this.viewer.scene.primitives.add(primitive);
+      recordSceneAdd(addStartedMs);
       return primitive;
     };
     // Geometry-owned handles. In lighting mode these arrays are intentionally
@@ -3262,29 +4040,71 @@ export class ProceduralRoadRenderer {
       tile.markings = createMetricBatch(markings);
     }
     if (glowInstances.length > 0) {
+      const constructorStartedMs = performance.now();
       tile.glow = new GroundPolylinePrimitive({
         geometryInstances: glowInstances,
         appearance: new PolylineColorAppearance({ translucent: true }),
         asynchronous: true,
         allowPicking: false,
         releaseGeometryInstances: true,
-        show: this.glowVisible
+        show: !stagedFullPromotion && this.glowVisible
       });
+      recordGroundConstructor(constructorStartedMs);
+      const addStartedMs = performance.now();
       this.viewer.scene.groundPrimitives.add(tile.glow);
+      recordSceneAdd(addStartedMs);
     }
     if (bridges && bridges.length > 0 && !lightingOnly) {
       tile.bridges = bridges;
+      if (stagedFullPromotion) bridges.show = false;
+      const addStartedMs = performance.now();
       this.viewer.scene.primitives.add(bridges);
+      recordSceneAdd(addStartedMs);
     } else destroyPrimitive(bridges);
     if (cheapCorridor && cheapCorridor.length > 0 && !lightingOnly) {
       tile.cheapCorridor = cheapCorridor;
       tile.cheapCorridorTier = retainedCorridorTier;
       cheapCorridor.show = !!activeCorridorTier && (this.roadsVisible || this.glowVisible);
+      const addStartedMs = performance.now();
       this.viewer.scene.primitives.add(cheapCorridor);
+      recordSceneAdd(addStartedMs);
     } else destroyPrimitive(cheapCorridor);
     const primitiveAdmissionMs = this.attributionNow() - primitiveAdmissionStartedMs;
     if (rebuildPhases) rebuildPhases.primitiveAdmissionMs = primitiveAdmissionMs;
     this.recordRebuildPhase("primitiveAdmissionMs", primitiveAdmissionMs);
+    if (preparedFullMetric) {
+      const telemetry = this.relevanceTelemetry.fullPreparation;
+      telemetry.fullBuilds += 1;
+      telemetry.geometryHydrationMs += roadGeometryMs;
+      telemetry.connectorsMs += connectorsMs;
+      telemetry.primitiveConstructorMs += primitiveConstructorMs;
+      telemetry.primitiveConstructorMaxMs = Math.max(
+        telemetry.primitiveConstructorMaxMs,
+        ...this.fullPrimitiveConstructionSamples.slice(-3)
+      );
+      telemetry.groundConstructorMs += groundConstructorMs;
+      telemetry.groundConstructorMaxMs = Math.max(
+        telemetry.groundConstructorMaxMs,
+        ...this.fullGroundConstructionSamples.slice(-3)
+      );
+      telemetry.sceneAddMs += sceneAddMs;
+      telemetry.physicalPrimitiveChunks +=
+        Number(semanticLines.length > 0) +
+        Number(surfaces.length > 0) +
+        Number(shoulders.length > 0) +
+        Number(nearSurfaces.length > 0) +
+        Number(markings.length > 0) +
+        Number(glowInstances.length > 0) +
+        Number(!!tile.bridges);
+      telemetry.instancesBuilt +=
+        semanticLines.length +
+        surfaces.length +
+        shoulders.length +
+        nearSurfaces.length +
+        markings.length +
+        glowInstances.length;
+      telemetry.verticesBuilt += metricVertices + glowVertices + renderedVertices;
+    }
 
     const lampsStartedMs = this.attributionNow();
     const state = this.state;
@@ -3351,6 +4171,7 @@ export class ProceduralRoadRenderer {
       tile.materializedLampSemanticBand = metadata?.semanticBand ?? -1;
       if (lights.length > 0) {
         tile.lights = lights;
+        if (stagedFullPromotion) lights.show = false;
         this.viewer.scene.primitives.add(lights);
       } else destroyPrimitive(lights);
     } else {
@@ -3435,6 +4256,7 @@ export class ProceduralRoadRenderer {
           });
         }
         tile.traffic = traffic;
+        if (stagedFullPromotion) traffic.show = false;
         this.viewer.scene.primitives.add(traffic);
       }
     }
@@ -3490,24 +4312,46 @@ export class ProceduralRoadRenderer {
     // Geometry-owned; lighting-only implies ROAD_VISUAL_BAND never fired, so
     // these are already equal, but the guard keeps ownership explicit.
     if (!lightingOnly) {
-      tile.materializedNearDetail = tile.nearDetail;
-      tile.materializedRelevanceBand = desiredRelevanceBand;
-      tile.materializedRepresentationTier = relevancePolicy.tier;
-      tile.retainedFullMetric = relevancePolicy.tier === "FULL_METRIC";
-      tile.retainedSurface =
-        relevancePolicy.tier === "FULL_METRIC" || relevancePolicy.tier === "SURFACE";
-      tile.retainedFullMetrics = undefined;
-      tile.lifecycle.currentTier = relevancePolicy.tier;
-      tile.lifecycle.desiredTier = relevancePolicy.tier;
-      tile.lifecycle.prepared = undefined;
-      tile.lifecycle.state = "STABLE";
-      if (this.batchingArm === "persistent") {
-        this.lifecycleCounters.newlyConstructedRepresentations += 1;
+      if (
+        stagedFullPromotion &&
+        previousMetrics &&
+        previousClassCounts &&
+        tile.lifecycle.prepared
+      ) {
+        tile.pendingFullCandidate = {
+          request: tile.lifecycle.prepared,
+          desiredBand: desiredRelevanceBand,
+          metrics: this.capturePersistentMetrics(tile),
+          classCounts: cloneRoadClassAttribution(tile.classCounts),
+          admittedAtMs: performance.now()
+        };
+        this.fullMetricCandidateQueue.add(tile.key);
+        this.relevanceTelemetry.fullPreparation.candidateQueuePeak = Math.max(
+          this.relevanceTelemetry.fullPreparation.candidateQueuePeak,
+          this.fullMetricCandidateQueue.size
+        );
+        this.restorePersistentMetrics(tile, previousMetrics);
+        tile.classCounts = previousClassCounts;
+      } else {
+        tile.materializedNearDetail = tile.nearDetail;
+        tile.materializedRelevanceBand = desiredRelevanceBand;
+        tile.materializedRepresentationTier = relevancePolicy.tier;
+        tile.retainedFullMetric = relevancePolicy.tier === "FULL_METRIC";
+        tile.retainedSurface =
+          relevancePolicy.tier === "FULL_METRIC" || relevancePolicy.tier === "SURFACE";
+        tile.retainedFullMetrics = undefined;
+        tile.lifecycle.currentTier = relevancePolicy.tier;
+        tile.lifecycle.desiredTier = relevancePolicy.tier;
+        tile.lifecycle.prepared = undefined;
+        tile.lifecycle.state = "STABLE";
+        if (usesPersistentRoadOwnership(this.batchingArm)) {
+          this.lifecycleCounters.newlyConstructedRepresentations += 1;
+        }
+        tile.geometryBuilt = true;
+        this.relevanceTelemetry.rebuildsByTier[relevancePolicy.tier] += 1;
       }
-      tile.geometryBuilt = true;
-      this.relevanceTelemetry.rebuildsByTier[relevancePolicy.tier] += 1;
     }
-    tile.materializedTrafficDetail = tile.trafficDetail;
+    if (!stagedFullPromotion) tile.materializedTrafficDetail = tile.trafficDetail;
     this.setVisibility(
       this.roadsVisible,
       this.lightsVisible,
@@ -3548,7 +4392,7 @@ export class ProceduralRoadRenderer {
     if (this.rebuildLog.length > 8_000) this.rebuildLog.splice(0, 2_000);
     this.recordTiming("rebuildMs", rebuildMs);
     if (rebuildPhases) this.recordRebuildSample(tile, rebuildMs, rebuildPhases);
-    this.recordRepresentations(tile, "built");
+    if (!stagedFullPromotion) this.recordRepresentations(tile, "built");
   }
 
   /**
@@ -3870,6 +4714,27 @@ export class ProceduralRoadRenderer {
    * MPP, viewport size, FOV and DPR are intentionally absent from this method:
    * perspective is the only thing allowed to change its apparent width.
    */
+  private metricGeometryFromPreparedPayload(payload: PreparedRoadMetricPayload): Geometry {
+    const attributes = new GeometryAttributes();
+    attributes.position = new GeometryAttribute({
+      componentDatatype: ComponentDatatype.DOUBLE,
+      componentsPerAttribute: 3,
+      // Primitive's synchronous pipeline is allowed to mutate its input. The
+      // cache remains immutable authority and is therefore copied at this
+      // explicit Cesium ownership boundary.
+      values: payload.values.slice()
+    });
+    return new Geometry({
+      attributes,
+      indices: payload.indices.slice(),
+      primitiveType: PrimitiveType.TRIANGLES,
+      boundingSphere: new BoundingSphere(
+        new Cartesian3(...payload.boundingCenter),
+        payload.boundingRadius
+      )
+    });
+  }
+
   private metricRibbonGeometry(
     segment: RoadSegment,
     widthMeters: number,

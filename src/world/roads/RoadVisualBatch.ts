@@ -1,4 +1,4 @@
-export type RoadBatchingArm = "wr1" | "batched" | "persistent";
+export type RoadBatchingArm = "wr1" | "batched" | "persistent" | "incremental";
 
 export type RoadRepresentationTier =
   | "FULL_METRIC"
@@ -39,7 +39,10 @@ export const ROAD_RENDER_BATCH_LIMITS: Readonly<Record<RoadBatchingArm, RoadRend
   batched: { maxSegments: 2_048, maxVertices: 16_000 },
   // C changes ownership lifetime only. Keeping B and C on the same payload
   // boundary makes their runtime comparison causal.
-  persistent: { maxSegments: 2_048, maxVertices: 16_000 }
+  persistent: { maxSegments: 2_048, maxVertices: 16_000 },
+  // D changes first-time FULL construction only. Holding the B/C payload
+  // boundary fixed keeps the CPU-versus-command comparison causal.
+  incremental: { maxSegments: 2_048, maxVertices: 16_000 }
 };
 
 export type RoadVisualBatchKind =
@@ -117,10 +120,12 @@ export function readRoadBatchingArm(): RoadBatchingArm {
     if (query === "A" || query === "wr1") return "wr1";
     if (query === "B" || query === "batched") return "batched";
     if (query === "C" || query === "persistent") return "persistent";
+    if (query === "D" || query === "incremental") return "incremental";
     const stored = globalThis.localStorage?.getItem("jla.roadBatchingArm");
     if (stored === "A" || stored === "wr1") return "wr1";
     if (stored === "B" || stored === "batched") return "batched";
     if (stored === "C" || stored === "persistent") return "persistent";
+    if (stored === "D" || stored === "incremental") return "incremental";
   } catch {
     // Storage is absent in tests and workers; retain the accepted WR1 default.
   }

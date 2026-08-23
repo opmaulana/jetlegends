@@ -2282,6 +2282,10 @@ export class Game {
       churnCounters["relevance.promotionMs"] = relevance.promotionMs;
       churnCounters["relevance.demotionMs"] = relevance.demotionMs;
       churnCounters["relevance.transitionMs"] = relevance.transitionMs;
+      addNumbers(
+        "road.fullPreparation",
+        relevance.fullPreparation as unknown as Record<string, number>
+      );
       addNumbers("road.timing.rebuild", road.timingTotals.rebuildPhases);
       for (const [roadClass, built] of Object.entries(road.classes.built)) {
         addNumbers(`road.class.${roadClass}.built`, built);
