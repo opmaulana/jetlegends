@@ -198,19 +198,25 @@ export function createDevWorldService({ cacheRoot, logger = console } = {}) {
 
 /** Vite plugin mounting the service on the dev server. */
 export function devWorldServicePlugin({ base = "/world/global", cacheRoot } = {}) {
+  const mount = (server) => {
+    const service = createDevWorldService({ cacheRoot, logger: server.config.logger });
+    server.middlewares.use(service.middleware(base));
+    server.config.logger.info?.(`[world] global-addressable dev service mounted at ${base}`);
+    if (process.env.JL_WORLD_SERVICE_DEBUG) {
+      server.middlewares.use(`${base}/__metrics`, (_req, res) => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(service.metrics));
+      });
+    }
+  };
   return {
     name: "jet-legends-dev-world-service",
     apply: "serve",
     configureServer(server) {
-      const service = createDevWorldService({ cacheRoot, logger: server.config.logger });
-      server.middlewares.use(service.middleware(base));
-      server.config.logger.info?.(`[world] global-addressable dev service mounted at ${base}`);
-      if (process.env.JL_WORLD_SERVICE_DEBUG) {
-        server.middlewares.use(`${base}/__metrics`, (_req, res) => {
-          res.setHeader("content-type", "application/json");
-          res.end(JSON.stringify(service.metrics));
-        });
-      }
+      mount(server);
+    },
+    configurePreviewServer(server) {
+      mount(server);
     }
   };
 }

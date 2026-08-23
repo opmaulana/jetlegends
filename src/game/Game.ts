@@ -102,6 +102,7 @@ import {
 import type { FrameGovernorDebugOverride, FrameRateTarget } from "./AdaptiveQuality";
 import {
   getWorldPerfIsolationAtBoot,
+  isWorldPerfHarnessAvailable,
   type WorldPerfBenchmarkConfig
 } from "./WorldPerfBenchmarkConfig";
 import { SceneManager } from "./SceneManager";
@@ -356,6 +357,9 @@ export class Game {
     churnBaseline: Record<string, number>;
     /** Route stays at its exact requested start until warmup has completed. */
     routeReleased: boolean;
+    longTasks: Array<{ startTime: number; duration: number }>;
+    longTaskObserver?: PerformanceObserver;
+    sampleStartedAtMs?: number;
     /**
      * A completed callback whose display interval is supplied by the next rAF.
      * The first callback after arming and the last callback after completion are
@@ -504,6 +508,11 @@ export class Game {
   private debugFrozen = false;
   private debugAfterburnerPreview = false;
   private readonly worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
+  /** System-ceiling controls that retain only the Cesium scheduler/camera path. */
+  private readonly systemCesiumFloor = [
+    "system-base-cesium",
+    "system-minimal-cesium"
+  ].includes(this.worldPerformanceIsolation);
   /** Deterministic pose driver used only by config-driven DEV certification. */
   private debugPerformanceFlight?: DebugPerformanceFlight;
   /** Drops the first rAF interval after a hidden-page pause. */
@@ -682,7 +691,7 @@ export class Game {
     this.cameraController = new CameraController(this.sceneManager.camera);
     this.audio = new AudioManager(this.settings);
     this.world = new World(this.sceneManager.scene, this.settings.quality, this.origin);
-    if (import.meta.env.DEV) {
+    if (isWorldPerfHarnessAvailable()) {
       (window as unknown as Record<string, unknown>).__JL_PLANETARY__ = {
         state: this.planetaryState,
         debug: this.planetaryDebug,
@@ -761,6 +770,12 @@ export class Game {
     this.sceneManager.scene.add(this.contrails.group);
     this.sceneManager.scene.add(this.trafficLayer.group);
     this.sceneManager.scene.add(this.trafficAircraft.group);
+    if (this.worldPerformanceIsolation === "system-no-civilization-visuals") {
+      // S2 retains traffic authority/update work but withholds both Three
+      // presentation tiers.
+      this.trafficLayer.group.visible = false;
+      this.trafficAircraft.group.visible = false;
+    }
     // Grounded traffic is seated on the rendered terrain rather than on the
     // altitude the feed reports — which for an aircraft on the ground is
     // normally no altitude at all. See TrafficAircraftLayer.altitudeFor.
@@ -993,7 +1008,7 @@ export class Game {
   ): Promise<void> {
     try {
       const baseConfig = readCesiumFlightConfig();
-      const semanticWorldManifestUrl = import.meta.env.DEV
+      const semanticWorldManifestUrl = isWorldPerfHarnessAvailable()
         ? await resolveDevelopmentSemanticManifestUrl(
             baseConfig.semanticWorldManifestUrl,
             new URLSearchParams(window.location.search).get("semanticManifest")
@@ -2092,7 +2107,7 @@ export class Game {
     completeAtRouteEnd?: boolean;
     resolvedConfig?: WorldPerfBenchmarkConfig;
   }): void {
-    if (!import.meta.env.DEV) return;
+    if (!isWorldPerfHarnessAvailable()) return;
     // A timed capture is advanced by rendered-frame deltas. A hidden document
     // suspends rAF, so the run would never terminate and any numbers it did
     // produce would not describe real rendering. Refuse instead of hanging.
@@ -2147,8 +2162,21 @@ export class Game {
       completeAtRouteEnd,
       ...(detail.resolvedConfig ? { resolvedConfig: { ...detail.resolvedConfig } } : {}),
       churnBaseline: { ...this.benchmarkWorldAttribution().churnCounters },
-      routeReleased: false
+      routeReleased: false,
+      longTasks: []
     };
+    const activeCapture = this.benchmarkCapture;
+    if (
+      typeof PerformanceObserver !== "undefined" &&
+      PerformanceObserver.supportedEntryTypes.includes("longtask")
+    ) {
+      activeCapture.longTaskObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          activeCapture.longTasks.push({ startTime: entry.startTime, duration: entry.duration });
+        }
+      });
+      activeCapture.longTaskObserver.observe({ entryTypes: ["longtask"] });
+    }
     // Losing visibility mid-capture starves the frame loop and contaminates
     // any partial sample, so the run is abandoned rather than reported.
     this.benchmarkVisibilityListener = (): void => {
@@ -2184,7 +2212,7 @@ export class Game {
   };
 
   setGovernorDebug(override: FrameGovernorDebugOverride): void {
-    if (!import.meta.env.DEV) return;
+    if (!isWorldPerfHarnessAvailable()) return;
     this.frameGovernor.setDebugOverride(override);
     if (override.forceTarget === null) {
       this.frameGovernor.setTarget(this.settings.frameRateTarget ?? "auto");
@@ -2424,6 +2452,7 @@ export class Game {
       frame: {
         // Replaced with the following rAF interval when this pending record is finalized.
         frameMs: 0,
+        completedAtMs: performance.now(),
         frameIndex: capture.frames.length,
         ...(route ? { routeDistanceMeters: route.distanceMeters, routeRegion: route.region } : {}),
         churnCounters: worldAttribution.churnCounters,
@@ -2621,6 +2650,10 @@ export class Game {
         return;
       }
     }
+    if (capture.sampleStartedAtMs === undefined) {
+      capture.sampleStartedAtMs = performance.now();
+      capture.longTasks.length = 0;
+    }
     capture.frames.push({ ...pending.frame, frameMs });
     capture.sampleSecondsRemaining = Math.max(0, capture.sampleSecondsRemaining - frameSeconds);
     if (capture.frames.length % 30 === 0) {
@@ -2654,11 +2687,39 @@ export class Game {
       capture.frames,
       capture.churnBaseline
     );
+    for (const entry of capture.longTaskObserver?.takeRecords() ?? []) {
+      capture.longTasks.push({ startTime: entry.startTime, duration: entry.duration });
+    }
     // Deep resident counts and bounded rebuild samples are useful context, but
     // collecting them during motion would perturb the benchmark. Snapshot them
     // once only after the timed interval has ended.
     const result = {
       ...summary,
+      systemFrameSamples: capture.frames.map((frame) => ({
+        frameIndex: frame.frameIndex ?? 0,
+        completedAtMs: frame.completedAtMs ?? 0,
+        frameMs: frame.frameMs,
+        cpuMs: frame.cpuMs,
+        cpuStages: frame.cpuStages ?? {},
+        civilizationStages: frame.civilizationStages ?? {},
+        cesiumGpuMs: frame.cesiumGpuMs ?? null,
+        threeGpuMs: frame.threeGpuMs ?? null,
+        cesiumCommands: frame.cesiumCommands ?? 0,
+        cesiumPrimitives: frame.cesiumPrimitives ?? 0,
+        streamingQueue: frame.streamingQueue,
+        jsHeapBytes: frame.jsHeapBytes,
+        routeDistanceMeters: frame.routeDistanceMeters ?? null,
+        routeRegion: frame.routeRegion ?? null
+      })),
+      longTasks: {
+        supported:
+          typeof PerformanceObserver !== "undefined" &&
+          PerformanceObserver.supportedEntryTypes.includes("longtask"),
+        sampleStartedAtMs: capture.sampleStartedAtMs ?? null,
+        entries: capture.longTasks.filter(
+          (entry) => entry.startTime + entry.duration >= (capture.sampleStartedAtMs ?? 0)
+        )
+      },
       completionReason,
       routeCompleted: pending.routeComplete,
       route: this.debugPerformanceFlightTelemetry ?? null,
@@ -2670,12 +2731,13 @@ export class Game {
       finalWorldAttribution: this.cesium?.performance.civilizationAttributionTelemetry ?? null,
       finalCesiumStreaming: this.cesium?.performance.cesiumStreamingTelemetry ?? null
     };
+    capture.longTaskObserver?.disconnect();
     this.benchmarkCapture = undefined;
     if (this.benchmarkVisibilityListener) {
       document.removeEventListener("visibilitychange", this.benchmarkVisibilityListener);
       this.benchmarkVisibilityListener = undefined;
     }
-    if (import.meta.env.DEV) {
+    if (isWorldPerfHarnessAvailable()) {
       let output = document.querySelector<HTMLPreElement>("[data-jl-benchmark-result]");
       if (!output) {
         output = document.createElement("pre");
@@ -2710,6 +2772,7 @@ export class Game {
     reason: string,
     resolvedConfig?: WorldPerfBenchmarkConfig
   ): void {
+    this.benchmarkCapture?.longTaskObserver?.disconnect();
     this.benchmarkCapture = undefined;
     if (this.benchmarkVisibilityListener) {
       document.removeEventListener("visibilitychange", this.benchmarkVisibilityListener);
@@ -2721,7 +2784,7 @@ export class Game {
       error: reason,
       ...(resolvedConfig ? { worldPerfBenchmarkConfig: resolvedConfig } : {})
     };
-    if (import.meta.env.DEV) {
+    if (isWorldPerfHarnessAvailable()) {
       for (const attribute of ["status", "result"] as const) {
         const selector = `[data-jl-benchmark-${attribute}]`;
         let output = document.querySelector<HTMLPreElement>(selector);
@@ -2892,7 +2955,7 @@ export class Game {
 
   /** DEV/QA entry point that uses the full airport-installation path by code. */
   async teleportToAirportCode(code: string, altitudeMeters?: number): Promise<boolean> {
-    if (!import.meta.env.DEV) return false;
+    if (!isWorldPerfHarnessAvailable()) return false;
     const normalized = code.trim().toUpperCase();
     if (!normalized) return false;
     const airports = this.catalogAirports.length
@@ -2923,7 +2986,7 @@ export class Game {
     altitudeMeters: number;
     startDistanceKm?: number;
   }): boolean {
-    if (!import.meta.env.DEV) return false;
+    if (!isWorldPerfHarnessAvailable()) return false;
     const route = (input.route ?? "egll-channel") as PerformanceFlightRoute;
     const waypoints = PERFORMANCE_FLIGHT_ROUTES[route];
     if (
@@ -3238,6 +3301,75 @@ export class Game {
     this.player.group.visible = visible;
   }
 
+  /** Read-only environment snapshot for the explicit system-performance build. */
+  getSystemRuntimeTruth() {
+    const describeContext = (canvas: HTMLCanvasElement, role: "cesium" | "three") => {
+      const context =
+        (canvas.getContext("webgl2") as WebGL2RenderingContext | null) ??
+        (canvas.getContext("webgl") as WebGLRenderingContext | null);
+      if (!context) return { role, available: false };
+      const debug = context.getExtension("WEBGL_debug_renderer_info");
+      return {
+        role,
+        available: true,
+        cssWidth: canvas.clientWidth,
+        cssHeight: canvas.clientHeight,
+        bufferWidth: canvas.width,
+        bufferHeight: canvas.height,
+        version: context.getParameter(context.VERSION) as string,
+        shadingLanguageVersion: context.getParameter(context.SHADING_LANGUAGE_VERSION) as string,
+        vendor: context.getParameter(context.VENDOR) as string,
+        renderer: context.getParameter(context.RENDERER) as string,
+        unmaskedVendor: debug
+          ? (context.getParameter(debug.UNMASKED_VENDOR_WEBGL) as string)
+          : null,
+        unmaskedRenderer: debug
+          ? (context.getParameter(debug.UNMASKED_RENDERER_WEBGL) as string)
+          : null,
+        attributes: context.getContextAttributes()
+      };
+    };
+    const cesium = this.cesium;
+    const cesiumCanvas = cesium?.viewer.canvas;
+    const threeCanvas = this.renderer.renderer.domElement;
+    return {
+      userAgent: navigator.userAgent,
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      deviceMemory:
+        (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null,
+      devicePixelRatio: window.devicePixelRatio,
+      visibilityState: document.visibilityState,
+      screen: {
+        width: window.screen.width,
+        height: window.screen.height,
+        availWidth: window.screen.availWidth,
+        availHeight: window.screen.availHeight,
+        colorDepth: window.screen.colorDepth,
+        pixelDepth: window.screen.pixelDepth
+      },
+      viewport: {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        outerWidth: window.outerWidth,
+        outerHeight: window.outerHeight,
+        approximateZoom: window.innerWidth > 0 ? window.outerWidth / window.innerWidth : null
+      },
+      cesium: cesium
+        ? {
+            useDefaultRenderLoop: cesium.viewer.useDefaultRenderLoop,
+            targetFrameRate: cesium.viewer.targetFrameRate,
+            resolutionScale: cesium.viewer.resolutionScale,
+            drawingBufferWidth: cesium.viewer.scene.drawingBufferWidth,
+            drawingBufferHeight: cesium.viewer.scene.drawingBufferHeight
+          }
+        : null,
+      contexts: [
+        ...(cesiumCanvas ? [describeContext(cesiumCanvas, "cesium")] : []),
+        describeContext(threeCanvas, "three")
+      ]
+    };
+  }
+
   /** Live planetary telemetry for the debug overlay. */
   getPlanetaryDebug() {
     const geo = this.origin.renderLocalToGeodetic(this.player.position);
@@ -3365,7 +3497,7 @@ export class Game {
   };
 
   private readonly update = (dt: number, elapsed: number, rawDt: number): void => {
-    if (import.meta.env.DEV) {
+    if (isWorldPerfHarnessAvailable()) {
       // Keep the live-QA handle authoritative across React StrictMode/HMR
       // cleanup races. Browser acceptance uses it to pose the camera and pulse
       // a deterministic turn; production never exposes the instance.
@@ -3420,7 +3552,7 @@ export class Game {
     }
 
     stageStartedAt = performance.now();
-    this.updateAtmosphere(dt, elapsed);
+    if (!this.systemCesiumFloor) this.updateAtmosphere(dt, elapsed);
     if (cpuStages) cpuStages.atmosphere = performance.now() - stageStartedAt;
 
     stageStartedAt = performance.now();
@@ -3505,7 +3637,7 @@ export class Game {
     if (cpuStages) cpuStages.renderScale = performance.now() - stageStartedAt;
     stageStartedAt = performance.now();
     this.hudTimer += dt;
-    if (this.hudTimer >= HUD_UPDATE_INTERVAL) {
+    if (!this.systemCesiumFloor && this.hudTimer >= HUD_UPDATE_INTERVAL) {
       // Pass the real elapsed interval, not the nominal one: the track-rate
       // derivative inside is per-second, and a slow frame stretching the
       // publish gap must not read as the flight path turning slower.
@@ -3516,7 +3648,7 @@ export class Game {
     // frame, straight at the DOM node, no React reconciliation. See
     // `HudMarkerChannel` for why the flight path marker is the exception and
     // why the rest of the HUD is emphatically not.
-    this.publishFlightPathMarker();
+    if (!this.systemCesiumFloor) this.publishFlightPathMarker();
     if (cpuStages) cpuStages.hud = performance.now() - stageStartedAt;
 
     // Cesium draws first, underneath: it owns the world and the sky. The
@@ -3525,14 +3657,16 @@ export class Game {
     // World diagnostics remain live while visual-QA poses pause flight
     // integration; streaming and rendering are intentionally still running.
     const threeStartedAt = performance.now();
-    this.threeGpuTimer?.begin();
-    this.pipeline.render(this.sceneManager.scene, this.sceneManager.camera);
-    this.threeGpuTimer?.end();
+    if (!this.systemCesiumFloor) {
+      this.threeGpuTimer?.begin();
+      this.pipeline.render(this.sceneManager.scene, this.sceneManager.camera);
+      this.threeGpuTimer?.end();
+    }
     const threeCpuMs = performance.now() - threeStartedAt;
     this.threeCpuEmaMs = this.ema(this.threeCpuEmaMs, threeCpuMs);
     if (cpuStages) cpuStages.threeRender = threeCpuMs;
     stageStartedAt = performance.now();
-    if (this.settings.devTelemetry) this.publishTelemetry(controls, store);
+    if (!this.systemCesiumFloor && this.settings.devTelemetry) this.publishTelemetry(controls, store);
     if (cpuStages) cpuStages.telemetry = performance.now() - stageStartedAt;
     const frameCpuMs = performance.now() - frameStartedAt;
     this.frameCpuEmaMs = this.ema(this.frameCpuEmaMs, frameCpuMs);
@@ -3653,7 +3787,14 @@ export class Game {
     );
     cesium.airports.setLightVisibility(
       ["final", "airport-lights-only"].includes(cesium.performance.civilizationDebug) &&
-        !["base", "roads-basic", "no-airport-lights"].includes(this.worldPerformanceIsolation)
+        ![
+          "base",
+          "roads-basic",
+          "no-airport-lights",
+          "system-no-civilization-visuals",
+          "system-base-cesium",
+          "system-minimal-cesium"
+        ].includes(this.worldPerformanceIsolation)
     );
     if (!this.cesiumGpuTimer) {
       const context = cesium.viewer.scene.canvas.getContext("webgl2");

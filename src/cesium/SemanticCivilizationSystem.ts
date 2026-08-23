@@ -1360,7 +1360,11 @@ export class SemanticCivilizationSystem {
     const NB = iso.startsWith("nb");
     const osmRenderOff = ["osm-render-off", "both-render-off"].includes(iso) || NB;
     const proceduralRenderOff = ["procedural-render-off", "both-render-off"].includes(iso) || NB;
-    const noRoadAll = iso === "nb5-no-road-visuals";
+    const noRoadAll = [
+      "nb5-no-road-visuals",
+      "system-no-road-visuals",
+      "system-no-civilization-visuals"
+    ].includes(iso);
     this.roadRenderer.setVisibility(
       roadsVisible && !(noRoadAll || iso === "nb1-no-road-surface"),
       roadLightsVisible && !(noRoadAll || iso === "nb4-no-road-lights"),
@@ -1369,7 +1373,9 @@ export class SemanticCivilizationSystem {
     );
     // Render-only isolation: the semantic streamer, admission, ranking and
     // generated-fill work all continue; only the draw is withheld.
-    const drawProcedural = proceduralVisible && !proceduralRenderOff;
+    const suppressAllCustomCivilizationVisuals = iso === "system-no-civilization-visuals";
+    const drawProcedural =
+      proceduralVisible && !proceduralRenderOff && !suppressAllCustomCivilizationVisuals;
     this.buildingRenderer.setVisibility(
       drawProcedural,
       drawProcedural,
@@ -1388,6 +1394,8 @@ export class SemanticCivilizationSystem {
         this.worldPerformanceIsolation !== "massing-only" &&
         !["building-massing", "building-structural"].includes(this.debugMode)
     });
+    // S2 deliberately retains OSM as part of the Cesium base scene. S3 and
+    // lighter arms remove the tileset at construction time.
     if (this.osmBuildings) this.osmBuildings.show = premiumVisible && !osmRenderOff;
     if (this.profilingEnabled) {
       profile.visibility = performance.now() - stageStartedAt;

@@ -17,6 +17,7 @@ import {
 import type { HydroGraphTile, HydroReach } from "../world/hydrology/HydroGraph";
 import type { HydroLake, HydroLakeTile } from "../world/hydrology/HydroLakeField";
 import { semanticTileKey } from "../world/semantic";
+import { getWorldPerfIsolationAtBoot } from "../game/WorldPerfBenchmarkConfig";
 
 type HydroTier = "major" | "medium" | "local";
 type HydroPrimitive = GroundPolylinePrimitive | GroundPrimitive;
@@ -40,6 +41,8 @@ export class CesiumHydroRenderer {
   private readonly lakes = new Map<string, ResidentHydroPrimitive[]>();
   private metresPerPixel = 0;
   private lodBand = -1;
+  private readonly systemVisualsSuppressed =
+    getWorldPerfIsolationAtBoot() === "system-no-civilization-visuals";
 
   constructor(private readonly viewer: Viewer) {}
 
@@ -178,7 +181,11 @@ export class CesiumHydroRenderer {
   }
 
   private visible(tier: HydroTier): boolean {
-    return tier === "major" || (tier === "medium" ? this.metresPerPixel < 260 : this.metresPerPixel < 70);
+    return (
+      !this.systemVisualsSuppressed &&
+      (tier === "major" ||
+        (tier === "medium" ? this.metresPerPixel < 260 : this.metresPerPixel < 70))
+    );
   }
 
   private remove(map: Map<string, ResidentHydroPrimitive[]>, key: string): void {

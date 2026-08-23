@@ -412,13 +412,20 @@ export async function createCesiumFlightViewer(
   config: CesiumFlightConfig = readCesiumFlightConfig()
 ): Promise<CesiumFlightRuntime> {
   const worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
-  const suppressSemanticCivilization = worldPerformanceIsolation === "base";
+  const systemMinimal = worldPerformanceIsolation === "system-minimal-cesium";
+  const suppressSemanticCivilization = [
+    "base",
+    "system-base-cesium",
+    "system-minimal-cesium"
+  ].includes(worldPerformanceIsolation);
   const suppressBuildingTileset = [
     "base",
     "roads-basic",
     "no-buildings",
     "massing-only",
-    "no-osm-buildings"
+    "no-osm-buildings",
+    "system-base-cesium",
+    "system-minimal-cesium"
   ].includes(worldPerformanceIsolation);
   const requestedWorldSource = config.worldSource;
   const configuredWorldSource = resolveCesiumWorldSource(
@@ -449,7 +456,7 @@ export async function createCesiumFlightViewer(
   // `createGeodataSources` builds.
   const loadPlan = cesiumWorldLoadPlan(worldSource);
   let standardSources: Awaited<ReturnType<typeof createGeodataSources>> | undefined =
-    loadPlan.standardGeodata
+    loadPlan.standardGeodata && !systemMinimal
       ? await createGeodataSources(config, loadPlan.googleImagery)
       : undefined;
 
@@ -511,9 +518,9 @@ export async function createCesiumFlightViewer(
   // clean up a viewer it never received.
   let ownedViewer: Viewer | undefined;
   try {
-    let viewer = instantiateViewer(googleRequested, standardSources);
+    let viewer = instantiateViewer(systemMinimal ? false : googleRequested, standardSources);
     ownedViewer = viewer;
-    if (googleRequested) {
+    if (googleRequested && !systemMinimal) {
       try {
         // The viewer's WebGL context initializes Cesium's GPU limits before a
         // tileset constructs its environment maps. This shell contains no globe,
@@ -562,6 +569,12 @@ export async function createCesiumFlightViewer(
     }
 
     const setSkyModel = configureAtmosphere(viewer);
+    if (systemMinimal) {
+      if (viewer.scene.skyBox) viewer.scene.skyBox.show = false;
+      if (viewer.scene.skyAtmosphere) viewer.scene.skyAtmosphere.show = false;
+      viewer.scene.sun.show = false;
+      viewer.scene.moon.show = false;
+    }
     viewer.scene.highDynamicRange = viewer.scene.highDynamicRangeSupported;
     viewer.scene.postProcessStages.fxaa.enabled = config.msaaSamples <= 1;
     viewer.resolutionScale = config.maximumResolutionScale;
@@ -617,7 +630,7 @@ export async function createCesiumFlightViewer(
     // Local detail: above Sentinel and Earth at Night. Starts fully transparent and is
     // blended in by ground resolution — see `detailBlendFor`.
     let detailLayer: ImageryLayer | undefined;
-    if (planetImageryPlan(worldSource).localDetail && config.useIon) {
+    if (!systemMinimal && planetImageryPlan(worldSource).localDetail && config.useIon) {
       try {
         // Hybrid details with Google 2D; standard details with Cesium World
         // Imagery. Either way this is what carries the ground below Sentinel's
@@ -643,7 +656,8 @@ export async function createCesiumFlightViewer(
     // geometry rather than by a global "is it night for the player" flag, which
     // would be wrong for any camera seeing more than one time zone. Its LOD alpha
     // reaches zero before local magnification; see `earthAtNightAlphaFor`.
-    const suppressEarthAtNight = worldPerformanceIsolation === "no-earth-night";
+    const suppressEarthAtNight =
+      worldPerformanceIsolation === "no-earth-night" || systemMinimal;
     let earthAtNight: ImageryLayer | undefined;
     if (planetImageryPlan(worldSource).earthAtNight && config.useIon && !suppressEarthAtNight) {
       const layer = await createEarthAtNightLayer(config.earthAtNight, (error) => {
@@ -903,6 +917,18 @@ export class CesiumFlightPerformanceController {
     }[];
   } {
     const collection = this.viewer.imageryLayers;
+    if (!collection) {
+      return {
+        groundMetresPerPixel: this.groundMpp,
+        detailBlend: 0,
+        detailActive: false,
+        earthAtNightReady: false,
+        earthAtNightNightAlpha: 0,
+        debugMode: this.imageryDebugMode,
+        layerCount: 0,
+        layers: []
+      };
+    }
     // Identity match against the handles we own, so names are truthful rather
     // than guessed from provider internals.
     const named = new Map<ImageryLayer, string>();

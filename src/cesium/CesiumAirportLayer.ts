@@ -174,12 +174,19 @@ export class CesiumAirportLayer {
   private readonly performanceLightsSuppressed = [
     "base",
     "roads-basic",
-    "no-airport-lights"
+    "no-airport-lights",
+    "system-no-civilization-visuals",
+    "system-base-cesium",
+    "system-minimal-cesium"
   ].includes(getWorldPerfIsolationAtBoot());
   /** Base/road-only captures exclude the whole procedural airport layer. */
-  private readonly performanceLayerSuppressed = ["base", "roads-basic"].includes(
-    getWorldPerfIsolationAtBoot()
-  );
+  private readonly performanceLayerSuppressed = [
+    "base",
+    "roads-basic",
+    "system-no-civilization-visuals",
+    "system-base-cesium",
+    "system-minimal-cesium"
+  ].includes(getWorldPerfIsolationAtBoot());
 
   constructor(private readonly viewer: Viewer) {}
 

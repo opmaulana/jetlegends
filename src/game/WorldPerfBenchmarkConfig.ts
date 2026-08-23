@@ -3,6 +3,15 @@ import type { FrameRateTarget } from "./AdaptiveQuality";
 export const WORLD_PERF_BENCHMARK_PENDING_STORAGE_KEY =
   "jet-legends.world-perf-benchmark.pending.v1";
 
+/**
+ * The deterministic browser harness is normally development-only. A dedicated
+ * production diagnostic build may opt in explicitly without exposing the
+ * harness in a normal shipping build.
+ */
+export function isWorldPerfHarnessAvailable(): boolean {
+  return import.meta.env.DEV || import.meta.env.VITE_SYSTEM_PERF === "1";
+}
+
 const STAGED_CONFIG_VERSION = 1;
 const STAGED_CONFIG_MAX_AGE_MS = 5 * 60 * 1_000;
 
@@ -44,7 +53,13 @@ export const WORLD_PERFORMANCE_ISOLATIONS = [
   "building-render-off-pipeline-on",
   "roads-basic",
   "massing-only",
-  "base"
+  "base",
+  // System-ceiling diagnostics. These immutable page-lifetime arms are never
+  // selected by normal production/default startup.
+  "system-no-road-visuals",
+  "system-no-civilization-visuals",
+  "system-base-cesium",
+  "system-minimal-cesium"
 ] as const;
 
 export type WorldPerformanceIsolation = (typeof WORLD_PERFORMANCE_ISOLATIONS)[number];
@@ -364,7 +379,7 @@ let resolvedBootConfig: WorldPerfBenchmarkConfig | null | undefined;
  * a stale/corrupt value falls through to the explicit URL.
  */
 export function readResolvedWorldPerfBenchmarkConfig(): WorldPerfBenchmarkConfig | null {
-  if (!import.meta.env.DEV) return null;
+  if (!isWorldPerfHarnessAvailable()) return null;
   if (resolvedBootConfig !== undefined) return resolvedBootConfig;
   const staged = consumeStagedWorldPerfBenchmarkConfig(sessionStorageIfAvailable(), Date.now());
   resolvedBootConfig = staged ?? resolveWorldPerfBenchmarkConfigFromUrl();
@@ -373,8 +388,8 @@ export function readResolvedWorldPerfBenchmarkConfig(): WorldPerfBenchmarkConfig
 
 /** Validate and queue one config for the next same-origin page boot. */
 export function stageWorldPerfBenchmarkConfig(input: unknown): WorldPerfBenchmarkConfig {
-  if (!import.meta.env.DEV) {
-    throw new Error("World performance benchmark bootstrap is available only in development");
+  if (!isWorldPerfHarnessAvailable()) {
+    throw new Error("World performance benchmark bootstrap is unavailable in this build");
   }
   const config = validateWorldPerfBenchmarkConfig(input);
   const storage = sessionStorageIfAvailable();
@@ -394,7 +409,7 @@ export function isWorldPerfBenchmarkActiveAtBoot(): boolean {
 
 /** Immutable isolation selected before any Cesium/semantic renderer is built. */
 export function getWorldPerfIsolationAtBoot(): WorldPerformanceIsolation {
-  if (!import.meta.env.DEV) return "full";
+  if (!isWorldPerfHarnessAvailable()) return "full";
   const config = readResolvedWorldPerfBenchmarkConfig();
   if (config) return config.isolationMode;
 

@@ -95,6 +95,8 @@ export interface PerformanceBenchmarkFrame {
   /** Monotonic cumulative counters; the summarizer derives reset-safe deltas. */
   churnCounters?: PerformanceChurnCounters;
   frameMs: number;
+  /** Same performance timeline as Long Tasks entries; diagnostic builds only. */
+  completedAtMs?: number;
   cpuMs: number;
   cesiumGpuMs?: number | null;
   threeGpuMs?: number | null;

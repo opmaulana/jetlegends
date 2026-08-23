@@ -3,6 +3,7 @@ import { AlertTriangle } from "lucide-react";
 import { Game } from "./game/Game";
 import {
   readResolvedWorldPerfBenchmarkConfig,
+  isWorldPerfHarnessAvailable,
   stageWorldPerfBenchmarkConfig,
   type WorldPerfBenchmarkConfig
 } from "./game/WorldPerfBenchmarkConfig";
@@ -77,7 +78,7 @@ export function App(): JSX.Element {
     setFlightReady(false);
     setError(null);
     const bootParams = new URLSearchParams(window.location.search);
-    const worldPerfConfig = import.meta.env.DEV ? readResolvedWorldPerfBenchmarkConfig() : null;
+    const worldPerfConfig = readResolvedWorldPerfBenchmarkConfig();
     const qualityParam = worldPerfConfig?.quality ?? bootParams.get("quality");
     if (["low", "medium", "high", "ultra"].includes(qualityParam ?? "")) {
       useGameStore.getState().updateSettings({
@@ -124,7 +125,7 @@ export function App(): JSX.Element {
         output.textContent = JSON.stringify(result);
       }
     };
-    if (import.meta.env.DEV) {
+    if (isWorldPerfHarnessAvailable()) {
       worldPerfGlobals.__startWorldPerfBenchmark = startWorldPerfBenchmark;
       worldPerfGlobals.__getWorldPerfBenchmarkResult = getWorldPerfBenchmarkResult;
       worldPerfGlobals.__runWorldPerfMatrix = startWorldPerfMatrix;
@@ -173,13 +174,14 @@ export function App(): JSX.Element {
 
     let game: Game | null = null;
     let benchmarkCompleteListener: EventListener | undefined;
+    let systemHoldButton: HTMLButtonElement | undefined;
     // Guards the async reveal against an HMR unmount landing first.
     let cancelled = false;
     try {
       game = new Game(canvas, cesiumHost);
       gameRef.current = game;
       game.start();
-      if (import.meta.env.DEV) {
+      if (isWorldPerfHarnessAvailable()) {
         // Dev-only handle so the running game can be inspected and posed from
         // the console while tuning visuals.
         (window as unknown as Record<string, unknown>).__JL = game;
@@ -192,7 +194,42 @@ export function App(): JSX.Element {
         .then(async () => {
           if (cancelled) return;
           setFlightReady(true);
-          if (import.meta.env.DEV) {
+          if (isWorldPerfHarnessAvailable()) {
+            let runtime = document.querySelector<HTMLPreElement>("[data-jl-system-runtime]");
+            if (!runtime) {
+              runtime = document.createElement("pre");
+              runtime.dataset.jlSystemRuntime = "true";
+              runtime.hidden = true;
+              document.body.appendChild(runtime);
+            }
+            runtime.textContent = JSON.stringify(booting.getSystemRuntimeTruth());
+            if (worldPerfConfig && !systemHoldButton) {
+              systemHoldButton = document.createElement("button");
+              systemHoldButton.type = "button";
+              systemHoldButton.dataset.jlSystemHold = "true";
+              systemHoldButton.textContent = "System performance hold";
+              systemHoldButton.style.cssText =
+                "position:fixed;left:2px;bottom:2px;width:1px;height:1px;opacity:.01;z-index:9999";
+              systemHoldButton.addEventListener("click", () => {
+                booting.setDebugFrozen(true);
+                worldPerfGlobals.__worldPerfBenchmarkResult = null;
+                const oldResult = document.querySelector<HTMLPreElement>(
+                  "[data-jl-benchmark-result]"
+                );
+                if (oldResult) oldResult.textContent = "";
+                booting.startPerformanceBenchmark({
+                  benchmark: `${worldPerfBenchmarkName(worldPerfConfig)}-hold`,
+                  target: worldPerfConfig.target,
+                  warmupSeconds: 3,
+                  durationSeconds: 20,
+                  requireSettledQueues: false,
+                  resolvedConfig: { ...worldPerfConfig, speedKts: 0 }
+                });
+              });
+              document.body.appendChild(systemHoldButton);
+            }
+          }
+          if (import.meta.env.DEV || worldPerfConfig) {
             // Apply visual-regression poses only after boot has installed the
             // final airport. Previously boot's last runway launch silently
             // overwrote high-altitude query poses before they could be inspected.
@@ -367,6 +404,7 @@ export function App(): JSX.Element {
       }
       if (gameRef.current === game) gameRef.current = null;
       game?.dispose();
+      systemHoldButton?.remove();
       canvas.remove();
       cesiumHost.remove();
       // Drop the dev handle with the instance it points at. HMR can remount in
