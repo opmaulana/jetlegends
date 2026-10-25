@@ -45,3 +45,6 @@ tmp/world-source-cache/
 tmp/world-scratch/
 tmp/world-runtime-cache/
 tmp/world-plans/
+
+# Headless frame-cost simulation output (npm run perf:sim).
+tools/perf-sim/out/
