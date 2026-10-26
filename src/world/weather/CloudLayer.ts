@@ -5,6 +5,13 @@ import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
 import type { WeatherSample } from "./WeatherTypes";
 import type { CloudStateSample } from "./CloudStateField";
 import type { CloudMacroPatch } from "./CloudObservationField";
+import { CloudCompositor, supportsOffscreenClouds } from "./CloudCompositor";
+import {
+  cloudDeckFragmentShader,
+  cloudDeckVertexShader,
+  cloudVolumeFragmentShader,
+  cloudVolumeVertexShader
+} from "./CloudShaders";
 
 const CLOUD_COUNT = 28;
 const NEAR_FIELD_RADIUS = 16_000;
@@ -68,11 +75,19 @@ const CLOUD_PROFILE: Record<
   }
 };
 
-const QUALITY: Record<QualityPreset, { count: number; steps: number }> = {
-  low: { count: 8, steps: 18 },
-  medium: { count: 12, steps: 26 },
-  high: { count: 18, steps: 32 },
-  ultra: { count: 24, steps: 44 }
+/**
+ * `steps` is the inline (full-resolution, unaccumulated) march. Offscreen
+ * rendering accumulates about five frames, so fewer steps per frame give a
+ * cleaner image than the inline count did; `resolution` is its per-axis scale.
+ */
+const QUALITY: Record<
+  QualityPreset,
+  { count: number; steps: number; offscreenSteps: number; resolution: number }
+> = {
+  low: { count: 8, steps: 18, offscreenSteps: 16, resolution: 0.34 },
+  medium: { count: 12, steps: 26, offscreenSteps: 22, resolution: 0.42 },
+  high: { count: 18, steps: 32, offscreenSteps: 28, resolution: 0.5 },
+  ultra: { count: 24, steps: 44, offscreenSteps: 36, resolution: 0.5 }
 };
 
 export function cloudBaseRenderY(
@@ -196,286 +211,6 @@ function buildDensityTexture(): THREE.Data3DTexture {
   return texture;
 }
 
-const vertexShader = /* glsl */ `
-  precision highp float;
-
-  in vec3 position;
-  uniform mat4 modelMatrix;
-  uniform mat4 modelViewMatrix;
-  uniform mat4 projectionMatrix;
-  uniform vec3 uCameraPosition;
-
-  out vec3 vOrigin;
-  out vec3 vDirection;
-  out float vFogDepth;
-
-  void main() {
-    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-    vOrigin = vec3(inverse(modelMatrix) * vec4(uCameraPosition, 1.0));
-    vDirection = position - vOrigin;
-    vFogDepth = -mvPosition.z;
-    gl_Position = projectionMatrix * mvPosition;
-  }
-`;
-
-const fragmentShader = /* glsl */ `
-  precision highp float;
-  precision highp sampler3D;
-
-  in vec3 vOrigin;
-  in vec3 vDirection;
-  in float vFogDepth;
-
-  uniform sampler3D uDensityMap;
-  uniform vec3 uSunDirection;
-  uniform vec3 uSunColor;
-  uniform vec3 uShadowColor;
-  uniform vec3 uAmbientColor;
-  uniform vec3 uFogColor;
-  uniform float uFogDensity;
-  uniform float uThreshold;
-  uniform float uRange;
-  uniform float uExtinction;
-  uniform float uOpacity;
-  uniform float uSteps;
-  uniform float uFrame;
-  uniform float uPhaseForward;
-  uniform float uPhaseBack;
-  uniform float uSilverLining;
-  uniform float uBaseDarkening;
-  uniform float uErosion;
-  /** Domain-warp displacement, in volume units. Larger = more contorted. */
-  uniform float uWarp;
-
-  out vec4 outColor;
-
-  vec2 hitBox(vec3 origin, vec3 direction) {
-    const vec3 boxMin = vec3(-0.5);
-    const vec3 boxMax = vec3(0.5);
-    vec3 inverseDirection = 1.0 / direction;
-    vec3 t0 = (boxMin - origin) * inverseDirection;
-    vec3 t1 = (boxMax - origin) * inverseDirection;
-    vec3 nearPoint = min(t0, t1);
-    vec3 farPoint = max(t0, t1);
-    return vec2(
-      max(nearPoint.x, max(nearPoint.y, nearPoint.z)),
-      min(farPoint.x, min(farPoint.y, farPoint.z))
-    );
-  }
-
-  float hash12(vec2 point) {
-    vec3 p = fract(vec3(point.xyx) * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return fract((p.x + p.y) * p.z);
-  }
-
-  float densityAt(vec3 coordinate) {
-    // ── Domain warp ─────────────────────────────────────────────────────────
-    // The single most effective thing that separates a cloud from a blob. The
-    // sample position is displaced by a low-frequency read of the same volume
-    // before the shape is read, which bends the envelope's contours into
-    // themselves: lobes lean and overhang, the silhouette stops being an
-    // ellipsoid with noise subtracted from it, and no two directions through
-    // the cloud look alike. One extra texture fetch buys all of it.
-    vec3 warpSample = texture(uDensityMap, coordinate * 0.42 + vec3(0.31, 0.17, 0.53)).gba;
-    vec3 warped = coordinate + (warpSample - 0.5) * uWarp;
-
-    vec4 noise = texture(uDensityMap, warped);
-    // Large Perlin billows minus high-frequency erosion: the edge breaks into
-    // cauliflower lobes without spending five FBM octaves per ray step. Both
-    // erosion bands bite a little harder than a plain subtraction would, so
-    // the boundary shreds instead of fading uniformly to nothing.
-    float erosion = max(0.0, noise.g - 0.44) * 0.42
-      + max(0.0, noise.b - 0.50) * 0.26;
-    float source = max(0.0, noise.r - erosion * uErosion);
-    return smoothstep(uThreshold - uRange, uThreshold + uRange, source);
-  }
-
-  float henyeyGreenstein(float cosTheta, float g) {
-    float g2 = g * g;
-    return (1.0 - g2) /
-      (12.56636 * pow(max(0.001, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
-  }
-
-  void main() {
-    vec3 rayDirection = normalize(vDirection);
-    vec2 bounds = hitBox(vOrigin, rayDirection);
-    if (bounds.x > bounds.y) discard;
-    bounds.x = max(bounds.x, 0.0);
-
-    float stepSize = (bounds.y - bounds.x) / max(1.0, uSteps);
-    float jitter = hash12(gl_FragCoord.xy + uFrame) - 0.5;
-    vec3 point = vOrigin + rayDirection * (bounds.x + jitter * stepSize);
-    vec3 sunDirection = normalize(uSunDirection);
-    float cosTheta = dot(-rayDirection, sunDirection);
-    float phase = henyeyGreenstein(cosTheta, uPhaseForward) * 0.7
-      + henyeyGreenstein(cosTheta, uPhaseBack) * 0.3;
-
-    vec3 accumulated = vec3(0.0);
-    float transmittance = 1.0;
-
-    for (int stepIndex = 0; stepIndex < 64; stepIndex += 1) {
-      if (float(stepIndex) >= uSteps || transmittance < 0.025) break;
-      vec3 coordinate = point + 0.5;
-      float density = densityAt(coordinate);
-
-      if (density > 0.002) {
-        // Two short probes toward the sun approximate self-shadowing. This is
-        // what gives the volume a silver edge, bright towers and a genuinely
-        // shaded underside rather than one flat translucent colour.
-        float lightMass = densityAt(coordinate + sunDirection * 0.035)
-          + densityAt(coordinate + sunDirection * 0.085) * 0.7;
-        float directLight = exp(-lightMass * 1.9);
-        // Beer-powder lighting keeps thin edges luminous while thick cores
-        // absorb light. The two-lobe phase term adds the strong forward glow
-        // and softer backscatter characteristic of water/ice clouds.
-        float beer = exp(-lightMass * uExtinction * 0.14);
-        float powder = 1.0 - exp(-density * 5.0);
-        float silver = phase * powder * uSilverLining * 7.5;
-        float baseLift = mix(1.0 - uBaseDarkening, 1.0, smoothstep(0.08, 0.72, coordinate.y));
-        float lighting = (0.2 + directLight * beer * 0.68 + silver) * baseLift;
-        vec3 sampleColor = mix(uShadowColor, uSunColor, clamp(lighting, 0.0, 1.15));
-        sampleColor = mix(sampleColor, uAmbientColor, 0.12);
-
-        // Beer-Lambert extinction along the view ray.
-        float sampleAlpha = 1.0 - exp(-density * uExtinction * stepSize);
-        accumulated += transmittance * sampleAlpha * sampleColor;
-        transmittance *= 1.0 - sampleAlpha;
-      }
-
-      point += rayDirection * stepSize;
-    }
-
-    float alpha = (1.0 - transmittance) * uOpacity;
-    if (alpha < 0.004) discard;
-
-    // Match the scene's exponential-squared aerial perspective.
-    float fogAmount = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
-    vec3 color = accumulated / max(0.001, 1.0 - transmittance);
-    color = mix(color, uFogColor, clamp(fogAmount, 0.0, 1.0));
-    outColor = vec4(color, alpha);
-  }
-`;
-
-const deckVertexShader = /* glsl */ `
-  varying vec2 vUv;
-  uniform float uRadius;
-  void main() {
-    vUv = uv;
-    vec3 curvedPosition = position;
-    // The deck is tangent at the aircraft. Bow its distant vertices down to the
-    // same Earth curvature as Cesium so the cloud horizon follows the globe.
-    curvedPosition.z -= dot(position.xy, position.xy)
-      * uRadius * uRadius / (2.0 * 6378137.0);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(curvedPosition, 1.0);
-  }
-`;
-
-const deckFragmentShader = /* glsl */ `
-  precision highp float;
-  varying vec2 vUv;
-  uniform vec3 uLightColor;
-  uniform vec3 uShadowColor;
-  uniform vec2 uOffset;
-  uniform float uLowCoverage;
-  uniform float uMidCoverage;
-  uniform float uHighCoverage;
-  uniform float uOpacity;
-  uniform float uScale;
-  uniform float uSoftness;
-  uniform sampler2D uObservationMap;
-  uniform float uObservationWeight;
-
-  float hash21(vec2 point) {
-    point = fract(point * vec2(123.34, 456.21));
-    point += dot(point, point + 45.32);
-    return fract(point.x * point.y);
-  }
-
-  float valueNoise(vec2 point) {
-    vec2 cell = floor(point);
-    vec2 fraction = fract(point);
-    fraction = fraction * fraction * (3.0 - 2.0 * fraction);
-    return mix(
-      mix(hash21(cell), hash21(cell + vec2(1.0, 0.0)), fraction.x),
-      mix(hash21(cell + vec2(0.0, 1.0)), hash21(cell + 1.0), fraction.x),
-      fraction.y
-    );
-  }
-
-  float fbm(vec2 point) {
-    float value = 0.0;
-    float amplitude = 0.55;
-    mat2 rotation = mat2(0.8, -0.6, 0.6, 0.8);
-    for (int octave = 0; octave < 4; octave += 1) {
-      value += valueNoise(point) * amplitude;
-      point = rotation * point * 2.03 + 13.7;
-      amplitude *= 0.5;
-    }
-    return value;
-  }
-
-  void main() {
-    vec2 centred = vUv - 0.5;
-    vec2 point = centred * uScale + uOffset;
-    vec3 observedCoverage = texture2D(uObservationMap, vUv).rgb;
-    float lowCoverage = mix(uLowCoverage, observedCoverage.r, uObservationWeight);
-    float midCoverage = mix(uMidCoverage, observedCoverage.g, uObservationWeight);
-    float highCoverage = mix(uHighCoverage, observedCoverage.b, uObservationWeight);
-
-    // Low cumulus / stratocumulus: cellular towers with eroded cauliflower
-    // edges. Mid cloud: broader, softer sheets. High cirrus: stretched,
-    // filamentary ice patterns. One shader evaluates all three so the orbital
-    // view remains a single draw call even when live weather occupies every
-    // altitude band.
-    float lowBroad = fbm(point * 1.18);
-    float lowDetail = fbm(point * 3.15 - 9.3);
-    float lowDensity = lowBroad * 0.74 + lowDetail * 0.26;
-    float lowThreshold = mix(0.82, 0.49, lowCoverage);
-    float lowCloud = smoothstep(
-      lowThreshold - uSoftness,
-      lowThreshold + uSoftness,
-      lowDensity
-    ) * smoothstep(0.01, 0.12, lowCoverage);
-    lowCloud *= mix(0.5, 1.0, smoothstep(0.3, 0.82, lowDetail));
-
-    float midBroad = fbm(point * 0.54 + vec2(19.7, -8.1));
-    float midDetail = fbm(point * 1.22 - vec2(4.0, 23.0));
-    float midDensity = midBroad * 0.86 + midDetail * 0.14;
-    float midThreshold = mix(0.84, 0.47, midCoverage);
-    float midCloud = smoothstep(
-      midThreshold - uSoftness * 1.6,
-      midThreshold + uSoftness * 1.6,
-      midDensity
-    ) * smoothstep(0.01, 0.12, midCoverage) * 0.82;
-
-    vec2 cirrusPoint = vec2(point.x * 0.25 + point.y * 0.08, point.y * 2.7);
-    float highBroad = fbm(cirrusPoint + vec2(43.0, 11.0));
-    float highDetail = valueNoise(cirrusPoint * 3.4 - 7.0);
-    float highDensity = highBroad * smoothstep(0.26, 0.78, highDetail);
-    float highThreshold = mix(0.82, 0.42, highCoverage);
-    float highCloud = smoothstep(
-      highThreshold - uSoftness * 0.72,
-      highThreshold + uSoftness * 0.72,
-      highDensity
-    ) * smoothstep(0.01, 0.12, highCoverage) * 0.66;
-
-    float cloud = 1.0
-      - (1.0 - lowCloud) * (1.0 - midCloud) * (1.0 - highCloud);
-    float edge = 1.0 - smoothstep(0.42, 0.5, length(centred));
-    float alpha = cloud * edge * uOpacity;
-    if (alpha < 0.003) discard;
-    float lighting = smoothstep(
-      0.28,
-      0.9,
-      max(lowDensity * lowCloud, max(midDensity * midCloud, highDensity * highCloud))
-    );
-    vec3 color = mix(uShadowColor, uLightColor, lighting);
-    color += uLightColor * highCloud * 0.12;
-    gl_FragColor = vec4(color, alpha);
-  }
-`;
-
 /**
  * Raymarched volumetric cumulus field.
  *
@@ -486,7 +221,14 @@ const deckFragmentShader = /* glsl */ `
  * quality preset so storms do not undo the frame-time governor.
  */
 export class CloudLayer {
+  /** Goes into the overlay scene: the volumes themselves inline, or the offscreen composite. */
   readonly mesh = new THREE.Group();
+  /** Every volume and deck. A child of `mesh` inline; its own render root offscreen. */
+  private readonly volumeRoot = new THREE.Group();
+  private compositor?: CloudCompositor;
+  /** Shared by every offscreen material, so one write per frame reaches them all. */
+  private readonly cameraForward = new THREE.Vector3(0, 0, -1);
+  private readonly driftDelta = new THREE.Vector3();
   private readonly geometry = new THREE.BoxGeometry(1, 1, 1);
   private readonly deckGeometry = new THREE.PlaneGeometry(2, 2, 48, 48);
   private readonly densityTexture = buildDensityTexture();
@@ -502,8 +244,8 @@ export class CloudLayer {
     THREE.RGBAFormat
   );
   private observationPatchKey = "";
-  private readonly cloudDeckMaterial = this.createDeckMaterial();
-  private readonly fogDeckMaterial = this.createDeckMaterial();
+  private cloudDeckMaterial = this.createDeckMaterial();
+  private fogDeckMaterial = this.createDeckMaterial();
   private readonly cloudDeck = new THREE.Mesh(this.deckGeometry, this.cloudDeckMaterial);
   private readonly fogDeck = new THREE.Mesh(this.deckGeometry, this.fogDeckMaterial);
   private readonly drift = new THREE.Vector3();
@@ -523,7 +265,11 @@ export class CloudLayer {
     this.adaptiveSteps = QUALITY[quality].steps;
     this.adaptiveVolumeCount = QUALITY[quality].count;
     this.mesh.name = "volumetric-cloud-layer";
+    // A Group's renderOrder orders its whole subtree after every other
+    // transparent overlay object, inline volumes and offscreen composite alike.
     this.mesh.renderOrder = 5;
+    this.volumeRoot.name = "volumetric-cloud-volumes";
+    this.mesh.add(this.volumeRoot);
     this.observationTexture.colorSpace = THREE.NoColorSpace;
     this.observationTexture.minFilter = THREE.LinearFilter;
     this.observationTexture.magFilter = THREE.LinearFilter;
@@ -537,7 +283,7 @@ export class CloudLayer {
       deck.frustumCulled = false;
       deck.visible = false;
       deck.name = name;
-      this.mesh.add(deck);
+      this.volumeRoot.add(deck);
     }
     const random = mulberry32(0xc10d5);
     const bandCounts: Record<CloudBand, number> = { low: 0, mid: 0, high: 0 };
@@ -547,7 +293,7 @@ export class CloudLayer {
       // Interleave bands so every quality preset retains low, mid and high
       // structure instead of allocating its whole budget to the lowest deck.
       const band: CloudBand = index % 4 === 1 ? "mid" : index % 4 === 3 ? "high" : "low";
-      const material = this.createMaterial(band);
+      const material = this.createMaterial(band, false);
       const cloud = new THREE.Mesh(this.geometry, material);
       const width =
         band === "high"
@@ -575,7 +321,7 @@ export class CloudLayer {
       cloud.frustumCulled = true;
       cloud.renderOrder = 5;
       cloud.name = `volumetric-cloud-${index}`;
-      this.mesh.add(cloud);
+      this.volumeRoot.add(cloud);
       this.volumes.push({
         mesh: cloud,
         material,
@@ -593,13 +339,13 @@ export class CloudLayer {
     }
   }
 
-  private createMaterial(band: CloudBand): THREE.RawShaderMaterial {
+  private createMaterial(band: CloudBand, offscreen: boolean): THREE.RawShaderMaterial {
     const profile = CLOUD_PROFILE[band];
-    return new THREE.RawShaderMaterial({
+    const material = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
       transparent: true,
       depthWrite: false,
-      depthTest: true,
+      depthTest: !offscreen,
       side: THREE.BackSide,
       uniforms: {
         uDensityMap: { value: this.densityTexture },
@@ -614,25 +360,28 @@ export class CloudLayer {
         uRange: { value: 0.06 },
         uExtinction: { value: 7.5 },
         uOpacity: { value: 0 },
-        uSteps: { value: QUALITY[this.quality].steps },
+        uSteps: { value: this.stepsFor(this.quality, offscreen) },
         uFrame: { value: 0 },
         uPhaseForward: { value: profile.phaseForward },
         uPhaseBack: { value: profile.phaseBack },
         uSilverLining: { value: profile.silverLining },
         uBaseDarkening: { value: profile.baseDarkening },
         uErosion: { value: profile.erosion },
-        uWarp: { value: 0.14 }
+        uWarp: { value: 0.14 },
+        ...this.offscreenUniforms(offscreen)
       },
-      vertexShader,
-      fragmentShader
+      vertexShader: cloudVolumeVertexShader,
+      fragmentShader: cloudVolumeFragmentShader
     });
+    return this.configureOutput(material, offscreen);
   }
 
-  private createDeckMaterial(): THREE.ShaderMaterial {
-    return new THREE.ShaderMaterial({
+  private createDeckMaterial(offscreen = false): THREE.RawShaderMaterial {
+    const material = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3,
       transparent: true,
       depthWrite: false,
-      depthTest: true,
+      depthTest: !offscreen,
       side: THREE.DoubleSide,
       uniforms: {
         uLightColor: { value: new THREE.Color(0xeaf4fa) },
@@ -646,24 +395,126 @@ export class CloudLayer {
         uSoftness: { value: 0.08 },
         uRadius: { value: NEAR_FIELD_RADIUS },
         uObservationMap: { value: this.observationTexture },
-        uObservationWeight: { value: 0 }
+        uObservationWeight: { value: 0 },
+        ...this.offscreenUniforms(offscreen)
       },
-      vertexShader: deckVertexShader,
-      fragmentShader: deckFragmentShader
+      vertexShader: cloudDeckVertexShader,
+      fragmentShader: cloudDeckFragmentShader
     });
+    return this.configureOutput(material, offscreen);
+  }
+
+  private offscreenUniforms(offscreen: boolean): Record<string, THREE.IUniform> {
+    if (!offscreen || !this.compositor) return {};
+    return {
+      uOccluderDepth: { value: this.compositor.occluderDepth },
+      uCameraForward: { value: this.cameraForward }
+    };
+  }
+
+  /** Offscreen materials write premultiplied MRT output; blending must match. */
+  private configureOutput(
+    material: THREE.RawShaderMaterial,
+    offscreen: boolean
+  ): THREE.RawShaderMaterial {
+    if (!offscreen) return material;
+    material.defines = { CLOUD_OFFSCREEN: "" };
+    material.blending = THREE.CustomBlending;
+    material.blendEquation = THREE.AddEquation;
+    material.blendSrc = THREE.OneFactor;
+    material.blendDst = THREE.OneMinusSrcAlphaFactor;
+    material.blendEquationAlpha = THREE.AddEquation;
+    material.blendSrcAlpha = THREE.OneFactor;
+    material.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+    return material;
+  }
+
+  private stepsFor(quality: QualityPreset, offscreen: boolean): number {
+    return offscreen ? QUALITY[quality].offscreenSteps : QUALITY[quality].steps;
+  }
+
+  /**
+   * Bind the overlay renderer. Where the context can render float targets the
+   * clouds move offscreen (reduced resolution, temporally accumulated) and
+   * `mesh` holds only their composite; otherwise they stay inline.
+   */
+  attachRenderer(renderer: THREE.WebGLRenderer): void {
+    if (this.compositor || !supportsOffscreenClouds(renderer)) return;
+    this.compositor = new CloudCompositor(renderer);
+    this.adaptiveSteps = Math.min(this.adaptiveSteps, this.stepsFor(this.quality, true));
+    for (const volume of this.volumes) {
+      const replacement = this.createMaterial(volume.band, true);
+      replacement.uniforms.uSteps.value = this.adaptiveSteps;
+      volume.material.dispose();
+      volume.material = replacement;
+      volume.mesh.material = replacement;
+    }
+    for (const [deck, current] of [
+      [this.cloudDeck, this.cloudDeckMaterial],
+      [this.fogDeck, this.fogDeckMaterial]
+    ] as const) {
+      const replacement = this.createDeckMaterial(true);
+      deck.material = replacement;
+      current.dispose();
+    }
+    this.cloudDeckMaterial = this.cloudDeck.material;
+    this.fogDeckMaterial = this.fogDeck.material;
+    this.mesh.remove(this.volumeRoot);
+    this.mesh.add(this.compositor.compositeMesh);
+    this.compositor.setScale(QUALITY[this.quality].resolution);
+  }
+
+  /** Opaque overlay geometry (aircraft, traffic) the clouds must stop at. */
+  setOccluderRoots(roots: () => readonly THREE.Object3D[]): void {
+    this.compositor?.setOccluderRoots(roots);
+  }
+
+  /**
+   * Draw this frame's clouds offscreen, before the overlay pass that
+   * composites them. A no-op inline, and free when no cloud is visible.
+   */
+  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    const compositor = this.compositor;
+    if (!compositor) return;
+    const anyVisible = this.volumeRoot.children.some((child) => child.visible);
+    if (!anyVisible) {
+      compositor.skip();
+      return;
+    }
+    this.cameraForward.set(0, 0, -1).transformDirection(camera.matrixWorld);
+    compositor.render(scene, camera, this.volumeRoot, this.driftDelta);
+  }
+
+  /**
+   * The floating origin moved the camera by `cameraDelta` in render space.
+   * Volumes are placed relative to the camera, so the wind drift absorbs the
+   * same delta or the whole field would jump at every rebase.
+   */
+  rebase(cameraDelta: THREE.Vector3): void {
+    this.drift.x += cameraDelta.x;
+    this.drift.z += cameraDelta.z;
+    this.compositor?.invalidateHistory();
   }
 
   setQuality(quality: QualityPreset): void {
     this.quality = quality;
-    const steps = Math.min(QUALITY[quality].steps, this.adaptiveSteps);
+    const steps = Math.min(
+      this.stepsFor(quality, this.compositor !== undefined),
+      this.adaptiveSteps
+    );
     for (const volume of this.volumes) volume.material.uniforms.uSteps.value = steps;
+    this.compositor?.setScale(QUALITY[quality].resolution);
   }
 
   /** Apply the shared governor; macro decks remain independent and present. */
   setRenderBudget(budget: CivilizationRenderBudget): void {
+    const offscreen = this.compositor !== undefined;
     this.adaptiveSteps = Math.max(
       12,
-      Math.min(QUALITY[this.quality].steps, budget.cloudRaymarchSteps)
+      Math.min(this.stepsFor(this.quality, offscreen), budget.cloudRaymarchSteps)
+    );
+    this.compositor?.setScale(
+      Math.min(QUALITY[this.quality].resolution, budget.cloudResolutionScale)
     );
     this.adaptiveVolumeCount = Math.max(
       4,
@@ -680,9 +531,8 @@ export class CloudLayer {
     return {
       raymarchSteps: this.adaptiveSteps,
       visibleVolumes: this.volumes.filter((volume) => volume.mesh.visible).length,
-      // Volumes currently share the transparent Three buffer. This is explicit
-      // so telemetry never pretends a separate half-resolution target exists.
-      resolutionScale: 1
+      // Per-axis scale of the cloud target; 1 when the volumes draw inline.
+      resolutionScale: this.compositor ? this.compositor.stats.scale : 1
     };
   }
 
@@ -727,8 +577,12 @@ export class CloudLayer {
     }
     this.elapsed += dt;
     this.frame = (this.frame + 1) % 4_096;
-    this.drift.x += Math.cos(weather.windDirection) * weather.windSpeed * dt;
-    this.drift.z += Math.sin(weather.windDirection) * weather.windSpeed * dt;
+    this.driftDelta.set(
+      Math.cos(weather.windDirection) * weather.windSpeed * dt,
+      0,
+      Math.sin(weather.windDirection) * weather.windSpeed * dt
+    );
+    this.drift.add(this.driftDelta);
 
     // Clamp the terrain the deck is hung from.
     //
@@ -985,7 +839,9 @@ export class CloudLayer {
   }
 
   dispose(): void {
+    this.compositor?.dispose();
     this.mesh.clear();
+    this.volumeRoot.clear();
     this.geometry.dispose();
     this.deckGeometry.dispose();
     this.densityTexture.dispose();

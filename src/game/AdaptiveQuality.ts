@@ -11,27 +11,14 @@ export interface CivilizationRenderBudget {
   cesiumResolutionScale: number;
   terrainSseMultiplier: number;
   premiumBuildingSseMultiplier: number;
-  roadDetail: number;
-  roadShoulderDetail: number;
-  roadMarkingDetail: number;
-  roadLightDensity: number;
-  roadGlowDensity: number;
-  roadGlowRadius: number;
-  streetLampDensity: number;
-  streetLampDetailRadius: number;
   /**
-   * Scene-wide ceiling on individual street-lamp billboards.
-   *
-   * Fixtures are the near-field night representation; corridor glow and the
-   * building/Earth-at-Night emission carry the city at range. Without a global
-   * ceiling every resident road tile materialised its own full fixture set, so
-   * dense London admitted ~9,500 height-clamped billboards across 67 collections
-   * and cost ~5.7 ms of Cesium render CPU per frame.
+   * Night light field (street lamps and vehicles). It is GPU fill only — one
+   * static buffer per cell, driven by uniforms — so these yield to GPU
+   * pressure and never to CPU pressure, which they cannot relieve.
    */
-  maxStreetLampInstances: number;
+  roadLightDensity: number;
   trafficFlowDensity: number;
   trafficIndividualRadius: number;
-  maxTrafficInstances: number;
   airportLightDetailRadius: number;
   obstructionLightRadius: number;
   generatedMassingRadius: number;
@@ -63,6 +50,8 @@ export interface CivilizationRenderBudget {
   cloudMesoQuality: number;
   cloudRaymarchSteps: number;
   cloudShadowQuality: number;
+  /** Per-axis scale of the offscreen cloud target (capped by the preset). */
+  cloudResolutionScale: number;
   atmosphericFlowRadius: number;
   terrainFlowRadius: number;
   terrainFlowResolution: number;
@@ -196,6 +185,9 @@ export function budgetFor(
       ? stagedPressure(pressure, 0.22, 0.82)
       : stagedPressure(gpuPressure, 0.72, 1);
   const cloudMicroPressure = stagedPressure(gpuPressure, 0, 0.42);
+  // The light field sheds only on proven GPU pressure, after clouds and reflections have.
+  const lightFieldPressure =
+    bottleneck === "gpu" || bottleneck === "balanced" ? stagedPressure(pressure, 0.35, 0.9) : 0;
   const reflectionPressure = stagedPressure(gpuPressure, 0.08, 0.58);
   const cpuPressure =
     pressure *
@@ -214,30 +206,9 @@ export function budgetFor(
     cesiumResolutionScale: 1 - resolutionPressure * (1 - Math.max(0.52, floor - 0.06)),
     terrainSseMultiplier: 1 + gpuPressure * 0.8,
     premiumBuildingSseMultiplier: 1 + Math.max(cpuPressure, gpuPressure) * 1.5,
-    roadDetail: 0.35 + detail * 0.65,
-    roadShoulderDetail: (quality === "ultra" ? 0.3 : 0.05) + detail * 0.7,
-    roadMarkingDetail: 0.2 + detail * 0.8,
-    roadLightDensity: 0.35 + detail * 0.65,
-    roadGlowDensity: 0.68 + detail * 0.32,
-    roadGlowRadius: 45_000 + detail * 105_000,
-    streetLampDensity: 0.12 + detail * 0.88,
-    streetLampDetailRadius: 4_000 + detail * 26_000,
-    // Emergency resident-cost ceiling, not a normal quality lever. Keeping it
-    // independent of `qualityPressure` severs the governor -> lamp population
-    // -> rebuild cost -> governor feedback loop. The renderer's physical LOD
-    // normally stays below this; only sustained pathological population can
-    // engage its discrete guard tiers.
-    maxStreetLampInstances:
-      quality === "low"
-        ? 4_000
-        : quality === "medium"
-          ? 5_000
-          : quality === "high"
-            ? 5_500
-            : 6_000,
-    trafficFlowDensity: 0.42 + detail * 0.58,
-    trafficIndividualRadius: 5_000 + detail * 35_000,
-    maxTrafficInstances: Math.round(240 + detail * 1_760),
+    roadLightDensity: 1 - lightFieldPressure * 0.45,
+    trafficFlowDensity: 1 - lightFieldPressure * 0.5,
+    trafficIndividualRadius: 12_000 - lightFieldPressure * 6_000,
     airportLightDetailRadius: 35_000 + detail * 55_000,
     obstructionLightRadius: 12_000 + detail * 58_000,
     generatedMassingRadius: 120_000 + detail * 60_000,
@@ -277,6 +248,9 @@ export function budgetFor(
     cloudMesoQuality: 0.3 + (1 - cloudMicroPressure) * 0.7,
     cloudRaymarchSteps: Math.round(16 + (1 - cloudMicroPressure) * 56),
     cloudShadowQuality: 0.15 + (1 - cloudMicroPressure) * 0.85,
+    // Fewer cloud pixels before fewer steps per pixel: accumulation hides the
+    // lower resolution better than it hides a coarser march.
+    cloudResolutionScale: 0.5 - stagedPressure(gpuPressure, 0.1, 0.55) * 0.25,
     atmosphericFlowRadius: 160_000,
     terrainFlowRadius: 8_000 + detail * 34_000,
     terrainFlowResolution: 0.25 + detail * 0.75,

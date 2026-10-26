@@ -188,6 +188,14 @@ export class World {
    * band restores opaque depth writes instead of permanently turning the globe
    * into a costly transparent mesh soup.
    */
+  /**
+   * Ground the cloud field must stop at. Empty while Cesium owns the globe:
+   * `setRenderBlend(0)` hides this tree, and the clouds cannot see Cesium depth.
+   */
+  get cloudOccluders(): readonly THREE.Object3D[] {
+    return this.group.visible ? [this.group] : [];
+  }
+
   setRenderBlend(opacity: number): void {
     const blend = THREE.MathUtils.clamp(opacity, 0, 1);
     if (Math.abs(blend - this.renderBlend) < 0.005) return;

@@ -83,17 +83,18 @@ describe("FrameBudgetGovernor", () => {
     const gpu = new FrameBudgetGovernor({ target: 120, quality: "high" });
     run(cpu, 16, 4, 15, 4);
     run(gpu, 16, 4, 4, 15);
-    expect(cpu.state.budget.roadDetail).toBeLessThan(gpu.state.budget.roadDetail);
+    expect(cpu.state.budget.buildingDetail).toBeLessThan(gpu.state.budget.buildingDetail);
     expect(gpu.state.budget.resolutionScale).toBeLessThan(cpu.state.budget.resolutionScale);
     expect(gpu.state.budget.cloudRaymarchSteps).toBeLessThan(72);
-    expect(cpu.state.budget.maxTrafficInstances).toBeLessThan(2_000);
-    expect(cpu.state.budget.roadGlowDensity).toBeGreaterThanOrEqual(0.68);
-    expect(cpu.state.budget.streetLampDensity).toBeLessThan(cpu.state.budget.roadGlowDensity);
+    expect(gpu.state.budget.cloudResolutionScale).toBeLessThan(
+      cpu.state.budget.cloudResolutionScale
+    );
+    // The night light field is GPU fill only: CPU pressure must not dim the city.
+    expect(cpu.state.budget.roadLightDensity).toBe(1);
+    expect(cpu.state.budget.trafficFlowDensity).toBe(1);
+    expect(gpu.state.budget.roadLightDensity).toBeLessThanOrEqual(1);
     expect(cpu.state.budget.generatedMassingRadius).toBeGreaterThan(
       cpu.state.budget.trafficIndividualRadius
-    );
-    expect(cpu.state.budget.airportLightDetailRadius).toBeGreaterThan(
-      cpu.state.budget.streetLampDetailRadius
     );
     expect(cpu.state.budget.artificialLightFieldQuality).toBeGreaterThanOrEqual(0.62);
   });
@@ -104,8 +105,10 @@ describe("FrameBudgetGovernor", () => {
     const budget = governor.state.budget;
 
     expect(budget.maxBuildingVertices).toBeLessThanOrEqual(3_000_000);
-    expect(budget.roadGlowRadius).toBeLessThanOrEqual(150_000);
-    expect(budget.streetLampDetailRadius).toBeLessThanOrEqual(30_000);
+    expect(budget.trafficIndividualRadius).toBeLessThanOrEqual(12_000);
+    expect(budget.trafficIndividualRadius).toBeGreaterThanOrEqual(6_000);
+    expect(budget.cloudResolutionScale).toBeGreaterThanOrEqual(0.25);
+    expect(budget.cloudResolutionScale).toBeLessThanOrEqual(0.5);
     expect(budget.cloudRaymarchSteps).toBeGreaterThanOrEqual(16);
     expect(budget.cloudRaymarchSteps).toBeLessThanOrEqual(72);
     expect(budget.oceanSurfaceRadius).toBeLessThanOrEqual(92_000);

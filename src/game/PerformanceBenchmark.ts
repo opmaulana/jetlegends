@@ -231,8 +231,8 @@ export interface PerformanceBenchmarkResult {
   routeRegionSummary: Record<string, PerformanceRouteRegionSummary>;
   averageGovernorLevel: number;
   averageResolutionScale: number;
-  averageRoadDetail: number;
   averageRoadLightDensity: number;
+  averageCloudResolutionScale: number;
   averageBuildingDetail: number;
   averageWindowDetail: number;
   averageTerrainSse: number;
@@ -686,8 +686,8 @@ export function summarizePerformanceBenchmark(
     routeRegionSummary,
     averageGovernorLevel: average(frames.map((frame) => frame.frameBudget.governorLevel)),
     averageResolutionScale: average(budgets.map((budget) => budget.resolutionScale)),
-    averageRoadDetail: average(budgets.map((budget) => budget.roadDetail)),
     averageRoadLightDensity: average(budgets.map((budget) => budget.roadLightDensity)),
+    averageCloudResolutionScale: average(budgets.map((budget) => budget.cloudResolutionScale)),
     averageBuildingDetail: average(budgets.map((budget) => budget.buildingDetail)),
     averageWindowDetail: average(budgets.map((budget) => budget.windowDetail)),
     averageTerrainSse: average(frames.map((frame) => frame.terrainSse)),

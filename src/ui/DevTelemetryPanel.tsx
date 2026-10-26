@@ -507,8 +507,8 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${telemetry.renderProfile.frameBudget.pressure.toFixed(2)}× / ${telemetry.renderProfile.frameBudget.governorLevel} · ${telemetry.renderProfile.frameBudget.bottleneck.toUpperCase()}${telemetry.renderProfile.frameBudget.unsustainable ? " · UNSUSTAINABLE" : ""}`}
                 />
                 <Row
-                  label="detail road / building / windows"
-                  value={`${telemetry.renderProfile.frameBudget.budget.roadDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.buildingDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.windowDetail.toFixed(2)}`}
+                  label="lights / building / windows / cloud scale"
+                  value={`${telemetry.renderProfile.frameBudget.budget.roadLightDensity.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.buildingDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.windowDetail.toFixed(2)} / ${telemetry.renderProfile.frameBudget.budget.cloudResolutionScale.toFixed(2)}`}
                 />
                 <Row
                   label="building radii mass / structural / full"

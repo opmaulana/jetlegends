@@ -650,6 +650,7 @@ export class Game {
   });
   private readonly rebaseRotation = new THREE.Quaternion();
   private readonly rebasePoint = new THREE.Vector3();
+  private readonly rebaseDelta = new THREE.Vector3();
   private readonly performanceFlightAhead = new THREE.Vector3();
   private readonly performanceFlightForward = new THREE.Vector3();
   private readonly performanceFlightOrientation = new THREE.Quaternion();
@@ -689,6 +690,7 @@ export class Game {
     }
     this.atmosphere = new Atmosphere(this.renderer.renderer, this.sceneManager.scene);
     this.pipeline = new RenderPipeline(this.renderer.renderer, this.settings.quality);
+    this.clouds.attachRenderer(this.renderer.renderer);
     this.cameraController = new CameraController(this.sceneManager.camera);
     this.audio = new AudioManager(this.settings);
     this.world = new World(this.sceneManager.scene, this.settings.quality, this.origin);
@@ -738,6 +740,9 @@ export class Game {
         oldOrigin,
         newOrigin,
         this.rebasePoint
+      );
+      this.clouds.rebase(
+        this.rebaseDelta.subVectors(this.rebasePoint, this.sceneManager.camera.position)
       );
       this.sceneManager.camera.position.copy(this.rebasePoint);
       this.sceneManager.camera.quaternion.premultiply(frameRotation).normalize();
@@ -800,6 +805,13 @@ export class Game {
     // be left behind rather than dragged round the sky by the airframe.
     this.sceneManager.scene.add(this.exhaust.smokeGroup);
     this.sceneManager.scene.add(this.groundShadow.mesh);
+    // What the clouds stop at: the opaque aircraft, traffic and (procedural world only) the ground.
+    this.clouds.setOccluderRoots(() => [
+      this.player.group,
+      this.trafficAircraft.group,
+      this.airport.group,
+      ...this.world.cloudOccluders
+    ]);
     this.hangar = new HangarPresentation(this.player, this.renderer.renderer);
     this.hangar.setActive(state.phase === "menu");
     this.menuReady = this.hangar.ready;
@@ -3562,7 +3574,14 @@ export class Game {
     const threeStartedAt = performance.now();
     if (!this.systemCesiumFloor) {
       this.threeGpuTimer?.begin();
+      // One frame's draw statistics span the offscreen cloud passes and the
+      // overlay pass, so the counters reset once here rather than per render().
+      const drawInfo = this.renderer.renderer.info;
+      drawInfo.reset();
+      drawInfo.autoReset = false;
+      this.clouds.render(this.sceneManager.scene, this.sceneManager.camera);
       this.pipeline.render(this.sceneManager.scene, this.sceneManager.camera);
+      drawInfo.autoReset = true;
       this.threeGpuTimer?.end();
     }
     const threeCpuMs = performance.now() - threeStartedAt;
