@@ -1,13 +1,18 @@
 import {
   BillboardCollection,
   Cartesian3,
-  Cartographic,
   Color,
   DistanceDisplayCondition,
   HeightReference,
   Math as CesiumMath,
   type Viewer
 } from "cesium";
+import type { TileAddress } from "../../world/elevation/ElevationGrid";
+import {
+  footprintGround,
+  groundTilesForPoints,
+  type GroundSource
+} from "../../world/elevation/GroundSource";
 import { BuildingChunkManager, type BuildingChunkLifecycleTelemetry } from "./BuildingChunkManager";
 import type { BuildingInstance, IrregularBuildingInstance } from "./BuildingTypes";
 import {
@@ -132,7 +137,17 @@ export interface ProceduralBuildingCurrentTelemetry {
 }
 
 /** Constant-time cumulative tile admission/removal attribution. */
+interface DeferredAdmission {
+  key: string;
+  tile: BuildingGraphTile;
+  osmTilesetHealthy: boolean;
+  premiumMatch?: (building: SemanticBuilding) => boolean;
+  ownership?: BuildingRenderOwnership;
+}
+
 export interface ProceduralBuildingLifecycleTelemetry {
+  /** Admissions parked until their ground heights were resident. */
+  groundDeferrals: number;
   admissionAttempts: number;
   admissions: number;
   unchangedAdmissions: number;
@@ -292,6 +307,7 @@ export class ProceduralBuildingRenderer {
   private readonly drawSuppressed =
     getWorldPerfIsolationAtBoot() === "building-render-off-pipeline-on";
   private readonly lifecycle: ProceduralBuildingLifecycleTelemetry = {
+    groundDeferrals: 0,
     admissionAttempts: 0,
     admissions: 0,
     unchangedAdmissions: 0,
@@ -336,13 +352,25 @@ export class ProceduralBuildingRenderer {
     }
   };
 
+  /** Terrain tiles under each semantic tile's buildings, keyed by tile revision. */
+  private readonly groundTiles = new WeakMap<BuildingGraphTile, TileAddress[]>();
+  /** Admissions waiting for their ground heights, latest request per key. */
+  private readonly awaitingGround = new Map<string, DeferredAdmission>();
+  private readonly groundSettled = new Set<string>();
+
   constructor(
     private readonly viewer: Viewer,
+    private readonly ground: GroundSource,
     private readonly urbanConfig: UrbanConfig = readUrbanConfig()
   ) {
     this.simple = new BuildingChunkManager(viewer);
   }
 
+  /**
+   * Admit a semantic tile. Buildings are only ever placed on resident ground
+   * heights: if those are not loaded yet, the admission is parked, the heights
+   * are requested, and `pumpDeferredAdmissions` completes it on a later frame.
+   */
   activateTile(
     key: string,
     tile: BuildingGraphTile,
@@ -350,6 +378,19 @@ export class ProceduralBuildingRenderer {
     premiumMatch?: (building: SemanticBuilding) => boolean,
     ownership?: BuildingRenderOwnership
   ): void {
+    const tiles = this.groundTilesFor(tile);
+    if (!this.ground.areTilesReady(tiles)) {
+      this.lifecycle.groundDeferrals += 1;
+      this.groundSettled.delete(key);
+      const deferred: DeferredAdmission = { key, tile, osmTilesetHealthy, premiumMatch, ownership };
+      this.awaitingGround.set(key, deferred);
+      void this.ground.ensureTiles(tiles).then(() => {
+        if (this.awaitingGround.get(key) === deferred) this.groundSettled.add(key);
+      });
+      return;
+    }
+    this.awaitingGround.delete(key);
+    this.groundSettled.delete(key);
     const admissionStarted = performance.now();
     this.lifecycle.admissionAttempts += 1;
     try {
@@ -361,6 +402,40 @@ export class ProceduralBuildingRenderer {
       }
       this.recordTiming(this.lifecycle.admission, admissionStarted);
     }
+  }
+
+  /** Complete one admission whose ground heights have arrived; call once per frame. */
+  pumpDeferredAdmissions(): boolean {
+    for (const key of this.groundSettled) {
+      this.groundSettled.delete(key);
+      const deferred = this.awaitingGround.get(key);
+      if (!deferred) continue;
+      this.activateTile(key, deferred.tile, deferred.osmTilesetHealthy, deferred.premiumMatch, deferred.ownership);
+      return true;
+    }
+    return false;
+  }
+
+  get deferredAdmissions(): number {
+    return this.awaitingGround.size;
+  }
+
+  private groundTilesFor(tile: BuildingGraphTile): TileAddress[] {
+    let tiles = this.groundTiles.get(tile);
+    if (!tiles) {
+      const anchors: { longitude: number; latitude: number }[] = [];
+      for (const building of tile.buildings) {
+        const anchor = building.footprint.polygons[0]?.outer[0];
+        if (anchor) anchors.push(anchor);
+      }
+      for (const part of tile.parts) {
+        const anchor = part.footprint.polygons[0]?.outer[0];
+        if (anchor) anchors.push(anchor);
+      }
+      tiles = groundTilesForPoints(anchors);
+      this.groundTiles.set(tile, tiles);
+    }
+    return tiles;
   }
 
   private activateTileUnmeasured(
@@ -546,8 +621,7 @@ export class ProceduralBuildingRenderer {
       allPoints.reduce((sum, point) => sum + point.longitude, 0) / allPoints.length;
     const originLatitude =
       allPoints.reduce((sum, point) => sum + point.latitude, 0) / allPoints.length;
-    const originCartographic = Cartographic.fromDegrees(originLongitude, originLatitude);
-    const originHeight = this.viewer.scene.globe.getHeight(originCartographic) ?? 0;
+    const originHeight = this.ground.sample(originLongitude, originLatitude) ?? 0;
     const cosLatitude = Math.cos(CesiumMath.toRadians(originLatitude));
     const simpleBuildings: BuildingInstance[] = [];
     const massingBuildings: BuildingInstance[] = [];
@@ -561,10 +635,11 @@ export class ProceduralBuildingRenderer {
       const dimensions = inferBuildingDimensions(building);
       const center = centroid(building);
       const fit = fitSimpleBuilding(building);
-      const terrain =
-        this.viewer.scene.globe.getHeight(
-          Cartographic.fromDegrees(center.longitude, center.latitude)
-        ) ?? originHeight;
+      const terrain = footprintGround(
+        this.ground,
+        building.footprint.polygons[0]?.outer ?? [],
+        this.ground.sample(center.longitude, center.latitude) ?? originHeight
+      );
       const stableSeed =
         [...building.id].reduce(
           (hash, character) => Math.imul(hash ^ character.charCodeAt(0), 16_777_619),
@@ -778,6 +853,8 @@ export class ProceduralBuildingRenderer {
   }
 
   deactivateTile(key: string, preserveMassing = false): void {
+    this.awaitingGround.delete(key);
+    this.groundSettled.delete(key);
     const removalStarted = performance.now();
     this.lifecycle.removalAttempts += 1;
     const tile = this.tiles.get(key);
@@ -992,10 +1069,14 @@ export class ProceduralBuildingRenderer {
    */
   clearAll(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
+    this.awaitingGround.clear();
+    this.groundSettled.clear();
   }
 
   destroy(): void {
     for (const key of [...this.tiles.keys()]) this.deactivateTile(key);
+    this.awaitingGround.clear();
+    this.groundSettled.clear();
     this.simple.destroy();
   }
 

@@ -60,6 +60,12 @@ import {
   type RoadRelevanceTelemetry
 } from "../world/roads";
 import { WorldRelevanceField, type WorldRelevanceTelemetry } from "../world/relevance";
+import { TerrainElevationService } from "./elevation/TerrainElevationService";
+import {
+  InlineWorldWorker,
+  WorldWorkerPool,
+  type WorldWorkerTransport
+} from "../world/worker/WorldWorkerPool";
 import { NightLightingSystem, type NightLightingQuality } from "../world/night";
 import type { CivilizationRenderBudget } from "../game/AdaptiveQuality";
 import {
@@ -623,6 +629,10 @@ export class SemanticCivilizationSystem {
   private readonly roadRenderer: ProceduralRoadRenderer;
   private readonly worldRelevance: WorldRelevanceField;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
+  /** Off-thread world work: terrain rasterisation, tile decoding, painting, light fields. */
+  private readonly workers: WorldWorkerTransport;
+  /** Ground heights for every placed feature; never `globe.getHeight`. */
+  readonly elevation: TerrainElevationService;
   private readonly night = new NightLightingSystem();
   private readonly osmNight?: OsmBuildingsNightShader;
   private readonly osmCoverage?: OsmBuildingCoverageIndex;
@@ -1019,7 +1029,14 @@ export class SemanticCivilizationSystem {
     }
     this.worldRelevance = new WorldRelevanceField(viewer.scene.globe.ellipsoid);
     this.roadRenderer = new ProceduralRoadRenderer(viewer, this.worldRelevance);
-    this.buildingRenderer = new ProceduralBuildingRenderer(viewer, this.urbanConfig);
+    this.workers =
+      typeof Worker === "undefined" ? new InlineWorldWorker() : WorldWorkerPool.create();
+    this.elevation = new TerrainElevationService(viewer.terrainProvider, this.workers);
+    this.buildingRenderer = new ProceduralBuildingRenderer(
+      viewer,
+      this.elevation,
+      this.urbanConfig
+    );
     if (
       osmBuildings &&
       (this.buildingRenderingSuppressed ||
@@ -1288,6 +1305,7 @@ export class SemanticCivilizationSystem {
       if (this.profilingEnabled) profile.total = performance.now() - frameStartedAt;
       return;
     }
+    this.elevation.update();
     const semanticRadiusMeters = frame.renderBudget?.semanticBuildingHorizon ?? 220_000;
     const positions: SemanticStreamPosition[] = [
       {
@@ -1365,6 +1383,13 @@ export class SemanticCivilizationSystem {
           ) === "premium",
         this.renderOwnershipFor(admission.key)
       );
+    } else if (
+      !this.buildingRenderingSuppressed &&
+      !this.buildingLifecycleFrozen &&
+      !this.buildingLayerOff
+    ) {
+      // At most one heavy admission per frame: a parked one completes only on a free frame.
+      this.buildingRenderer.pumpDeferredAdmissions();
     }
     if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
@@ -1998,6 +2023,8 @@ export class SemanticCivilizationSystem {
     this.regionalEvidence.destroy();
     this.roadRenderer.destroy();
     this.buildingRenderer.destroy();
+    this.elevation.destroy();
+    this.workers.destroy();
     this.osmNight?.destroy();
     this.osmCoverage?.destroy();
     this.representationResolver.clear();

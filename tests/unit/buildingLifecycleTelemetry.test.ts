@@ -9,6 +9,7 @@ import type {
 } from "../../src/cesium/buildings/BuildingTypes";
 import type { BuildingGraphTile, SemanticBuilding } from "../../src/world/buildings";
 import { readUrbanConfig } from "../../src/world/urban/UrbanConfig";
+import { flatGround } from "../../src/world/elevation/GroundSource";
 import { effectiveUrbanTelemetry } from "../../src/cesium/SemanticCivilizationSystem";
 
 class TestWorker {
@@ -116,7 +117,7 @@ describe("procedural building lifecycle telemetry", () => {
     vi.stubGlobal("Worker", TestWorker);
     vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
     const { viewer } = testViewer();
-    const renderer = new ProceduralBuildingRenderer(viewer);
+    const renderer = new ProceduralBuildingRenderer(viewer, flatGround(10));
     const emptyTile = { buildings: [], parts: [] };
 
     renderer.activateTile("empty", emptyTile, false);
@@ -154,7 +155,7 @@ describe("procedural building lifecycle telemetry", () => {
     vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
     vi.spyOn(BuildingChunkManager.prototype, "loadChunk").mockResolvedValue(undefined);
     const { viewer } = testViewer();
-    const renderer = new ProceduralBuildingRenderer(viewer);
+    const renderer = new ProceduralBuildingRenderer(viewer, flatGround(10));
     const representedTile: BuildingGraphTile = {
       buildings: [semanticBuilding("simple", "flat"), semanticBuilding("irregular", "gabled")],
       parts: []
@@ -220,12 +221,14 @@ describe("procedural building lifecycle telemetry", () => {
     };
     const legacy = new ProceduralBuildingRenderer(
       testViewer().viewer,
+      flatGround(10),
       readUrbanConfig({ VITE_URBAN_MODE: "legacy" })
     );
     const compiledRenderers = (["compiled-basic", "archetypes", "full"] as const).map(
       (mode) =>
         new ProceduralBuildingRenderer(
           testViewer().viewer,
+          flatGround(10),
           readUrbanConfig({ VITE_URBAN_MODE: mode })
         )
     );
