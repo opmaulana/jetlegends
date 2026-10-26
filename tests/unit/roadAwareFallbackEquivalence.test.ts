@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { roadAwareFallbackBuildings } from "../../src/world/buildings/RoadAwareBuildingFallback";
-import type { SemanticBuilding } from "../../src/world/buildings/BuildingSemantics";
+import type { SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
 import type { RoadGraphTile } from "../../src/world/roads/RoadGraph";
 
 /** Deterministic pseudo-random so fixtures stay stable across runs. */
@@ -64,11 +64,7 @@ function denseEnvironment(count: number, seed = 11): SemanticBuilding[] {
   const buildings: SemanticBuilding[] = [];
   for (let index = 0; index < count; index += 1) {
     buildings.push(
-      realBuilding(
-        `real-${index}`,
-        51.468 + random() * 0.03,
-        -0.452 + random() * 0.03
-      )
+      realBuilding(`real-${index}`, 51.468 + random() * 0.03, -0.452 + random() * 0.03)
     );
   }
   return buildings;
@@ -121,18 +117,14 @@ describe("road-aware fallback generator", () => {
   it("is deterministic across repeated calls", () => {
     const tile = roadTile(6, "residential");
     const environment = denseEnvironment(400);
-    expect(signature(generate(tile, environment))).toEqual(
-      signature(generate(tile, environment))
-    );
+    expect(signature(generate(tile, environment))).toEqual(signature(generate(tile, environment)));
   });
 
   it("is unaffected by the ordering of the authoritative population", () => {
     const tile = roadTile(6, "residential");
     const environment = denseEnvironment(400);
     const reversed = [...environment].reverse();
-    expect(signature(generate(tile, reversed))).toEqual(
-      signature(generate(tile, environment))
-    );
+    expect(signature(generate(tile, reversed))).toEqual(signature(generate(tile, environment)));
   });
 
   it("still rejects candidates that overlap an authoritative footprint", () => {

@@ -2,6 +2,7 @@ import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createServer, type Server } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+// @ts-expect-error server-side world module intentionally has no declaration bundle
 import { createDevWorldService } from "../../scripts/world/dev-world-service.mjs";
 import { SemanticTileStreamer } from "../../src/world/semantic/SemanticTileStreamer";
 import { WorldTileAvailability } from "../../src/world/semantic/WorldTileAvailability";
@@ -148,8 +149,8 @@ describe("EGLL -> EHRD route replay", () => {
         }[]
       };
 
-      const residentRoads = new Map<string, RoadGraphTile[]>();
-      const residentBuildings = new Map<string, BuildingGraphTile[]>();
+      const residentRoads = new Map<string, readonly RoadGraphTile[]>();
+      const residentBuildings = new Map<string, readonly BuildingGraphTile[]>();
 
       const makeStreamer = <T>(kind: "roads" | "buildings", adapt: (e: never) => readonly T[]) =>
         new SemanticTileStreamer<T>({
@@ -168,8 +169,8 @@ describe("EGLL -> EHRD route replay", () => {
           onActivate: (tile) => {
             telemetry.activations += 1;
             const key = semanticTileKey(tile.address);
-            if (kind === "roads") residentRoads.set(key, tile.features as RoadGraphTile[]);
-            else residentBuildings.set(key, tile.features as BuildingGraphTile[]);
+            if (kind === "roads") residentRoads.set(key, tile.features as readonly unknown[] as readonly RoadGraphTile[]);
+            else residentBuildings.set(key, tile.features as readonly unknown[] as readonly BuildingGraphTile[]);
           },
           onDeactivate: (tile) => {
             telemetry.deactivations += 1;

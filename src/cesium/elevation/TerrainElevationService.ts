@@ -106,6 +106,16 @@ export class TerrainElevationService implements GroundSource {
   /** Main-thread copy of every resident grid. */
   readonly store = new ElevationStore();
   private readonly records = new Map<number, TileRecord>();
+  /** Records per state, kept on every transition so telemetry never scans the map. */
+  private readonly stateCounts: Record<RecordState, number> = {
+    queued: 0,
+    requesting: 0,
+    rasterizing: 0,
+    sampling: 0,
+    ready: 0,
+    fallback: 0,
+    failed: 0
+  };
   private readonly fallbackChildren = new Map<number, Set<number>>();
   private readonly queue: TileRecord[] = [];
   private readonly sampling: SamplingJob[] = [];
@@ -200,25 +210,16 @@ export class TerrainElevationService implements GroundSource {
   }
 
   get telemetry(): TerrainElevationTelemetry {
-    let ready = 0;
-    let fallbacks = 0;
-    let failed = 0;
-    let rasterizing = 0;
-    for (const record of this.records.values()) {
-      if (record.state === "ready") ready += 1;
-      else if (record.state === "fallback") fallbacks += 1;
-      else if (record.state === "failed") failed += 1;
-      else if (record.state === "rasterizing") rasterizing += 1;
-    }
+    const counts = this.stateCounts;
     return {
       residentGrids: this.store.size,
       queued: this.queue.length,
       inFlight: this.inFlight,
-      rasterizing,
+      rasterizing: counts.rasterizing,
       sampling: this.sampling.length,
-      ready,
-      fallbacks,
-      failed,
+      ready: counts.ready,
+      fallbacks: counts.fallback,
+      failed: counts.failed,
       gridsLoaded: this.gridsLoaded,
       gridsEvicted: this.gridsEvicted,
       residentBytes: this.residentBytes
@@ -259,6 +260,7 @@ export class TerrainElevationService implements GroundSource {
     if (!record) {
       record = { tile, key, state: "queued", waiters: [], lastTouchedMs: nowMs, attempts: 0 };
       this.records.set(key, record);
+      this.stateCounts.queued += 1;
       this.queue.push(record);
     }
     record.lastTouchedMs = nowMs;
@@ -292,7 +294,7 @@ export class TerrainElevationService implements GroundSource {
       else this.queue.push(record);
       return;
     }
-    record.state = "requesting";
+    this.transition(record, "requesting");
     this.inFlight += 1;
     request.then(
       (data) => {
@@ -312,7 +314,7 @@ export class TerrainElevationService implements GroundSource {
     const posts = elevationPostsForLevel(record.tile.level);
     const payload = quantizedMeshPayload(data);
     if (payload) {
-      record.state = "rasterizing";
+      this.transition(record, "rasterizing");
       const rectangle = geographicTileRectangle(record.tile);
       this.transport
         .request(
@@ -349,7 +351,7 @@ export class TerrainElevationService implements GroundSource {
     posts: number
   ): Promise<void> {
     const { x, y, level } = record.tile;
-    record.state = "sampling";
+    this.transition(record, "sampling");
     if (needsMeshBeforeInterpolation(data)) {
       // createMesh answers undefined while Cesium's decoder is saturated; retry, then give up.
       for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -421,19 +423,19 @@ export class TerrainElevationService implements GroundSource {
     this.pendingBroadcast.push(grid);
     this.residentBytes += grid.heights.byteLength;
     this.gridsLoaded += 1;
-    record.state = "ready";
+    this.transition(record, "ready");
     this.resolve(record);
   }
 
   private fallBack(record: TileRecord): void {
     const { x, y, level } = record.tile;
     if (level <= MINIMUM_LEVEL) {
-      record.state = "failed";
+      this.transition(record, "failed");
       this.resolve(record);
       return;
     }
     const parent = this.recordFor({ level: level - 1, x: x >> 1, y: y >> 1 }, this.now());
-    record.state = "fallback";
+    this.transition(record, "fallback");
     record.fallbackKey = parent.key;
     let children = this.fallbackChildren.get(parent.key);
     if (!children) {
@@ -443,6 +445,12 @@ export class TerrainElevationService implements GroundSource {
     children.add(record.key);
     if (this.settled(parent)) this.resolve(record);
     else parent.waiters.push(() => this.resolve(record));
+  }
+
+  private transition(record: TileRecord, state: RecordState): void {
+    this.stateCounts[record.state] -= 1;
+    this.stateCounts[state] += 1;
+    record.state = state;
   }
 
   private resolve(record: TileRecord): void {
@@ -483,7 +491,10 @@ export class TerrainElevationService implements GroundSource {
   /** Forget a record and every fallback record that pointed at it. */
   private release(record: TileRecord): TileAddress[] {
     const released: TileAddress[] = [];
-    if (this.records.get(record.key) === record) this.records.delete(record.key);
+    if (this.records.get(record.key) === record) {
+      this.records.delete(record.key);
+      this.stateCounts[record.state] -= 1;
+    }
     const grid = this.store.get(record.tile);
     if (grid) {
       this.residentBytes -= grid.heights.byteLength;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { roadAwareFallbackBuildings } from "../../src/world/buildings/RoadAwareBuildingFallback";
-import type { SemanticBuilding } from "../../src/world/buildings/BuildingSemantics";
+import type { SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
 import type { RoadGraphTile } from "../../src/world/roads/RoadGraph";
 
 interface Vec {
@@ -171,12 +171,7 @@ describe("corrected generator admissions are geometrically legitimate", () => {
               cMinLon = Math.min(cMinLon, point.longitude);
               cMaxLon = Math.max(cMaxLon, point.longitude);
             }
-            if (
-              maxLat < cMinLat ||
-              cMaxLat < minLat ||
-              maxLon < cMinLon ||
-              cMaxLon < minLon
-            ) {
+            if (maxLat < cMinLat || cMaxLat < minLat || maxLon < cMinLon || cMaxLon < minLon) {
               continue;
             }
             expect(convexOverlapSat(candidatePlane, toPlane(polygon.outer, origin))).toBe(false);

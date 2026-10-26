@@ -279,6 +279,8 @@ describe("terrain elevation service", () => {
     // Unavailable levels are skipped by availability, never fetched.
     expect(requests.every((key) => Number(key.split("/")[0]) <= 12)).toBe(true);
     expect(service.telemetry.fallbacks).toBeGreaterThan(0);
+    // State counts are kept incrementally: every ready record owns one resident grid.
+    expect(service.telemetry.ready).toBe(service.store.size);
   });
 
   it("samples heightmap terrain in bounded main-thread slices", async () => {
@@ -305,6 +307,7 @@ describe("terrain elevation service", () => {
     service.update();
     expect(service.store.size).toBeLessThanOrEqual(4);
     expect(service.telemetry.gridsEvicted).toBeGreaterThan(0);
+    expect(service.telemetry.ready).toBe(service.store.size);
     expect(first).toBeGreaterThan(0);
   });
 });

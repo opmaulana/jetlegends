@@ -94,7 +94,10 @@ function orientedGeometry(segment: RoadSegment, direction: "forward" | "backward
   return direction === "forward" ? [...segment.geometry] : [...segment.geometry].reverse();
 }
 
-function exitConnector(segment: RoadSegment, direction: "forward" | "backward"): string | undefined {
+function exitConnector(
+  segment: RoadSegment,
+  direction: "forward" | "backward"
+): string | undefined {
   const refs = [...segment.connectorRefs].sort((left, right) => left.at - right.at);
   return (direction === "forward" ? refs.at(-1) : refs[0])?.connectorId;
 }
@@ -120,12 +123,7 @@ export function chooseTrafficContinuation(
 ): { segment: RoadSegment; direction: "forward" | "backward" } | undefined {
   const connectorId = exitConnector(current, direction);
   if (!connectorId) return undefined;
-  return chooseTrafficContinuationCandidates(
-    current,
-    connectorId,
-    tile.segments,
-    seed
-  );
+  return chooseTrafficContinuationCandidates(current, connectorId, tile.segments, seed);
 }
 
 function chooseTrafficContinuationCandidates(
@@ -146,23 +144,57 @@ function chooseTrafficContinuationCandidates(
         candidate.direction !== undefined && !activeRoadFlags(candidate.segment).has("tunnel")
     )
     .sort((left, right) => {
-      const hierarchy = Math.abs(rank(left.segment.roadClass) - rank(current.roadClass)) -
+      const hierarchy =
+        Math.abs(rank(left.segment.roadClass) - rank(current.roadClass)) -
         Math.abs(rank(right.segment.roadClass) - rank(current.roadClass));
-      return hierarchy || roadStableUnit(`${seed}:${left.segment.id}`) - roadStableUnit(`${seed}:${right.segment.id}`);
+      return (
+        hierarchy ||
+        roadStableUnit(`${seed}:${left.segment.id}`) - roadStableUnit(`${seed}:${right.segment.id}`)
+      );
     });
   return candidates[0];
 }
 
-export function createRoadTrafficStreams(
+/**
+ * A potential stream with everything needed to decide, at any time of day,
+ * whether it runs. Selection is a pure function of activity and budget, so a
+ * GPU field can bake every candidate once and select per frame in a shader.
+ */
+export interface TrafficStreamCandidate extends RoadTrafficStream {
+  /** Stable unit compared against the stream density. */
+  selectUnit: number;
+  /** Class density x settlement context: density at full activity and budget. */
+  contextDensity: number;
+  /** Activity never drops below this on major corridors. */
+  corridorFloor: number;
+  /** Urban motorway/trunk/primary corridors always carry traffic. */
+  required: boolean;
+}
+
+export function trafficStreamDensity(
+  candidate: Pick<TrafficStreamCandidate, "contextDensity" | "corridorFloor">,
+  activity: number,
+  densityBudget: number
+): number {
+  return candidate.contextDensity * Math.max(activity, candidate.corridorFloor) * densityBudget;
+}
+
+export function trafficStreamSelected(
+  candidate: TrafficStreamCandidate,
+  activity: number,
+  densityBudget: number
+): boolean {
+  const density = trafficStreamDensity(candidate, activity, densityBudget);
+  return density > 0 && (candidate.required || candidate.selectUnit <= density);
+}
+
+/** Every stream the tile could carry, in stable order. */
+export function trafficStreamCandidates(
   tile: RoadGraphTile,
-  localTimeHours: number,
-  settlementIntensity: number,
-  densityBudget: number,
-  maximumStreams: number
-): readonly RoadTrafficStream[] {
-  const activity = trafficActivityAt(localTimeHours);
+  settlementIntensity: number
+): TrafficStreamCandidate[] {
   const context = Math.max(0, Math.min(1, settlementIntensity));
-  const streams: RoadTrafficStream[] = [];
+  const candidates: TrafficStreamCandidate[] = [];
   const segmentsByConnector = new Map<string, RoadSegment[]>();
   for (const segment of tile.segments) {
     for (const reference of segment.connectorRefs) {
@@ -171,11 +203,11 @@ export function createRoadTrafficStreams(
       segmentsByConnector.set(reference.connectorId, connected);
     }
   }
-  const ordered = [...tile.segments].sort((left, right) =>
-    roadStableUnit(left.id) - roadStableUnit(right.id)
+  const ordered = [...tile.segments].sort(
+    (left, right) => roadStableUnit(left.id) - roadStableUnit(right.id)
   );
   for (const segment of ordered) {
-    if (streams.length >= maximumStreams) break;
+    if (CLASS_DENSITY[segment.roadClass] <= 0) continue;
     const flags = activeRoadFlags(segment);
     if (flags.has("tunnel") || flags.has("indoor") || flags.has("abandoned")) continue;
     const corridorFloor =
@@ -186,17 +218,6 @@ export function createRoadTrafficStreams(
           : segment.roadClass === "primary"
             ? 0.28
             : 0;
-    const density =
-      CLASS_DENSITY[segment.roadClass] *
-      Math.max(activity, corridorFloor) *
-      (0.18 + context * 0.82) *
-      densityBudget;
-    const requiredUrbanCorridor =
-      context >= 0.18 && ["motorway", "trunk", "primary"].includes(segment.roadClass);
-    if (
-      density <= 0 ||
-      (!requiredUrbanCorridor && roadStableUnit(`${segment.id}:traffic`) > density)
-    ) continue;
     const direction = directionFor(segment, `${segment.id}:direction`);
     const points = orientedGeometry(segment, direction);
     const connectorId = exitConnector(segment, direction);
@@ -214,8 +235,9 @@ export function createRoadTrafficStreams(
     }
     const measured = cumulative(points);
     if (measured.length < 20) continue;
-    const speed = CLASS_SPEED[segment.roadClass] * (0.82 + roadStableUnit(`${segment.id}:speed`) * 0.32);
-    streams.push({
+    const speed =
+      CLASS_SPEED[segment.roadClass] * (0.82 + roadStableUnit(`${segment.id}:speed`) * 0.32);
+    candidates.push({
       id: `${segment.id}:${direction}`,
       roadClass: segment.roadClass,
       segmentIds: continuation ? [segment.id, continuation.segment.id] : [segment.id],
@@ -223,19 +245,44 @@ export function createRoadTrafficStreams(
       cumulativeMeters: measured.distances,
       lengthMeters: measured.length,
       phaseMeters: roadStableUnit(`${segment.id}:phase`) * measured.length,
-      speedMetersPerSecond: speed
+      speedMetersPerSecond: speed,
+      selectUnit: roadStableUnit(`${segment.id}:traffic`),
+      contextDensity: CLASS_DENSITY[segment.roadClass] * (0.18 + context * 0.82),
+      corridorFloor,
+      required: context >= 0.18 && ["motorway", "trunk", "primary"].includes(segment.roadClass)
     });
+  }
+  return candidates;
+}
+
+export function createRoadTrafficStreams(
+  tile: RoadGraphTile,
+  localTimeHours: number,
+  settlementIntensity: number,
+  densityBudget: number,
+  maximumStreams: number
+): readonly RoadTrafficStream[] {
+  const activity = trafficActivityAt(localTimeHours);
+  const streams: RoadTrafficStream[] = [];
+  for (const candidate of trafficStreamCandidates(tile, settlementIntensity)) {
+    if (streams.length >= maximumStreams) break;
+    if (trafficStreamSelected(candidate, activity, densityBudget)) streams.push(candidate);
   }
   return streams;
 }
 
-export function sampleTrafficStream(stream: RoadTrafficStream, simulationSeconds: number): GeoPoint {
+export function sampleTrafficStream(
+  stream: RoadTrafficStream,
+  simulationSeconds: number
+): GeoPoint {
   const distance =
-    ((stream.phaseMeters + simulationSeconds * stream.speedMetersPerSecond) % stream.lengthMeters +
+    (((stream.phaseMeters + simulationSeconds * stream.speedMetersPerSecond) %
+      stream.lengthMeters) +
       stream.lengthMeters) %
     stream.lengthMeters;
   let index = 1;
-  while (index < stream.cumulativeMeters.length && stream.cumulativeMeters[index] < distance) index += 1;
+  while (index < stream.cumulativeMeters.length && stream.cumulativeMeters[index] < distance)
+    index += 1;
   const right = Math.min(stream.points.length - 1, index);
   const left = Math.max(0, right - 1);
   const startDistance = stream.cumulativeMeters[left];
@@ -249,21 +296,4 @@ export function sampleTrafficStream(stream: RoadTrafficStream, simulationSeconds
     elevationMeters:
       (start.elevationMeters ?? 0) + ((end.elevationMeters ?? 0) - (start.elevationMeters ?? 0)) * t
   };
-}
-
-/** Low-rate graph-parametric traffic authority; rendering remains a batched consumer. */
-export class RoadTrafficSystem {
-  private simulationSeconds = 0;
-
-  update(deltaSeconds: number): void {
-    this.simulationSeconds += Math.max(0, Math.min(0.25, deltaSeconds));
-  }
-
-  sample(stream: RoadTrafficStream, offsetSeconds = 0): GeoPoint {
-    return sampleTrafficStream(stream, this.simulationSeconds + offsetSeconds);
-  }
-
-  get timeSeconds(): number {
-    return this.simulationSeconds;
-  }
 }

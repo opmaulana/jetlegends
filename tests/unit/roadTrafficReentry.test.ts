@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
+import {
+  buildLightFieldCell,
+  referenceVehiclePosition
+} from "../../src/world/lights/LightFieldBuilder";
+import { mercatorTileFor } from "../../src/cesium/lights/CityLightResidency";
 
 import {
   createRoadTrafficStreams,
-  RoadTrafficSystem,
   sampleTrafficStream
 } from "../../src/world/roads/RoadTrafficSystem";
 import type { RoadGraphTile } from "../../src/world/roads/RoadGraph";
@@ -95,20 +99,32 @@ describe("traffic stream re-entry", () => {
     expect(moved).toBeGreaterThan(0);
   });
 
-  it("keeps the shared clock authoritative across a destroy/rebuild cycle", () => {
+  it("puts a rebuilt light-field cell's vehicles exactly where the old one had them", () => {
+    // Vehicle position is a pure function of the global light clock and the
+    // immutable cell data, so dropping and rebuilding a cell cannot restart it.
     const source = tile();
-    const system = new RoadTrafficSystem();
-    const original = build(source);
-    for (let tick = 0; tick < 800; tick += 1) system.update(0.1);
-    const clock = system.timeSeconds;
-    expect(clock).toBeGreaterThan(0);
-    const before = original.map((stream) => fingerprint(system.sample(stream)));
-
-    // The renderer drops its collection; the clock keeps running regardless.
-    const rebuilt = build(source);
-    const after = rebuilt.map((stream) => fingerprint(system.sample(stream)));
+    const first = source.segments[0].geometry[0];
+    const cell = mercatorTileFor(first.latitude, first.longitude, 13);
+    const make = () =>
+      buildLightFieldCell({
+        cell,
+        features: [source],
+        ground: { sample: () => 5 },
+        settlementIntensity: 1,
+        regionalEmission: 1,
+        traffic: true
+      });
+    const original = make();
+    expect(original.vehicleLightCount).toBeGreaterThan(0);
+    const clock = 80.5;
+    const before = Array.from({ length: original.vehicleLightCount }, (_, light) =>
+      referenceVehiclePosition(original, original.pathTexels, light, clock)
+    );
+    const rebuilt = make();
+    const after = Array.from({ length: rebuilt.vehicleLightCount }, (_, light) =>
+      referenceVehiclePosition(rebuilt, rebuilt.pathTexels, light, clock)
+    );
     expect(after).toEqual(before);
-    expect(system.timeSeconds).toBe(clock);
   });
 
   it("is unaffected by how many times a tile has entered and left", () => {

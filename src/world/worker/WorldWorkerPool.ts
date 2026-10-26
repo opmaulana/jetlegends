@@ -7,7 +7,7 @@
  * elevation grids. `InlineWorldWorker` provides the same contract on the
  * calling thread for tests and for browsers without module workers.
  */
-import { WorldWorkerRuntime } from "./WorldWorkerRuntime";
+import { WorldWorkerRuntime, type RasterCanvasFactory } from "./WorldWorkerRuntime";
 import type {
   WorldWorkerEnvelope,
   WorldWorkerReply,
@@ -126,8 +126,14 @@ export class InlineWorldWorker implements WorldWorkerTransport {
   readonly runtimes: WorldWorkerRuntime[];
   private inFlight = 0;
 
-  constructor(size = 1) {
-    this.runtimes = Array.from({ length: Math.max(1, size) }, () => new WorldWorkerRuntime());
+  constructor(
+    size = 1,
+    options: { createCanvas?: RasterCanvasFactory; fetchImpl?: typeof fetch } = {}
+  ) {
+    this.runtimes = Array.from(
+      { length: Math.max(1, size) },
+      () => new WorldWorkerRuntime(options.createCanvas, options.fetchImpl)
+    );
   }
 
   get size(): number {

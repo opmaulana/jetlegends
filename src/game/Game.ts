@@ -52,6 +52,8 @@ import { PlanetaryDebugController } from "../world/PlanetaryDebug";
 import { nextImageryDebugMode } from "../cesium/PlanetImagery";
 import {
   nextCivilizationDebugMode,
+  representationQueueDepth,
+  streamingQueueDepth,
   type SemanticCivilizationTelemetry
 } from "../cesium/SemanticCivilizationSystem";
 import { deriveAtmosphericState, type AtmosphericState } from "../world/weather/AtmosphericState";
@@ -509,10 +511,9 @@ export class Game {
   private debugAfterburnerPreview = false;
   private readonly worldPerformanceIsolation = getWorldPerfIsolationAtBoot();
   /** System-ceiling controls that retain only the Cesium scheduler/camera path. */
-  private readonly systemCesiumFloor = [
-    "system-base-cesium",
-    "system-minimal-cesium"
-  ].includes(this.worldPerformanceIsolation);
+  private readonly systemCesiumFloor = ["system-base-cesium", "system-minimal-cesium"].includes(
+    this.worldPerformanceIsolation
+  );
   /** Deterministic pose driver used only by config-driven DEV certification. */
   private debugPerformanceFlight?: DebugPerformanceFlight;
   /** Drops the first rAF interval after a hidden-page pause. */
@@ -2239,23 +2240,6 @@ export class Game {
   private benchmarkWorldAttribution(): {
     churnCounters: Record<string, number>;
     stages: Record<string, number>;
-    roadCurrent?: {
-      lampBillboards: number;
-      lampCollections: number;
-      farSurfacePrimitives: number;
-      nearSurfacePrimitives: number;
-      shoulderPrimitives: number;
-      markingPrimitives: number;
-      bridgeCollections: number;
-      glowPrimitives: number;
-      cheapCorridorCollections: number;
-      glowSegments: number;
-      glowVertices: number;
-      connectorJunctions: number;
-      trafficStreams: number;
-      trafficCollections: number;
-      trafficBillboards: number;
-    };
     buildingCurrent?: {
       activeTiles: number;
       activeBuildings: number;
@@ -2276,11 +2260,6 @@ export class Game {
       churnCounters[`${prefix}.count`] = phase.count;
       churnCounters[`${prefix}.totalMs`] = phase.totalMs;
     };
-    const addNumbers = (prefix: string, values: Record<string, number> | undefined): void => {
-      for (const [key, value] of Object.entries(values ?? {})) {
-        if (Number.isFinite(value)) churnCounters[`${prefix}.${key}`] = value;
-      }
-    };
 
     if (attribution) {
       for (const [kind, stream] of [
@@ -2294,53 +2273,22 @@ export class Game {
         addPhase(`semantic.${kind}.deactivation`, stream.deactivation);
       }
 
-      const road = attribution.roadRenderer;
-      const relevance = attribution.roadRelevance;
-      const field = attribution.worldRelevance;
-      churnCounters["road.tileAdmissions"] = road.cumulative.tileAdmissions;
-      churnCounters["road.tileRemovals"] = road.cumulative.tileRemovals;
-      churnCounters["road.connectorAdmissions"] = road.cumulative.connectorAdmissions;
-      churnCounters["road.connectorRemovals"] = road.cumulative.connectorRemovals;
-      churnCounters["road.rebuilds"] = road.cumulative.rebuilds;
-      churnCounters["road.trafficSystemUpdates"] = road.cumulative.trafficSystemUpdates;
-      churnCounters["road.trafficVisualUpdates"] = road.cumulative.trafficVisualUpdates;
-      churnCounters["road.connectorReferencesTraversed"] =
-        road.cumulative.connectorReferencesTraversed;
-      addNumbers("road.built", road.cumulative.built);
-      addNumbers("road.removed", road.cumulative.removed);
-      addNumbers("road.traffic", road.cumulative.traffic);
-      churnCounters["road.timing.rebuildMs"] = road.timingTotals.rebuildMs;
-      churnCounters["road.timing.trafficVisualUpdateMs"] = road.timingTotals.trafficVisualUpdateMs;
-      churnCounters["road.timing.trafficSystemUpdateMs"] = road.timingTotals.trafficSystemUpdateMs;
-      churnCounters["road.timing.tileActivationMs"] = road.timingTotals.tileActivationMs;
-      churnCounters["road.timing.tileRemovalMs"] = road.timingTotals.tileRemovalMs;
-      churnCounters["road.timing.roadUpdateMs"] = road.timingTotals.roadUpdateMs;
-      churnCounters["relevance.fieldUpdates"] = field.fieldUpdates;
-      churnCounters["relevance.fieldUpdateMs"] = field.fieldUpdateMs;
-      churnCounters["relevance.promotions"] = relevance.promotions;
-      churnCounters["relevance.demotions"] = relevance.demotions;
-      churnCounters["relevance.promotionMs"] = relevance.promotionMs;
-      churnCounters["relevance.demotionMs"] = relevance.demotionMs;
-      churnCounters["relevance.transitionMs"] = relevance.transitionMs;
-      addNumbers(
-        "road.fullPreparation",
-        relevance.fullPreparation as unknown as Record<string, number>
-      );
-      addNumbers("road.timing.rebuild", road.timingTotals.rebuildPhases);
-      for (const [roadClass, built] of Object.entries(road.classes.built)) {
-        addNumbers(`road.class.${roadClass}.built`, built);
-      }
-      for (const [roadClass, removed] of Object.entries(road.classes.removed)) {
-        addNumbers(`road.class.${roadClass}.removed`, removed);
-      }
-
-      stages.roadAttributionUpdate = road.frame.roadUpdateMs;
-      stages.roadTrafficSystem = road.frame.trafficSystemUpdateMs;
-      stages.roadTrafficVisual = road.frame.trafficVisualUpdateMs;
-      stages.roadRebuild = road.frame.rebuildMs;
-      for (const [key, value] of Object.entries(road.frame.rebuildPhases)) {
-        stages[`roadRebuild.${key}`] = value;
-      }
+      // Roads are an imagery layer painted off-thread and lights a GPU field
+      // built off-thread: what the main thread pays is upload, not rebuilds.
+      const raster = attribution.roadSurface;
+      churnCounters["road.raster.requested"] = raster.requested;
+      churnCounters["road.raster.painted"] = raster.painted;
+      churnCounters["road.raster.empty"] = raster.empty;
+      churnCounters["road.raster.deferredUnresolved"] = raster.deferredUnresolved;
+      churnCounters["road.raster.deferredBusy"] = raster.deferredBusy;
+      churnCounters["road.raster.failed"] = raster.failed;
+      churnCounters["road.raster.paintMs"] = raster.paintMsTotal;
+      const lights = attribution.lights;
+      churnCounters["lights.cellRebuilds"] = lights.residency.rebuilds;
+      churnCounters["lights.cellFailures"] = lights.residency.failures;
+      const elevation = attribution.elevation;
+      churnCounters["elevation.gridsLoaded"] = elevation.gridsLoaded;
+      churnCounters["elevation.gridsEvicted"] = elevation.gridsEvicted;
 
       const building = attribution.buildingRenderer;
       churnCounters["building.renderer.admissionAttempts"] = building.admissionAttempts;
@@ -2416,7 +2364,6 @@ export class Game {
     return {
       churnCounters,
       stages,
-      roadCurrent: attribution?.roadRenderer.current,
       buildingCurrent: attribution?.buildingRenderer.current
     };
   }
@@ -2482,44 +2429,15 @@ export class Game {
         drawCalls: this.renderer.renderer.info.render.calls + liveCesiumCommands,
         triangles:
           this.renderer.renderer.info.render.triangles + (civilization?.cesiumTriangles ?? 0),
-        roadVertices: civilization?.roadRenderedVertices ?? 0,
-        roadTriangles: civilization?.roadTriangles ?? 0,
-        roadLightInstances:
-          worldAttribution.roadCurrent?.lampBillboards ?? civilization?.roadLightInstances ?? 0,
+        roadLightInstances: civilization?.roadLightInstances ?? 0,
+        trafficInstances: civilization?.trafficInstances ?? 0,
         cesiumCommands: liveCesiumCommands,
         cesiumPrimitives: liveCesiumPrimitives,
-        candidateLampFixtures: civilization?.candidateLampFixtures ?? 0,
-        selectedLampFixtures: civilization?.selectedLampFixtures ?? 0,
-        materializedLampBillboards:
-          worldAttribution.roadCurrent?.lampBillboards ??
-          civilization?.materializedLampBillboards ??
-          0,
-        visibleLampBillboards: civilization?.visibleLampBillboards ?? 0,
-        connectorLampCandidates: civilization?.connectorLampCandidates ?? 0,
-        connectorLampSelected: civilization?.connectorLampSelected ?? 0,
-        connectorLampMaterialized: civilization?.connectorLampMaterialized ?? 0,
-        lampCollections:
-          worldAttribution.roadCurrent?.lampCollections ?? civilization?.lampCollections ?? 0,
-        destroyedLampCollections: civilization?.destroyedLampCollections ?? 0,
-        sceneLampPrimitiveOwners: civilization?.sceneLampPrimitiveOwners ?? 0,
-        materializedLampTiles: civilization?.lampMaterializedTiles ?? 0,
-        visibleRoadGlowSegments:
-          worldAttribution.roadCurrent?.glowSegments ?? civilization?.visibleRoadGlowSegments ?? 0,
-        roadGlowVertices:
-          worldAttribution.roadCurrent?.glowVertices ?? civilization?.roadGlowVertices ?? 0,
-        roadGlowPrimitives: worldAttribution.roadCurrent?.glowPrimitives ?? 0,
-        roadCheapCorridorCollections: worldAttribution.roadCurrent?.cheapCorridorCollections ?? 0,
-        roadSurfacePrimitives:
-          (worldAttribution.roadCurrent?.farSurfacePrimitives ?? 0) +
-          (worldAttribution.roadCurrent?.nearSurfacePrimitives ?? 0),
-        roadShoulderPrimitives: worldAttribution.roadCurrent?.shoulderPrimitives ?? 0,
-        roadMarkingPrimitives: worldAttribution.roadCurrent?.markingPrimitives ?? 0,
-        roadBridgeCollections: worldAttribution.roadCurrent?.bridgeCollections ?? 0,
-        roadConnectorJunctions: worldAttribution.roadCurrent?.connectorJunctions ?? 0,
-        trafficStreams: worldAttribution.roadCurrent?.trafficStreams ?? 0,
-        trafficCollections: worldAttribution.roadCurrent?.trafficCollections ?? 0,
-        trafficInstances:
-          worldAttribution.roadCurrent?.trafficBillboards ?? civilization?.trafficInstances ?? 0,
+        lightCells: civilization?.lightCells ?? 0,
+        lightCommands: civilization?.lightCommands ?? 0,
+        lightGpuBytes: civilization?.lightGpuBytes ?? 0,
+        roadRasterInFlight: civilizationQueue?.roadRasterInFlight ?? 0,
+        elevationGrids: civilization?.elevationGrids ?? 0,
         buildingActiveTiles: worldAttribution.buildingCurrent?.activeTiles ?? 0,
         buildingActiveBuildings: worldAttribution.buildingCurrent?.activeBuildings ?? 0,
         buildingMassingChunks: worldAttribution.buildingCurrent?.massing.chunks ?? 0,
@@ -2538,22 +2456,8 @@ export class Game {
         buildingWorkerMaxMs: civilization?.buildingWorkerMaxMs ?? 0,
         buildingUploadMaxMs: civilization?.buildingUploadMaxMs ?? 0,
         buildingVertices: civilization?.buildingVertices ?? 0,
-        streamingQueue:
-          (civilizationQueue?.roadTilesPending ?? 0) +
-          (civilizationQueue?.roadActivationsPending ?? 0) +
-          (civilizationQueue?.roadRenderBatchesPending ?? 0) +
-          (civilizationQueue?.buildingTilesPending ?? 0) +
-          (civilizationQueue?.buildingActivationsPending ?? 0) +
-          (civilizationQueue?.buildingAdmissionsPending ?? 0) +
-          (civilizationQueue?.buildingRepresentationsPending ?? 0) +
-          (civilizationQueue?.buildingChunksPending ?? 0),
-        roadRebuildQueue: civilizationQueue?.roadRenderBatchesPending ?? 0,
-        lampPhysicalPlanChanges: civilizationQueue?.lampPhysicalPlanChanges ?? 0,
-        lampDensityChanges: civilizationQueue?.lampDensityChanges ?? 0,
-        lampTileAdmissions: civilizationQueue?.lampTileAdmissions ?? 0,
-        lampTileRemovals: civilizationQueue?.lampTileRemovals ?? 0,
-        lampEmergencyTierChanges: civilizationQueue?.lampEmergencyTierChanges ?? 0,
-        lampGuardTier: civilizationQueue?.lampGuardTier ?? 0,
+        streamingQueue: civilizationQueue ? streamingQueueDepth(civilizationQueue) : 0,
+        representationQueue: civilizationQueue ? representationQueueDepth(civilizationQueue) : 0,
         jsHeapBytes: heapAtFrameEnd,
         jsHeapDeltaBytes:
           heapAtFrameStart != null && heapAtFrameEnd != null
@@ -2591,15 +2495,9 @@ export class Game {
       const warmupQueue = this.cesium?.performance.civilizationQueueTelemetry;
       const warmupCesium = this.cesium?.performance.cesiumStreamingTelemetry;
       const warmupQueueDepth =
-        (warmupQueue?.roadTilesPending ?? 0) +
-        (warmupQueue?.roadActivationsPending ?? 0) +
-        (warmupQueue?.roadRenderBatchesPending ?? 0) +
-        (warmupQueue?.buildingTilesPending ?? 0) +
-        (warmupQueue?.buildingActivationsPending ?? 0) +
-        (warmupQueue?.buildingAdmissionsPending ?? 0) +
-        (warmupQueue?.buildingRepresentationsPending ?? 0) +
-        (warmupQueue?.buildingChunksPending ?? 0) +
-        (warmupCesium?.surfaceTilesPending ?? 0);
+        (warmupQueue
+          ? streamingQueueDepth(warmupQueue) + representationQueueDepth(warmupQueue)
+          : 0) + (warmupCesium?.surfaceTilesPending ?? 0);
       if (
         capture.requireSettledQueues &&
         capture.warmupSecondsRemaining === 0 &&
@@ -3347,8 +3245,7 @@ export class Game {
     return {
       userAgent: navigator.userAgent,
       hardwareConcurrency: navigator.hardwareConcurrency,
-      deviceMemory:
-        (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null,
+      deviceMemory: (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null,
       devicePixelRatio: window.devicePixelRatio,
       visibilityState: document.visibilityState,
       screen: {
@@ -3615,15 +3512,9 @@ export class Game {
             this.cesiumGpuTimer?.milliseconds,
             this.threeGpuTimer?.milliseconds
           ),
-          streamingQueue:
-            (civilizationQueue?.roadTilesPending ?? 0) +
-            (civilizationQueue?.roadActivationsPending ?? 0) +
-            (civilizationQueue?.roadRenderBatchesPending ?? 0) +
-            (civilizationQueue?.buildingTilesPending ?? 0) +
-            (civilizationQueue?.buildingActivationsPending ?? 0) +
-            (civilizationQueue?.buildingAdmissionsPending ?? 0) +
-            (civilizationQueue?.buildingRepresentationsPending ?? 0) +
-            (civilizationQueue?.buildingChunksPending ?? 0),
+          // Off-thread representation work does not load the frame, so only
+          // main-thread streaming can make the governor blame streaming.
+          streamingQueue: civilizationQueue ? streamingQueueDepth(civilizationQueue) : 0,
           memoryPressure: (() => {
             const memory = (
               performance as Performance & {

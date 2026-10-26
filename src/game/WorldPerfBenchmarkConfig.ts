@@ -41,7 +41,6 @@ export const WORLD_PERFORMANCE_ISOLATIONS = [
   // submission is withheld.
   "nb0-baseline",
   "nb1-no-road-surface",
-  "nb2-no-road-glow",
   "nb3-no-traffic",
   "nb4-no-road-lights",
   "nb5-no-road-visuals",

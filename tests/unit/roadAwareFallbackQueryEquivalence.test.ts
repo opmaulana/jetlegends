@@ -6,7 +6,7 @@ import {
   roadAwareFallbackBuildings,
   type GeoBounds
 } from "../../src/world/buildings/RoadAwareBuildingFallback";
-import type { SemanticBuilding } from "../../src/world/buildings/BuildingSemantics";
+import type { SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
 import type { RoadGraphTile } from "../../src/world/roads/RoadGraph";
 
 function seeded(seed: number): () => number {

@@ -12,9 +12,9 @@ import {
   imageryDebugTargets
 } from "../../src/cesium/PlanetImagery";
 import {
-  headlightAlpha,
-  taillightAlpha
-} from "../../src/world/roads/ProceduralRoadRenderer";
+  headlightIntensity as headlightAlpha,
+  taillightIntensity as taillightAlpha
+} from "../../src/world/lights/NightLightLevels";
 
 /**
  * The required descent test.
@@ -285,9 +285,7 @@ describe("descending into NYC at night", () => {
     const zoomed = nightCivilizationLod(0.2, { altitudeMeters: 11_600 });
     expect(lowPass.streetLampWeight).toBeGreaterThan(0.9);
     expect(zoomed.streetLampWeight).toBeLessThan(0.3);
-    expect(zoomed.localLightInteractionWeight).toBeLessThan(
-      lowPass.localLightInteractionWeight
-    );
+    expect(zoomed.localLightInteractionWeight).toBeLessThan(lowPass.localLightInteractionWeight);
     // Never additive: no altitude makes any weight exceed the m/px ladder.
     const ungated = nightCivilizationLod(0.2);
     for (const key of Object.keys(ungated) as (keyof NightCivilizationWeights)[]) {
@@ -310,7 +308,7 @@ describe("descending into NYC at night", () => {
     expect(taillightAlpha(1, local.trafficWeight)).toBeGreaterThan(
       taillightAlpha(1, cruise.trafficWeight)
     );
-    expect(headlightAlpha(1, local.trafficWeight)).toBeLessThanOrEqual(1);
+    expect(headlightAlpha(1, local.trafficWeight)).toBeLessThanOrEqual(1.4);
   });
 
   it("publishes the envelope on the lighting state the renderers consume", () => {
@@ -320,10 +318,7 @@ describe("descending into NYC at night", () => {
       groundMetresPerPixel: mppAt(2_000 * FEET),
       altitudeMeters: 2_000 * FEET
     });
-    expect(state.perceivedCivilizationEnergy).toBeCloseTo(
-      perceivedCivilizationEnergy(state),
-      12
-    );
+    expect(state.perceivedCivilizationEnergy).toBeCloseTo(perceivedCivilizationEnergy(state), 12);
     expect(state.localTimeHours).toBeCloseTo(22, 6);
     expect(state.windowWeight).toBeGreaterThan(0.95);
   });

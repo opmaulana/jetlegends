@@ -7,11 +7,7 @@ import type { CesiumWorldSource } from "../cesium/CesiumWorldSource";
 import type { ControlLawMode } from "../aircraft/FlyByWire";
 import type { TerrainContour } from "../ui/RegionalTerrainMap";
 import type { TrainingLessonId, TrainingPhase } from "./TrainingDirector";
-import {
-  defaultRenderLayers,
-  normalizeRenderLayers,
-  type RenderLayerState
-} from "./RenderLayers";
+import { defaultRenderLayers, normalizeRenderLayers, type RenderLayerState } from "./RenderLayers";
 
 export type QualityPreset = "low" | "medium" | "high" | "ultra";
 export type UiPanel = "none" | "airports" | "settings" | "controls" | "zen" | "training";
@@ -637,57 +633,27 @@ export interface DevTelemetry {
     roadActivationMaxMs: number;
     roadSegments: number;
     connectors: number;
-    roadVertices: number;
-    roadRenderedSegments: number;
-    roadRenderedVertices: number;
-    roadTriangles: number;
-    metricRoadVertices: number;
-    metricRoadTriangles: number;
-    metricRoadDrawCalls: number;
-    roadDrawBatches: number;
+    /** Road surface raster painted by the world workers. */
+    roadRasterRequested: number;
+    roadRasterPainted: number;
+    roadRasterEmpty: number;
+    roadRasterInFlight: number;
+    roadRasterDeferred: number;
+    roadRasterFailed: number;
+    roadRasterPaintMsAverage: number;
+    /** GPU night light field: street lamps and vehicle lights. */
+    lightCells: number;
+    lightCellsUploaded: number;
+    lightCellsBuilding: number;
+    lightUploadsPending: number;
+    lightGpuBytes: number;
+    lightCommands: number;
     roadLightInstances: number;
-    generatedLampInstances: number;
-    visibleLampInstances: number;
-    candidateLampFixtures: number;
-    selectedLampFixtures: number;
-    materializedLampBillboards: number;
-    visibleLampBillboards: number;
-    connectorLampCandidates: number;
-    connectorLampSelected: number;
-    connectorLampMaterialized: number;
-    connectorLampVisible: number;
-    lampCollections: number;
-    destroyedLampCollections: number;
-    sceneLampPrimitiveOwners: number;
-    lampHorizonTiles: number;
-    lampMaterializedTiles: number;
-    lampSkippedTiles: number;
-    lampInstanceBudget: number;
-    lampGuardTier: number;
-    lampGuardTierScale: number;
-    lampEmergencyTierChanges: number;
-    lampEstimatedFixtures: number;
-    lampTriggerEligibility: number;
-    lampTriggerBudget: number;
-    lampTriggerTileCount: number;
-    lampDensityChanges: number;
-    lampPhysicalPlanChanges: number;
-    lampTileAdmissions: number;
-    lampTileRemovals: number;
-    lampAltitudeBand: number;
-    lampSpeedBand: number;
-    lampPrewarmMeters: number;
-    lampPlanPasses: number;
-    lampPlanSkippedThrottle: number;
-    lampPlanSkippedStationary: number;
-    roadRebuildQueueDepth: number;
-    eligibleLitRoads: number;
-    roadGlowSegments: number;
-    visibleRoadGlowSegments: number;
-    roadGlowVertices: number;
-    visibleRoadGlowVertices: number;
-    trafficStreams: number;
     trafficInstances: number;
+    /** Terrain height grids every feature is placed on. */
+    elevationGrids: number;
+    elevationPending: number;
+    elevationFallbacks: number;
     buildingTiles: number;
     buildingTilesLoaded: number;
     buildingTilesPending: number;

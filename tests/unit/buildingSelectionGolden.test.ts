@@ -6,7 +6,7 @@ import {
   selectTallest
 } from "../../src/world/buildings/BuildingHeightRanking";
 import { inferBuildingDimensions } from "../../src/world/buildings/BuildingSemantics";
-import type { SemanticBuilding } from "../../src/world/buildings/BuildingSemantics";
+import type { SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
 
 function building(
   id: string,
@@ -148,9 +148,7 @@ describe("structural ordered-prefix scan equivalence", () => {
       const eligibleCount = MIXED.filter(predicate).length;
       for (const capacity of [0, 1, 2, eligibleCount, eligibleCount + 1, MIXED.length + 10]) {
         const { selected } = selectEligiblePrefix(ranked, capacity, predicate);
-        expect(selected.map((b) => b.id)).toEqual(
-          referenceStructural(MIXED, capacity, predicate)
-        );
+        expect(selected.map((b) => b.id)).toEqual(referenceStructural(MIXED, capacity, predicate));
       }
     });
   }

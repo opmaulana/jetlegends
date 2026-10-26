@@ -90,12 +90,6 @@ export const RENDER_LAYER_DEFINITIONS = [
 
   // Road detail --------------------------------------------------------------
   {
-    id: "roadGlow",
-    label: "Road glow",
-    group: "Road detail",
-    hint: "Corridor glow that carries the road network at altitude."
-  },
-  {
     id: "roadLamps",
     label: "Street lamps",
     group: "Road detail",
@@ -171,7 +165,6 @@ export type RenderLayerId =
   | "buildingStructural"
   | "buildingFull"
   | "buildingObstruction"
-  | "roadGlow"
   | "roadLamps"
   | "roadTraffic"
   | "nightWindows"

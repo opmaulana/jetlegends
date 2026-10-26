@@ -565,60 +565,28 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={`${(telemetry.civilization.roadTargetRadiusMeters / 1000).toFixed(0)} / ${(telemetry.civilization.roadActualResidentRadiusMeters / 1000).toFixed(1)}`}
                 />
                 <Row
-                  label="connectors / vertices"
-                  value={`${telemetry.civilization.connectors} / ${telemetry.civilization.roadVertices}`}
+                  label="segments / connectors"
+                  value={`${telemetry.civilization.roadSegments} / ${telemetry.civilization.connectors}`}
                 />
                 <Row
-                  label="road rendered seg / vertices / triangles"
-                  value={`${telemetry.civilization.roadRenderedSegments} / ${telemetry.civilization.roadRenderedVertices} / ${telemetry.civilization.roadTriangles}`}
+                  label="road raster painted / empty / failed"
+                  value={`${telemetry.civilization.roadRasterPainted} / ${telemetry.civilization.roadRasterEmpty} / ${telemetry.civilization.roadRasterFailed}`}
                 />
                 <Row
-                  label="road draw batches"
-                  value={telemetry.civilization.roadDrawBatches.toString()}
+                  label="road raster in flight / deferred / avg ms"
+                  value={`${telemetry.civilization.roadRasterInFlight} / ${telemetry.civilization.roadRasterDeferred} / ${telemetry.civilization.roadRasterPaintMsAverage.toFixed(1)}`}
                 />
                 <Row
-                  label="lit roads / glow generated / visible"
-                  value={`${telemetry.civilization.eligibleLitRoads} / ${telemetry.civilization.roadGlowSegments} / ${telemetry.civilization.visibleRoadGlowSegments}`}
+                  label="light cells resident / uploaded / building"
+                  value={`${telemetry.civilization.lightCells} / ${telemetry.civilization.lightCellsUploaded} / ${telemetry.civilization.lightCellsBuilding}`}
                 />
                 <Row
-                  label="lamp fixtures candidate / selected"
-                  value={`${telemetry.civilization.candidateLampFixtures} / ${telemetry.civilization.selectedLampFixtures}`}
+                  label="light uploads pending / commands / GPU MB"
+                  value={`${telemetry.civilization.lightUploadsPending} / ${telemetry.civilization.lightCommands} / ${(telemetry.civilization.lightGpuBytes / 1_048_576).toFixed(1)}`}
                 />
                 <Row
-                  label="lamp billboards materialized / visible"
-                  value={`${telemetry.civilization.materializedLampBillboards} / ${telemetry.civilization.visibleLampBillboards}`}
-                />
-                <Row
-                  label="connector lamps cand / sel / mat / vis"
-                  value={`${telemetry.civilization.connectorLampCandidates} / ${telemetry.civilization.connectorLampSelected} / ${telemetry.civilization.connectorLampMaterialized} / ${telemetry.civilization.connectorLampVisible}`}
-                />
-                <Row
-                  label="lamp collections / horizon / skipped"
-                  value={`${telemetry.civilization.lampCollections} / ${telemetry.civilization.lampHorizonTiles} / ${telemetry.civilization.lampSkippedTiles}`}
-                />
-                <Row
-                  label="lamp scene owners / destroyed"
-                  value={`${telemetry.civilization.sceneLampPrimitiveOwners} / ${telemetry.civilization.destroyedLampCollections}`}
-                />
-                <Row
-                  label="lamp altitude / speed / prewarm km"
-                  value={`${telemetry.civilization.lampAltitudeBand} / ${telemetry.civilization.lampSpeedBand} / ${(telemetry.civilization.lampPrewarmMeters / 1000).toFixed(1)}`}
-                />
-                <Row
-                  label="lamp guard tier / scale / cap"
-                  value={`${telemetry.civilization.lampGuardTier} / ${telemetry.civilization.lampGuardTierScale.toFixed(3)} / ${telemetry.civilization.lampInstanceBudget}`}
-                />
-                <Row
-                  label="lamp plan / density / emergency changes"
-                  value={`${telemetry.civilization.lampPhysicalPlanChanges} / ${telemetry.civilization.lampDensityChanges} / ${telemetry.civilization.lampEmergencyTierChanges}`}
-                />
-                <Row
-                  label="lamp admissions / removals / road queue"
-                  value={`${telemetry.civilization.lampTileAdmissions} / ${telemetry.civilization.lampTileRemovals} / ${telemetry.civilization.roadRebuildQueueDepth}`}
-                />
-                <Row
-                  label="metric road vertices / triangles / calls"
-                  value={`${telemetry.civilization.metricRoadVertices} / ${telemetry.civilization.metricRoadTriangles} / ${telemetry.civilization.metricRoadDrawCalls}`}
+                  label="elevation grids / pending / fallbacks"
+                  value={`${telemetry.civilization.elevationGrids} / ${telemetry.civilization.elevationPending} / ${telemetry.civilization.elevationFallbacks}`}
                 />
                 <Row
                   label="building tiles / features"
@@ -693,16 +661,8 @@ export function DevTelemetryPanel(): JSX.Element | null {
                   value={telemetry.renderProfile.threeDrawCalls.toString()}
                 />
                 <Row
-                  label="road lights"
-                  value={telemetry.civilization.roadLightInstances.toString()}
-                />
-                <Row
-                  label="road glow vertices"
-                  value={telemetry.civilization.roadGlowVertices.toLocaleString()}
-                />
-                <Row
-                  label="traffic streams / instances"
-                  value={`${telemetry.civilization.trafficStreams} / ${telemetry.civilization.trafficInstances}`}
+                  label="street lamps / vehicle lights"
+                  value={`${telemetry.civilization.roadLightInstances.toLocaleString()} / ${telemetry.civilization.trafficInstances.toLocaleString()}`}
                 />
                 <Row
                   label="procedural / generated buildings"

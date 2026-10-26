@@ -15,20 +15,15 @@ describe("performance benchmark capture", () => {
         gpuMs: frameMs * 0.8,
         drawCalls: 100,
         triangles: 20_000,
-        roadVertices: 4_000,
-        roadTriangles: 8_000,
+        roadLightInstances: 1_200,
+        trafficInstances: 300,
         cesiumCommands: 80,
         cesiumPrimitives: 30,
-        candidateLampFixtures: 1_000,
-        selectedLampFixtures: 600,
-        materializedLampBillboards: 600,
-        visibleLampBillboards: 240,
-        connectorLampCandidates: 100,
-        connectorLampSelected: 60,
-        connectorLampMaterialized: 60,
-        lampCollections: 12,
-        materializedLampTiles: 12,
-        visibleRoadGlowSegments: 90,
+        lightCells: 12,
+        lightCommands: 9,
+        lightGpuBytes: index === 70 ? 6_000_000 : 4_000_000,
+        roadRasterInFlight: index === 10 ? 7 : 0,
+        elevationGrids: 64,
         buildingActiveTiles: 8,
         buildingActiveBuildings: 640,
         buildingMassingChunks: 8,
@@ -39,13 +34,7 @@ describe("performance benchmark capture", () => {
         buildingFullBuildings: 48,
         buildingVertices: 8_000,
         streamingQueue: 2,
-        roadRebuildQueue: 0,
-        lampPhysicalPlanChanges: 10,
-        lampDensityChanges: 20,
-        lampTileAdmissions: 30,
-        lampTileRemovals: 4,
-        lampEmergencyTierChanges: 0,
-        lampGuardTier: index < 50 ? 0 : 1,
+        representationQueue: index < 3 ? 5 : 0,
         jsHeapBytes: 100_000_000,
         terrainSse: 4,
         osmBuildingSse: 20,
@@ -75,16 +64,13 @@ describe("performance benchmark capture", () => {
     expect(result.drawCalls).toBe(100);
     expect(result.cesiumCommands).toBe(80);
     expect(result.cesiumPrimitives).toBe(30);
-    expect(result.candidateLampFixtures).toBe(1_000);
-    expect(result.selectedLampFixtures).toBe(600);
-    expect(result.materializedLampBillboards).toBe(600);
-    expect(result.visibleLampBillboards).toBe(240);
-    expect(result.connectorLampCandidates).toBe(100);
-    expect(result.connectorLampSelected).toBe(60);
-    expect(result.connectorLampMaterialized).toBe(60);
-    expect(result.lampCollections).toBe(12);
-    expect(result.materializedLampTiles).toBe(12);
-    expect(result.visibleRoadGlowSegments).toBe(90);
+    expect(result.roadLightInstances).toBe(1_200);
+    expect(result.trafficInstances).toBe(300);
+    expect(result.lightCells).toBe(12);
+    expect(result.lightCommands).toBe(9);
+    expect(result.maximumLightGpuBytes).toBe(6_000_000);
+    expect(result.maximumRoadRasterInFlight).toBe(7);
+    expect(result.elevationGrids).toBe(64);
     expect(result.buildingActiveTiles).toBe(8);
     expect(result.buildingActiveBuildings).toBe(640);
     expect(result.buildingMassingChunks).toBe(8);
@@ -97,14 +83,8 @@ describe("performance benchmark capture", () => {
     expect(result.gpuP99Ms).toBe(6.4);
     expect(result.gpuSampleFrames).toBe(100);
     expect(result.gpuSampleCoverage).toBe(1);
-    expect(result.roadRebuildQueueNonZeroSamples).toBe(0);
-    expect(result.maximumRoadRebuildQueue).toBe(0);
-    expect(result.lampPhysicalPlanChangeDelta).toBe(0);
-    expect(result.lampDensityChangeDelta).toBe(0);
-    expect(result.lampTileAdmissionDelta).toBe(0);
-    expect(result.lampTileRemovalDelta).toBe(0);
-    expect(result.lampEmergencyTierChangeDelta).toBe(0);
-    expect(result.lampGuardTierChangesObserved).toBe(1);
+    expect(result.representationQueueNonZeroSamples).toBe(3);
+    expect(result.maximumRepresentationQueue).toBe(5);
     expect(result.longFrameDistribution).toEqual({
       over16_67Ms: 1,
       over25Ms: 0,
@@ -140,17 +120,9 @@ describe("performance benchmark capture", () => {
         gpuMs: null,
         drawCalls: 100,
         triangles: 20_000,
-        roadVertices: 4_000,
-        roadTriangles: 8_000,
         buildingVertices: 8_000,
         streamingQueue: 0,
-        roadRebuildQueue: 0,
-        lampPhysicalPlanChanges: 0,
-        lampDensityChanges: 0,
-        lampTileAdmissions: 0,
-        lampTileRemovals: 0,
-        lampEmergencyTierChanges: 0,
-        lampGuardTier: 0,
+        representationQueue: 0,
         jsHeapBytes: null,
         terrainSse: 4,
         osmBuildingSse: 20,
@@ -266,17 +238,9 @@ describe("performance benchmark capture", () => {
           churnCounters: { roadActivations: 13, trafficBuilds: 7 },
           drawCalls: 0,
           triangles: 0,
-          roadVertices: 0,
-          roadTriangles: 0,
           buildingVertices: 0,
           streamingQueue: 0,
-          roadRebuildQueue: 0,
-          lampPhysicalPlanChanges: 0,
-          lampDensityChanges: 0,
-          lampTileAdmissions: 0,
-          lampTileRemovals: 0,
-          lampEmergencyTierChanges: 0,
-          lampGuardTier: 0,
+          representationQueue: 0,
           jsHeapBytes: null,
           terrainSse: 0,
           osmBuildingSse: 0,

@@ -1,9 +1,11 @@
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
+// @ts-expect-error server-side world module intentionally has no declaration bundle
 import { createDevWorldService } from "../../scripts/world/dev-world-service.mjs";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
+// @ts-expect-error server-side world module intentionally has no declaration bundle
 import { encodeSemanticTile } from "../../scripts/world/jlst.mjs";
 
 const REVISION = "jl-overture-2026-07-22.0-c1";
@@ -167,9 +169,7 @@ describe("dev world service", () => {
   });
 
   it("404s an unknown revision instead of reading outside the cache", async () => {
-    const response = await fetch(
-      `${base.replace(REVISION, "..")}/objects/roads/13/4084/2722.jlst`
-    );
+    const response = await fetch(`${base.replace(REVISION, "..")}/objects/roads/13/4084/2722.jlst`);
     expect(response.status).toBe(404);
   });
 });

@@ -1,5 +1,5 @@
 import { inferBuildingDimensions } from "./BuildingSemantics";
-import type { SemanticBuilding } from "./BuildingSemantics";
+import type { SemanticBuilding } from "./BuildingGraph";
 
 /**
  * Tallest-first ordering with a deterministic identifier tie-break.
@@ -14,9 +14,7 @@ import type { SemanticBuilding } from "./BuildingSemantics";
  * original inline comparator did. That removes the allocation amplification
  * without altering the resulting order.
  */
-export function rankBuildingsByHeight(
-  identities: readonly SemanticBuilding[]
-): SemanticBuilding[] {
+export function rankBuildingsByHeight(identities: readonly SemanticBuilding[]): SemanticBuilding[] {
   const heights = new Map<SemanticBuilding, number>();
   for (const building of identities) {
     heights.set(building, inferBuildingDimensions(building).heightMeters);

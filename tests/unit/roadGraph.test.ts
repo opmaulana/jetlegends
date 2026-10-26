@@ -1,21 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   RoadGraph,
-  ROAD_SURFACE_BIAS_METERS,
-  buildMetricRoadRibbon,
   activeRoadFlags,
   deterministicRoadLightSamples,
   deterministicRoadLightFixtures,
   roadLightingProfile,
   resolveRoadWidth,
   roadLightingProbability,
-  roadLodFor,
-  metricRoadSectionCenter,
-  metricRoadSectionWidth,
-  roadPixelWidth,
-  roadSurfaceEnabledAt,
   roadSurfaceAt,
-  surfaceAnchoredHeight,
   type RoadSegment
 } from "../../src/world/roads";
 
@@ -77,68 +69,6 @@ describe("RoadGraph", () => {
         surfaceRules: [{ value: "cobblestone" as never }]
       })
     ).toBe("unknown");
-  });
-
-  it("uses projected road width rather than altitude", () => {
-    expect(roadLodFor("motorway", 16, 100)).toBe("far");
-    expect(roadLodFor("motorway", 16, 17.3)).not.toBe("hidden");
-    expect(roadLodFor("service", 4, 17.3)).toBe("hidden");
-    expect(roadLodFor("residential", 6, 1)).toBe("near");
-  });
-
-  it("never lets refresh pressure erase locally resolvable drivable roads", () => {
-    expect(roadSurfaceEnabledAt("residential", 0.2, "low", 0.35)).toBe(true);
-    expect(roadSurfaceEnabledAt("service", 0.2, "high", 0.35)).toBe(true);
-    expect(roadSurfaceEnabledAt("service", 20, "high", 0.35)).toBe(false);
-    expect(roadSurfaceEnabledAt("path", 0.2, "high", 1)).toBe(false);
-  });
-
-  it("preserves meaningful class width differences at the 0.2 m/px regression pose", () => {
-    expect(roadPixelWidth(16, 0.2)).toBe(64);
-    expect(roadPixelWidth(11, 0.2)).toBe(55);
-    expect(roadPixelWidth(6, 0.2)).toBe(30);
-    expect(roadPixelWidth(4, 0.2)).toBe(20);
-  });
-
-  it("builds a physical near-road width independent of MPP, viewport and DPR", () => {
-    const centerline = [
-      { xMeters: 0, yMeters: 0 },
-      { xMeters: 40, yMeters: 0 },
-      { xMeters: 55, yMeters: 12 }
-    ];
-    const first = buildMetricRoadRibbon(centerline, 6);
-    // There are deliberately no camera/screen parameters in the metric path.
-    const second = buildMetricRoadRibbon(centerline, 6);
-    expect(second).toEqual(first);
-    for (let sectionIndex = 0; sectionIndex < first.joinKinds.length; sectionIndex += 1) {
-      expect(metricRoadSectionWidth(first, sectionIndex)).toBeGreaterThanOrEqual(6 - 1e-8);
-      const center = metricRoadSectionCenter(first, sectionIndex)!;
-      const sourceIndex = first.vertices[sectionIndex * 2].centerlineIndex;
-      expect(center.xMeters).toBeCloseTo(centerline[sourceIndex].xMeters, 10);
-      expect(center.yMeters).toBeCloseTo(centerline[sourceIndex].yMeters, 10);
-    }
-  });
-
-  it("bounds sharp road joins and bevels instead of producing spikes", () => {
-    const ribbon = buildMetricRoadRibbon(
-      [
-        { xMeters: 0, yMeters: 0 },
-        { xMeters: 20, yMeters: 0 },
-        { xMeters: 0.5, yMeters: 0.5 }
-      ],
-      8,
-      2
-    );
-    expect(ribbon.joinKinds).toContain("bevel");
-    for (let section = 0; section < ribbon.joinKinds.length; section += 1) {
-      expect(metricRoadSectionWidth(ribbon, section)).toBeLessThanOrEqual(16.000001);
-    }
-  });
-
-  it("uses a centimetre-scale surface bias on sampled terrain", () => {
-    expect(ROAD_SURFACE_BIAS_METERS).toBeLessThan(0.1);
-    expect(surfaceAnchoredHeight(4, -28)).toBeCloseTo(-28 + ROAD_SURFACE_BIAS_METERS, 8);
-    expect(surfaceAnchoredHeight(4, undefined)).toBeCloseTo(4 + ROAD_SURFACE_BIAS_METERS, 8);
   });
 
   it("places stable road lights by arc length and keeps rural tracks dark", () => {

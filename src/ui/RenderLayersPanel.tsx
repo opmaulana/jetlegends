@@ -117,8 +117,16 @@ export function RenderLayersPanel(): JSX.Element | null {
         <span title="Resident Overture city triangles, GPU instancing expanded">
           city△ <b>{civilization ? civilization.buildingTriangles.toLocaleString() : "—"}</b>
         </span>
-        <span title="Resident Overture road surface triangles">
-          road△ <b>{civilization ? civilization.roadTriangles.toLocaleString() : "—"}</b>
+        <span title="Road raster tiles painted by the world workers">
+          roads <b>{civilization ? civilization.roadRasterPainted.toLocaleString() : "—"}</b>
+        </span>
+        <span title="Street lamps and vehicle lights in the GPU light field">
+          lights{" "}
+          <b>
+            {civilization
+              ? (civilization.roadLightInstances + civilization.trafficInstances).toLocaleString()
+              : "—"}
+          </b>
         </span>
         <span title="Cesium OSM Buildings tileset, selected triangles">
           osm△ <b>{civilization ? civilization.cesiumTriangles.toLocaleString() : "—"}</b>
@@ -129,7 +137,7 @@ export function RenderLayersPanel(): JSX.Element | null {
       </div>
 
       <div className="layerPanel__legend">
-        <em>drawn: fps · cmds · prims — resident: △ · chunks · bldgs</em>
+        <em>drawn: fps · cmds · prims — resident: △ · chunks · roads · lights · bldgs</em>
       </div>
 
       {/*

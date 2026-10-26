@@ -9,7 +9,7 @@ import {
   warmSpawnWorld
 } from "../../src/world/semantic/SpawnWorldCoordinator";
 import { WorldTileAvailability } from "../../src/world/semantic/WorldTileAvailability";
-import { isPavedTransport } from "../../src/cesium/SemanticCivilizationSystem";
+import { isPavedTransport } from "../../src/world/roads";
 import { semanticTileKey, webMercatorTileFor } from "../../src/world/semantic/SemanticWorld";
 
 const EGLL = { latitude: 51.47, longitude: -0.4543 };

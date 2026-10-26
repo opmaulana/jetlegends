@@ -104,34 +104,16 @@ export interface PerformanceBenchmarkFrame {
   gpuMs: number | null;
   drawCalls: number;
   triangles: number;
-  roadVertices: number;
-  roadTriangles: number;
+  /** Street lamps and vehicle lights resident in the GPU light field. */
   roadLightInstances?: number;
+  trafficInstances?: number;
   cesiumCommands?: number;
   cesiumPrimitives?: number;
-  candidateLampFixtures?: number;
-  selectedLampFixtures?: number;
-  materializedLampBillboards?: number;
-  visibleLampBillboards?: number;
-  connectorLampCandidates?: number;
-  connectorLampSelected?: number;
-  connectorLampMaterialized?: number;
-  lampCollections?: number;
-  destroyedLampCollections?: number;
-  sceneLampPrimitiveOwners?: number;
-  materializedLampTiles?: number;
-  visibleRoadGlowSegments?: number;
-  roadGlowVertices?: number;
-  roadGlowPrimitives?: number;
-  roadCheapCorridorCollections?: number;
-  roadSurfacePrimitives?: number;
-  roadShoulderPrimitives?: number;
-  roadMarkingPrimitives?: number;
-  roadBridgeCollections?: number;
-  roadConnectorJunctions?: number;
-  trafficStreams?: number;
-  trafficCollections?: number;
-  trafficInstances?: number;
+  lightCells?: number;
+  lightCommands?: number;
+  lightGpuBytes?: number;
+  roadRasterInFlight?: number;
+  elevationGrids?: number;
   buildingActiveTiles?: number;
   buildingActiveBuildings?: number;
   buildingMassingChunks?: number;
@@ -151,13 +133,11 @@ export interface PerformanceBenchmarkFrame {
   buildingUploadMaxMs?: number;
   buildingVertices: number;
   streamingQueue: number;
-  roadRebuildQueue: number;
-  lampPhysicalPlanChanges: number;
-  lampDensityChanges: number;
-  lampTileAdmissions: number;
-  lampTileRemovals: number;
-  lampEmergencyTierChanges: number;
-  lampGuardTier: number;
+  /**
+   * Representation work behind the streams: raster paints, light cell builds
+   * and uploads, height grids, and building admissions parked on ground.
+   */
+  representationQueue: number;
   jsHeapBytes: number | null;
   jsHeapDeltaBytes?: number | null;
   cpuStages?: Partial<Record<PerformanceCpuStage, number>>;
@@ -211,34 +191,15 @@ export interface PerformanceBenchmarkResult {
   gpuTimingModel: "concurrent-context-max";
   drawCalls: number;
   triangles: number;
-  roadVertices: number;
-  roadTriangles: number;
   roadLightInstances: number;
+  trafficInstances: number;
   cesiumCommands: number;
   cesiumPrimitives: number;
-  candidateLampFixtures: number;
-  selectedLampFixtures: number;
-  materializedLampBillboards: number;
-  visibleLampBillboards: number;
-  connectorLampCandidates: number;
-  connectorLampSelected: number;
-  connectorLampMaterialized: number;
-  lampCollections: number;
-  destroyedLampCollections: number;
-  sceneLampPrimitiveOwners: number;
-  materializedLampTiles: number;
-  visibleRoadGlowSegments: number;
-  roadGlowVertices: number;
-  roadGlowPrimitives: number;
-  roadCheapCorridorCollections: number;
-  roadSurfacePrimitives: number;
-  roadShoulderPrimitives: number;
-  roadMarkingPrimitives: number;
-  roadBridgeCollections: number;
-  roadConnectorJunctions: number;
-  trafficStreams: number;
-  trafficCollections: number;
-  trafficInstances: number;
+  lightCells: number;
+  lightCommands: number;
+  maximumLightGpuBytes: number;
+  maximumRoadRasterInFlight: number;
+  elevationGrids: number;
   buildingActiveTiles: number;
   buildingActiveBuildings: number;
   buildingMassingChunks: number;
@@ -258,14 +219,8 @@ export interface PerformanceBenchmarkResult {
   buildingUploadMaxMs: number;
   buildingVertices: number;
   maximumStreamingQueue: number;
-  roadRebuildQueueNonZeroSamples: number;
-  maximumRoadRebuildQueue: number;
-  lampPhysicalPlanChangeDelta: number;
-  lampDensityChangeDelta: number;
-  lampTileAdmissionDelta: number;
-  lampTileRemovalDelta: number;
-  lampEmergencyTierChangeDelta: number;
-  lampGuardTierChangesObserved: number;
+  representationQueueNonZeroSamples: number;
+  maximumRepresentationQueue: number;
   medianJsHeapBytes: number | null;
   heapGrowthP95Bytes: number | null;
   inferredGcFrames: number;
@@ -634,18 +589,6 @@ export function summarizePerformanceBenchmark(
     )
   ];
   const last = frames.at(-1)?.frameBudget;
-  const firstLamp = frames[0];
-  const lastLamp = frames.at(-1);
-  const counterDelta = (
-    key: keyof Pick<
-      PerformanceBenchmarkFrame,
-      | "lampPhysicalPlanChanges"
-      | "lampDensityChanges"
-      | "lampTileAdmissions"
-      | "lampTileRemovals"
-      | "lampEmergencyTierChanges"
-    >
-  ): number => Math.max(0, (lastLamp?.[key] ?? 0) - (firstLamp?.[key] ?? 0));
   return {
     benchmark,
     quality,
@@ -687,68 +630,15 @@ export function summarizePerformanceBenchmark(
     gpuTimingModel: "concurrent-context-max",
     drawCalls: Math.round(average(frames.map((frame) => frame.drawCalls))),
     triangles: Math.round(average(frames.map((frame) => frame.triangles))),
-    roadVertices: Math.round(average(frames.map((frame) => frame.roadVertices))),
-    roadTriangles: Math.round(average(frames.map((frame) => frame.roadTriangles))),
     roadLightInstances: Math.round(average(frames.map((frame) => frame.roadLightInstances ?? 0))),
+    trafficInstances: Math.round(average(frames.map((frame) => frame.trafficInstances ?? 0))),
     cesiumCommands: Math.round(average(frames.map((frame) => frame.cesiumCommands ?? 0))),
     cesiumPrimitives: Math.round(average(frames.map((frame) => frame.cesiumPrimitives ?? 0))),
-    candidateLampFixtures: Math.round(
-      average(frames.map((frame) => frame.candidateLampFixtures ?? 0))
-    ),
-    selectedLampFixtures: Math.round(
-      average(frames.map((frame) => frame.selectedLampFixtures ?? 0))
-    ),
-    materializedLampBillboards: Math.round(
-      average(frames.map((frame) => frame.materializedLampBillboards ?? 0))
-    ),
-    visibleLampBillboards: Math.round(
-      average(frames.map((frame) => frame.visibleLampBillboards ?? 0))
-    ),
-    connectorLampCandidates: Math.round(
-      average(frames.map((frame) => frame.connectorLampCandidates ?? 0))
-    ),
-    connectorLampSelected: Math.round(
-      average(frames.map((frame) => frame.connectorLampSelected ?? 0))
-    ),
-    connectorLampMaterialized: Math.round(
-      average(frames.map((frame) => frame.connectorLampMaterialized ?? 0))
-    ),
-    lampCollections: Math.round(average(frames.map((frame) => frame.lampCollections ?? 0))),
-    destroyedLampCollections: Math.round(
-      average(frames.map((frame) => frame.destroyedLampCollections ?? 0))
-    ),
-    sceneLampPrimitiveOwners: Math.round(
-      average(frames.map((frame) => frame.sceneLampPrimitiveOwners ?? 0))
-    ),
-    materializedLampTiles: Math.round(
-      average(frames.map((frame) => frame.materializedLampTiles ?? 0))
-    ),
-    visibleRoadGlowSegments: Math.round(
-      average(frames.map((frame) => frame.visibleRoadGlowSegments ?? 0))
-    ),
-    roadGlowVertices: Math.round(average(frames.map((frame) => frame.roadGlowVertices ?? 0))),
-    roadGlowPrimitives: Math.round(average(frames.map((frame) => frame.roadGlowPrimitives ?? 0))),
-    roadCheapCorridorCollections: Math.round(
-      average(frames.map((frame) => frame.roadCheapCorridorCollections ?? 0))
-    ),
-    roadSurfacePrimitives: Math.round(
-      average(frames.map((frame) => frame.roadSurfacePrimitives ?? 0))
-    ),
-    roadShoulderPrimitives: Math.round(
-      average(frames.map((frame) => frame.roadShoulderPrimitives ?? 0))
-    ),
-    roadMarkingPrimitives: Math.round(
-      average(frames.map((frame) => frame.roadMarkingPrimitives ?? 0))
-    ),
-    roadBridgeCollections: Math.round(
-      average(frames.map((frame) => frame.roadBridgeCollections ?? 0))
-    ),
-    roadConnectorJunctions: Math.round(
-      average(frames.map((frame) => frame.roadConnectorJunctions ?? 0))
-    ),
-    trafficStreams: Math.round(average(frames.map((frame) => frame.trafficStreams ?? 0))),
-    trafficCollections: Math.round(average(frames.map((frame) => frame.trafficCollections ?? 0))),
-    trafficInstances: Math.round(average(frames.map((frame) => frame.trafficInstances ?? 0))),
+    lightCells: Math.round(average(frames.map((frame) => frame.lightCells ?? 0))),
+    lightCommands: Math.round(average(frames.map((frame) => frame.lightCommands ?? 0))),
+    maximumLightGpuBytes: Math.max(0, ...frames.map((frame) => frame.lightGpuBytes ?? 0)),
+    maximumRoadRasterInFlight: Math.max(0, ...frames.map((frame) => frame.roadRasterInFlight ?? 0)),
+    elevationGrids: Math.round(average(frames.map((frame) => frame.elevationGrids ?? 0))),
     buildingActiveTiles: Math.round(average(frames.map((frame) => frame.buildingActiveTiles ?? 0))),
     buildingActiveBuildings: Math.round(
       average(frames.map((frame) => frame.buildingActiveBuildings ?? 0))
@@ -783,17 +673,9 @@ export function summarizePerformanceBenchmark(
     buildingUploadMaxMs: Math.max(0, ...frames.map((frame) => frame.buildingUploadMaxMs ?? 0)),
     buildingVertices: Math.round(average(frames.map((frame) => frame.buildingVertices))),
     maximumStreamingQueue: Math.max(0, ...frames.map((frame) => frame.streamingQueue)),
-    roadRebuildQueueNonZeroSamples: frames.filter((frame) => frame.roadRebuildQueue > 0).length,
-    maximumRoadRebuildQueue: Math.max(0, ...frames.map((frame) => frame.roadRebuildQueue)),
-    lampPhysicalPlanChangeDelta: counterDelta("lampPhysicalPlanChanges"),
-    lampDensityChangeDelta: counterDelta("lampDensityChanges"),
-    lampTileAdmissionDelta: counterDelta("lampTileAdmissions"),
-    lampTileRemovalDelta: counterDelta("lampTileRemovals"),
-    lampEmergencyTierChangeDelta: counterDelta("lampEmergencyTierChanges"),
-    lampGuardTierChangesObserved: Math.max(
-      0,
-      new Set(frames.map((frame) => frame.lampGuardTier)).size - 1
-    ),
+    representationQueueNonZeroSamples: frames.filter((frame) => frame.representationQueue > 0)
+      .length,
+    maximumRepresentationQueue: Math.max(0, ...frames.map((frame) => frame.representationQueue)),
     medianJsHeapBytes: heapBytes.length ? percentile(heapBytes, 0.5) : null,
     heapGrowthP95Bytes: heapDeltas.length ? percentile(heapDeltas, 0.95) : null,
     inferredGcFrames: heapDeltas.filter((delta) => delta < -1_000_000).length,

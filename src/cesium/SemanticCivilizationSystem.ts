@@ -50,17 +50,19 @@ import {
   buildingOwnershipTelemetry
 } from "../world/buildings/BuildingGraph";
 import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
-import {
-  ProceduralRoadRenderer,
-  ROAD_RENDER_BATCH_LIMITS,
-  RoadGraphStreamer,
-  readRoadBatchingArm,
-  type RoadBatchingArm,
-  type RoadGraphTile,
-  type RoadRelevanceTelemetry
-} from "../world/roads";
-import { WorldRelevanceField, type WorldRelevanceTelemetry } from "../world/relevance";
+import { RoadGraphStreamer, trafficActivityAt, type RoadGraphTile } from "../world/roads";
 import { TerrainElevationService } from "./elevation/TerrainElevationService";
+import { RoadSurfaceLayer, type RoadLeafAvailability } from "./roads/RoadSurfaceImageryProvider";
+import { createRoadLeafAvailability } from "./roads/RoadLeafAvailability";
+import { CityLightField } from "./lights/CityLightField";
+import { CityLightResidency } from "./lights/CityLightResidency";
+import {
+  headlightIntensity,
+  lampIntensity,
+  lightExtinction,
+  taillightIntensity
+} from "../world/lights/NightLightLevels";
+import type { NightLightingState } from "../world/night";
 import {
   InlineWorldWorker,
   WorldWorkerPool,
@@ -102,8 +104,6 @@ export interface SemanticCivilizationFrame {
 
 export interface SemanticCivilizationTelemetry {
   worldPerformanceIsolation: WorldPerformanceIsolation;
-  worldRelevance: Readonly<WorldRelevanceTelemetry>;
-  roadRelevance: Readonly<RoadRelevanceTelemetry>;
   /** Global-addressable identity; undefined for indexed-static packs. */
   worldRevision?: string;
   coverageMode: string;
@@ -154,57 +154,27 @@ export interface SemanticCivilizationTelemetry {
   roadActivationMaxMs: number;
   roadSegments: number;
   connectors: number;
-  roadVertices: number;
-  roadRenderedSegments: number;
-  roadRenderedVertices: number;
-  roadTriangles: number;
-  metricRoadVertices: number;
-  metricRoadTriangles: number;
-  metricRoadDrawCalls: number;
-  roadDrawBatches: number;
+  /** Road surface raster painted by the world workers (an imagery layer). */
+  roadRasterRequested: number;
+  roadRasterPainted: number;
+  roadRasterEmpty: number;
+  roadRasterInFlight: number;
+  roadRasterDeferred: number;
+  roadRasterFailed: number;
+  roadRasterPaintMsAverage: number;
+  /** GPU night light field. */
+  lightCells: number;
+  lightCellsUploaded: number;
+  lightCellsBuilding: number;
+  lightUploadsPending: number;
+  lightGpuBytes: number;
+  lightCommands: number;
   roadLightInstances: number;
-  generatedLampInstances: number;
-  visibleLampInstances: number;
-  candidateLampFixtures: number;
-  selectedLampFixtures: number;
-  materializedLampBillboards: number;
-  visibleLampBillboards: number;
-  connectorLampCandidates: number;
-  connectorLampSelected: number;
-  connectorLampMaterialized: number;
-  connectorLampVisible: number;
-  lampCollections: number;
-  destroyedLampCollections: number;
-  sceneLampPrimitiveOwners: number;
-  lampHorizonTiles: number;
-  lampMaterializedTiles: number;
-  lampSkippedTiles: number;
-  lampInstanceBudget: number;
-  lampGuardTier: number;
-  lampGuardTierScale: number;
-  lampEmergencyTierChanges: number;
-  lampEstimatedFixtures: number;
-  lampTriggerEligibility: number;
-  lampTriggerBudget: number;
-  lampTriggerTileCount: number;
-  lampDensityChanges: number;
-  lampPhysicalPlanChanges: number;
-  lampTileAdmissions: number;
-  lampTileRemovals: number;
-  lampAltitudeBand: number;
-  lampSpeedBand: number;
-  lampPrewarmMeters: number;
-  lampPlanPasses: number;
-  lampPlanSkippedThrottle: number;
-  lampPlanSkippedStationary: number;
-  roadRebuildQueueDepth: number;
-  eligibleLitRoads: number;
-  roadGlowSegments: number;
-  visibleRoadGlowSegments: number;
-  roadGlowVertices: number;
-  visibleRoadGlowVertices: number;
-  trafficStreams: number;
   trafficInstances: number;
+  /** Terrain height grids every feature is placed on. */
+  elevationGrids: number;
+  elevationPending: number;
+  elevationFallbacks: number;
   buildingTiles: number;
   buildingTilesLoaded: number;
   buildingTilesPending: number;
@@ -311,8 +281,7 @@ export interface CivilizationFrameProfile {
   generated: number;
   representationScan: number;
   representationApply: number;
-  worldRelevance: number;
-  roadRenderer: number;
+  roadsAndLights: number;
   buildingBudget: number;
   buildingNight: number;
   osmBuildingNight: number;
@@ -323,18 +292,46 @@ export interface CivilizationFrameProfile {
 export interface SemanticCivilizationQueueTelemetry {
   roadTilesPending: number;
   roadActivationsPending: number;
-  roadRenderBatchesPending: number;
+  /** Road raster tiles being painted by the workers. */
+  roadRasterInFlight: number;
   buildingTilesPending: number;
   buildingActivationsPending: number;
   buildingAdmissionsPending: number;
   buildingRepresentationsPending: number;
   buildingChunksPending: number;
-  lampPhysicalPlanChanges: number;
-  lampDensityChanges: number;
-  lampTileAdmissions: number;
-  lampTileRemovals: number;
-  lampEmergencyTierChanges: number;
-  lampGuardTier: number;
+  /** Admissions parked until their ground heights arrive. */
+  buildingGroundDeferred: number;
+  lightCellsBuilding: number;
+  lightUploadsPending: number;
+  /** Terrain tiles queued, requesting, or being rasterised into height grids. */
+  elevationPending: number;
+}
+
+/** Main-thread streaming work: semantic tiles, activations, admissions, chunk uploads. */
+export function streamingQueueDepth(queue: SemanticCivilizationQueueTelemetry): number {
+  return (
+    queue.roadTilesPending +
+    queue.roadActivationsPending +
+    queue.buildingTilesPending +
+    queue.buildingActivationsPending +
+    queue.buildingAdmissionsPending +
+    queue.buildingRepresentationsPending +
+    queue.buildingChunksPending
+  );
+}
+
+/**
+ * Representation work behind the streams, mostly off-thread: raster paints,
+ * light cell builds and uploads, height grids, and admissions parked on ground.
+ */
+export function representationQueueDepth(queue: SemanticCivilizationQueueTelemetry): number {
+  return (
+    queue.roadRasterInFlight +
+    queue.lightCellsBuilding +
+    queue.lightUploadsPending +
+    queue.elevationPending +
+    queue.buildingGroundDeferred
+  );
 }
 
 interface CesiumRenderStatistics {
@@ -372,48 +369,6 @@ export const MAX_BUILDING_IDENTITIES_PER_ADMISSION = 7_500;
  * Regional packs carry no subtype at all, so an absent value means road and
  * their rendering is bit-for-bit unchanged.
  */
-export function isPavedTransport(segment: RoadGraphTile["segments"][number]): boolean {
-  const subtype = segment.transportSubtype;
-  return subtype === undefined || subtype === "road";
-}
-
-export function splitRoadRenderTiles(
-  tile: RoadGraphTile,
-  arm: RoadBatchingArm = readRoadBatchingArm()
-): RoadGraphTile[] {
-  const limits = ROAD_RENDER_BATCH_LIMITS[arm];
-  const batches: RoadGraphTile[] = [];
-  let segments: RoadGraphTile["segments"] = [];
-  let vertices = 0;
-  const flush = () => {
-    if (segments.length === 0) return;
-    const connectorIds = new Set(
-      segments.flatMap((segment) => segment.connectorRefs.map((reference) => reference.connectorId))
-    );
-    batches.push({
-      segments,
-      connectors: tile.connectors.filter((connector) => connectorIds.has(connector.id))
-    });
-    segments = [];
-    vertices = 0;
-  };
-  for (const segment of tile.segments) {
-    // Non-paved transport stays in the RoadGraph (topology, routing, semantics)
-    // but never reaches the pavement renderer.
-    if (!isPavedTransport(segment)) continue;
-    const segmentVertices = segment.geometry.length;
-    if (
-      segments.length > 0 &&
-      (segments.length >= limits.maxSegments || vertices + segmentVertices > limits.maxVertices)
-    )
-      flush();
-    segments = [...segments, segment];
-    vertices += segmentVertices;
-  }
-  flush();
-  return batches;
-}
-
 /**
  * Split results memoized on the source feature.
  *
@@ -554,7 +509,6 @@ const CIVILIZATION_DEBUG_MODES = [
   "final",
   "imagery-only",
   "roadgraph",
-  "metric-roads",
   "procedural-roads",
   "building-footprints",
   "building-massing",
@@ -568,7 +522,6 @@ const CIVILIZATION_DEBUG_MODES = [
   "floors-only",
   "windows-only",
   "road-lights-only",
-  "road-glow-only",
   "streetlamps-only",
   "traffic-only",
   "local-spill-only",
@@ -589,7 +542,6 @@ const ISOLATED_LIGHTING_MODES: readonly CivilizationDebugMode[] = [
   "floors-only",
   "windows-only",
   "road-lights-only",
-  "road-glow-only",
   "streetlamps-only",
   "traffic-only",
   "local-spill-only",
@@ -626,8 +578,14 @@ export class SemanticCivilizationSystem {
   private readonly hydrology: SemanticHydrologyStreamer;
   private readonly hydroRenderer: CesiumHydroRenderer;
   private readonly regionalEvidence: RegionalEvidenceStreamer;
-  private readonly roadRenderer: ProceduralRoadRenderer;
-  private readonly worldRelevance: WorldRelevanceField;
+  /** Road surface: worker-painted imagery draped by the globe. */
+  private readonly roadSurface: RoadSurfaceLayer;
+  /** Lamps and traffic: one GPU primitive fed by worker-built cells. */
+  private readonly lightField: CityLightField;
+  private readonly lightResidency: CityLightResidency;
+  private readonly leafAvailability: RoadLeafAvailability;
+  private readonly lightClockOriginMs = performance.now();
+  private lightsReleased = false;
   private readonly buildingRenderer: ProceduralBuildingRenderer;
   /** Off-thread world work: terrain rasterisation, tile decoding, painting, light fields. */
   private readonly workers: WorldWorkerTransport;
@@ -652,7 +610,6 @@ export class SemanticCivilizationSystem {
     feature: BuildingGraphTile;
   }> = [];
   private readonly buildingRenderKeys = new Map<string, string[]>();
-  private readonly roadRenderKeys = new Map<string, string[]>();
   private readonly roadFeatureKeys = new Map<string, string[]>();
   private readonly roadFeatures = new Map<string, RoadGraphTile>();
   private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
@@ -754,11 +711,6 @@ export class SemanticCivilizationSystem {
   private readonly fallbackSamples: number[] = [];
 
   get generatedFillProfile(): Readonly<Record<string, number>> {
-    const sorted = [...this.fallbackSamples].sort((left, right) => left - right);
-    const at = (fraction: number): number =>
-      sorted.length === 0
-        ? 0
-        : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
     return {
       ...this.generatedProfile,
       residentRoadFeatures: this.roadFeatures.size,
@@ -862,12 +814,8 @@ export class SemanticCivilizationSystem {
       if (layers.overtureBuildings) this.requeueBuildingAdmissions();
     }
 
-    if (previous.overtureRoads && !layers.overtureRoads) {
-      this.roadRenderer.clearAll();
-      this.roadRenderKeys.clear();
-    } else if (!previous.overtureRoads && layers.overtureRoads) {
-      this.requeueRoadAdmissions();
-    }
+    // Roads and lights read the layer switches every frame; switching off
+    // releases the imagery layer and the light cells outright.
 
     if (previous.osmBuildings && !layers.osmBuildings && this.osmBuildings) {
       // `show = false` alone keeps every selected tile resident on the GPU. Trimming releases
@@ -895,24 +843,6 @@ export class SemanticCivilizationSystem {
     }
   }
 
-  /** Re-admit every resident road tile after the layer was cleared. */
-  private requeueRoadAdmissions(): void {
-    for (const tile of this.roads.activeTiles) {
-      const baseKey = semanticTileKey(tile.address);
-      const keys = tile.features.flatMap((feature: RoadGraphTile, featureIndex: number) =>
-        splitRoadRenderTiles(feature).map((renderTile, batchIndex) => {
-          const renderKey = `${baseKey}:${featureIndex}:render:${batchIndex}`;
-          this.roadRenderer.activateTile(
-            renderKey,
-            renderTile,
-            this.night.state.groundMetresPerPixel
-          );
-          return renderKey;
-        })
-      );
-      this.roadRenderKeys.set(baseKey, keys);
-    }
-  }
   /** Immutable per-page diagnostic configuration; never exposed as a gameplay option. */
   private readonly worldPerformanceIsolation: WorldPerformanceIsolation;
   private streamLatitude = Number.NaN;
@@ -931,8 +861,7 @@ export class SemanticCivilizationSystem {
     generated: 0,
     representationScan: 0,
     representationApply: 0,
-    worldRelevance: 0,
-    roadRenderer: 0,
+    roadsAndLights: 0,
     buildingBudget: 0,
     buildingNight: 0,
     osmBuildingNight: 0,
@@ -1027,11 +956,31 @@ export class SemanticCivilizationSystem {
         worldRevision: manifest.worldRevision
       });
     }
-    this.worldRelevance = new WorldRelevanceField(viewer.scene.globe.ellipsoid);
-    this.roadRenderer = new ProceduralRoadRenderer(viewer, this.worldRelevance);
     this.workers =
       typeof Worker === "undefined" ? new InlineWorldWorker() : WorldWorkerPool.create();
     this.elevation = new TerrainElevationService(viewer.terrainProvider, this.workers);
+    this.leafAvailability = createRoadLeafAvailability(manifest, this.availability);
+    this.roadSurface = new RoadSurfaceLayer(
+      viewer,
+      this.workers,
+      {
+        endpoint: manifest.roads,
+        overtureRelease: manifest.overtureRelease,
+        availableLevels: manifest.availableLevels,
+        globalAddressable: isGlobalAddressable(manifest),
+        indexedAddresses: isGlobalAddressable(manifest) ? undefined : manifest.tileIndex?.roads
+      },
+      this.leafAvailability
+    );
+    this.lightField = new CityLightField();
+    viewer.scene.primitives.add(this.lightField);
+    this.lightResidency = new CityLightResidency({
+      workers: this.workers,
+      elevation: this.elevation,
+      availability: this.leafAvailability,
+      availableLevels: manifest.availableLevels,
+      field: this.lightField
+    });
     this.buildingRenderer = new ProceduralBuildingRenderer(
       viewer,
       this.elevation,
@@ -1085,38 +1034,22 @@ export class SemanticCivilizationSystem {
     this.roads = new RoadGraphStreamer(
       manifest,
       (tile) => {
+        // The road graph here feeds gameplay-side consumers (generated
+        // fallback buildings). Drawing roads and lights reads the same
+        // immutable leaves in the workers, independent of this residency.
         const baseKey = semanticTileKey(tile.address);
         const featureKeys: string[] = [];
-        const keys = tile.features.flatMap((feature: RoadGraphTile, featureIndex) => {
+        tile.features.forEach((feature: RoadGraphTile, featureIndex) => {
           const featureKey = `${baseKey}:${featureIndex}`;
           featureKeys.push(featureKey);
           this.roadFeatures.set(featureKey, feature);
-          return splitRoadRenderTiles(feature).map((renderTile, batchIndex) => {
-            const renderKey = `${featureKey}:render:${batchIndex}`;
-            // A cleared road layer must stay cleared. Tiles keep arriving as the aircraft
-            // moves, and activating them here would rebuild the very representations the
-            // switch just released. The semantic tile is still recorded above, so re-enabling
-            // re-admits it without refetching.
-            if (this.renderLayers.overtureRoads) {
-              this.roadRenderer.activateTile(
-                renderKey,
-                renderTile,
-                this.night.state.groundMetresPerPixel
-              );
-            }
-            return renderKey;
-          });
         });
-        this.roadRenderKeys.set(baseKey, keys);
         this.roadFeatureKeys.set(baseKey, featureKeys);
         for (const featureKey of featureKeys) this.registerGeneratedRegion(featureKey);
         this.scheduleGeneratedRefresh();
       },
       (tile) => {
         const baseKey = semanticTileKey(tile.address);
-        for (const key of this.roadRenderKeys.get(baseKey) ?? []) {
-          this.roadRenderer.deactivateTile(key);
-        }
         for (const key of this.roadFeatureKeys.get(baseKey) ?? []) {
           this.roadFeatures.delete(key);
           this.generatedBuildings.delete(key);
@@ -1125,7 +1058,6 @@ export class SemanticCivilizationSystem {
             this.buildingRenderer.deactivateTile(`generated:${key}`);
           }
         }
-        this.roadRenderKeys.delete(baseKey);
         this.roadFeatureKeys.delete(baseKey);
         this.scheduleGeneratedRefresh();
       },
@@ -1299,7 +1231,8 @@ export class SemanticCivilizationSystem {
       // BASE CESIUM is the one control that excludes semantic lifecycle work,
       // not merely its draw commands. It is immutable for the page, so no
       // resident representation is torn down midway through a capture.
-      this.roadRenderer.setVisibility(false, false, false, false);
+      this.roadSurface.setVisible(false);
+      this.lightField.show = false;
       this.buildingRenderer.setVisibility(false, false, false);
       if (this.osmBuildings) this.osmBuildings.show = false;
       if (this.profilingEnabled) profile.total = performance.now() - frameStartedAt;
@@ -1499,8 +1432,8 @@ export class SemanticCivilizationSystem {
     const renderState: typeof state = {
       ...state,
       nightFactor: isolatedLighting ? 1 : state.nightFactor,
-      majorRoadGlowWeight: isolate("majorRoadGlowWeight", "road-lights-only", "road-glow-only"),
-      localRoadGlowWeight: isolate("localRoadGlowWeight", "road-lights-only", "road-glow-only"),
+      majorRoadGlowWeight: isolate("majorRoadGlowWeight", "road-lights-only"),
+      localRoadGlowWeight: isolate("localRoadGlowWeight", "road-lights-only"),
       buildingProxyWeight: isolate("buildingProxyWeight", "building-proxy-only"),
       buildingAggregateWeight: isolate("buildingAggregateWeight", "aggregate-only"),
       floorWeight: isolate("floorWeight", "floors-only"),
@@ -1518,10 +1451,6 @@ export class SemanticCivilizationSystem {
     if (!layers.nightProxy) renderState.buildingProxyWeight = 0;
     if (!layers.nightSpill) renderState.localLightInteractionWeight = 0;
     if (!layers.earthNight) renderState.earthNightWeight = 0;
-    if (!layers.roadGlow) {
-      renderState.majorRoadGlowWeight = 0;
-      renderState.localRoadGlowWeight = 0;
-    }
     if (!layers.roadLamps) renderState.streetLampWeight = 0;
     if (!layers.roadTraffic) renderState.trafficWeight = 0;
     if (this.worldPerformanceIsolation === "no-building-emission") {
@@ -1533,30 +1462,6 @@ export class SemanticCivilizationSystem {
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
     const budget = frame.renderBudget;
     const renderersStartedAt = stageStartedAt;
-    this.worldRelevance.update(
-      WorldRelevanceField.viewStateFromCamera(
-        this.viewer.camera,
-        frame.altitudeMeters ?? 0,
-        frame.navigation?.groundSpeedMetersPerSecond ?? 0,
-        frame.navigation?.headingDegrees
-      ),
-      nowMs
-    );
-    if (this.profilingEnabled) profile.worldRelevance = performance.now() - stageStartedAt;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    this.roadRenderer.setRepresentation(
-      this.debugMode === "roadgraph"
-        ? "semantics"
-        : this.debugMode === "metric-roads"
-          ? "metric"
-          : "surface"
-    );
-    this.roadRenderer.update(renderState, renderState.regionalEmission, budget, {
-      altitudeMeters: frame.altitudeMeters,
-      speedMetersPerSecond: frame.navigation?.groundSpeedMetersPerSecond
-    });
-    if (this.profilingEnabled) profile.roadRenderer = performance.now() - stageStartedAt;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (!this.buildingRenderingSuppressed) {
       this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
       this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
@@ -1597,16 +1502,12 @@ export class SemanticCivilizationSystem {
       "final",
       "roadgraph",
       "procedural-roads",
-      "metric-roads",
       // Ground spill lands on the carriageway, so the surface has to be there
       // to see it.
       "local-spill-only",
       "no-lighting"
     ].includes(this.debugMode);
     const roadLightsVisible = ["final", "road-lights-only", "streetlamps-only"].includes(
-      this.debugMode
-    );
-    const roadGlowVisible = ["final", "road-lights-only", "road-glow-only"].includes(
       this.debugMode
     );
     const trafficVisible = ["final", "traffic-only"].includes(this.debugMode);
@@ -1651,12 +1552,20 @@ export class SemanticCivilizationSystem {
       "system-no-road-visuals",
       "system-no-civilization-visuals"
     ].includes(iso);
-    this.roadRenderer.setVisibility(
-      roadsVisible && layers.overtureRoads && !(noRoadAll || iso === "nb1-no-road-surface"),
+    const roadStartedAt = this.profilingEnabled ? performance.now() : 0;
+    this.roadSurface.setVisible(
+      roadsVisible && layers.overtureRoads && !(noRoadAll || iso === "nb1-no-road-surface")
+    );
+    this.roadSurface.setStyle(this.debugMode === "roadgraph" ? "semantic" : "surface");
+    this.updateLights(
+      frame,
+      renderState,
+      budget,
+      nowMs,
       roadLightsVisible && layers.roadLamps && !(noRoadAll || iso === "nb4-no-road-lights"),
-      roadGlowVisible && layers.roadGlow && !(noRoadAll || iso === "nb2-no-road-glow"),
       trafficVisible && layers.roadTraffic && !(noRoadAll || iso === "nb3-no-traffic")
     );
+    if (this.profilingEnabled) profile.roadsAndLights = performance.now() - roadStartedAt;
     // Render-only isolation: the semantic streamer, admission, ranking and
     // generated-fill work all continue; only the draw is withheld.
     const suppressAllCustomCivilizationVisuals = iso === "system-no-civilization-visuals";
@@ -1705,6 +1614,61 @@ export class SemanticCivilizationSystem {
     }
   }
 
+  /**
+   * Per-frame light-field inputs: a handful of uniforms, plus residency on a
+   * quarter-second cadence. No per-light work happens here.
+   */
+  private updateLights(
+    frame: SemanticCivilizationFrame,
+    renderState: NightLightingState,
+    budget: SemanticCivilizationFrame["renderBudget"],
+    nowMs: number,
+    lampsVisible: boolean,
+    trafficVisible: boolean
+  ): void {
+    const field = this.lightField;
+    const state = field.state;
+    state.timeSeconds = (nowMs - this.lightClockOriginMs) / 1000;
+    state.lampIntensity = lampIntensity(renderState);
+    state.lampDensity = Math.min(1, Math.max(0.3, budget?.roadLightDensity ?? 1));
+    state.headlightIntensity = headlightIntensity(
+      renderState.nightFactor,
+      renderState.trafficWeight
+    );
+    state.taillightIntensity = taillightIntensity(
+      renderState.nightFactor,
+      renderState.trafficWeight
+    );
+    state.trafficActivity = trafficActivityAt(renderState.localTimeHours);
+    state.trafficBudget = budget?.trafficFlowDensity ?? 1;
+    state.trafficMaxDistance = Math.min(
+      12_000,
+      Math.max(2_000, budget?.trafficIndividualRadius ?? 9_000)
+    );
+    state.extinction = lightExtinction(renderState.atmosphericScatter);
+    field.lampsVisible = lampsVisible;
+    field.trafficVisible = trafficVisible;
+    field.show = lampsVisible || trafficVisible;
+    if (!field.show) {
+      if (!this.lightsReleased) {
+        this.lightResidency.clear();
+        this.lightsReleased = true;
+      }
+      return;
+    }
+    this.lightsReleased = false;
+    this.lightResidency.update({
+      latitude: frame.latitude,
+      longitude: frame.longitude,
+      altitudeMeters: frame.altitudeMeters ?? 0,
+      // Build ahead of full darkness so dusk never shows an empty city.
+      building: renderState.nightFactor > 0.02,
+      regionalEmission: renderState.regionalEmission,
+      settlementIntensity: renderState.regionalEmission,
+      nowMs
+    });
+  }
+
   get frameProfile(): Readonly<CivilizationFrameProfile> {
     return this.frameProfileValue;
   }
@@ -1715,9 +1679,9 @@ export class SemanticCivilizationSystem {
       isolationMode: this.worldPerformanceIsolation,
       roadStream: this.roads.lifecycleTelemetry,
       buildingStream: this.buildings.lifecycleTelemetry,
-      roadRenderer: this.roadRenderer.attributionTelemetry,
-      worldRelevance: this.worldRelevance.telemetry,
-      roadRelevance: this.roadRenderer.relevanceTelemetry,
+      roadSurface: this.roadSurface.stats,
+      lights: { field: this.lightField.stats, residency: this.lightResidency.stats },
+      elevation: this.elevation.telemetry,
       buildingRenderer: this.buildingRenderer.lifecycleTelemetry,
       buildingChunks: this.buildingRenderer.chunkLifecycleTelemetry
     };
@@ -1725,22 +1689,22 @@ export class SemanticCivilizationSystem {
 
   /** Per-frame queue pressure without the full telemetry snapshot's resident-map scans. */
   get queueTelemetry(): SemanticCivilizationQueueTelemetry {
-    const lamp = this.roadRenderer.lampStabilityTelemetry;
+    const elevation = this.elevation.telemetry;
+    const lights = this.lightField.stats;
     return {
       roadTilesPending: this.roads.queueDepth.pending,
       roadActivationsPending: this.roads.queueDepth.activationPending,
-      roadRenderBatchesPending: this.roadRenderer.rebuildQueueDepth,
+      roadRasterInFlight: this.roadSurface.stats.inFlight,
       buildingTilesPending: this.buildings.queueDepth.pending,
       buildingActivationsPending: this.buildings.queueDepth.activationPending,
       buildingAdmissionsPending: this.buildingAdmissionQueue.length,
       buildingRepresentationsPending: this.representationQueue.length,
       buildingChunksPending: this.buildingRenderer.queueDepth.pendingChunks,
-      lampPhysicalPlanChanges: lamp.physicalPlanChanges,
-      lampDensityChanges: lamp.densityChanges,
-      lampTileAdmissions: lamp.tileAdmissions,
-      lampTileRemovals: lamp.tileRemovals,
-      lampEmergencyTierChanges: lamp.emergencyTierChanges,
-      lampGuardTier: lamp.guardTier
+      buildingGroundDeferred: this.buildingRenderer.deferredAdmissions,
+      lightCellsBuilding: this.lightResidency.stats.building,
+      lightUploadsPending: lights.pendingUploads,
+      elevationPending:
+        elevation.queued + elevation.inFlight + elevation.rasterizing + elevation.sampling
     };
   }
 
@@ -1827,7 +1791,10 @@ export class SemanticCivilizationSystem {
   get telemetry(): SemanticCivilizationTelemetry {
     const roadStream = this.roads.stats;
     const buildingStream = this.buildings.stats;
-    const roadRender = this.roadRenderer.stats;
+    const roadSurface = this.roadSurface.stats;
+    const lights = this.lightField.stats;
+    const lightResidency = this.lightResidency.stats;
+    const elevation = this.elevation.telemetry;
     const buildingRender = this.buildingRenderer.stats;
     const representationCounts = this.representationResolver.counts;
     const premium = tilesetRenderStatistics(this.osmBuildings);
@@ -1837,8 +1804,6 @@ export class SemanticCivilizationSystem {
     const availabilityStats = this.availability?.stats;
     return {
       worldPerformanceIsolation: this.worldPerformanceIsolation,
-      worldRelevance: this.worldRelevance.telemetry,
-      roadRelevance: this.roadRenderer.relevanceTelemetry,
       worldRevision: this.manifest.worldRevision,
       coverageMode: this.manifest.coverageMode ?? "indexed-static",
       availability: availabilityStats && {
@@ -1888,57 +1853,28 @@ export class SemanticCivilizationSystem {
       roadActivationMaxMs: roadStream.activationMaxMs,
       roadSegments: this.roads.graph.segmentCount,
       connectors: this.roads.graph.connectorCount,
-      roadVertices: roadRender.roadVertices,
-      roadRenderedSegments: roadRender.renderedSegments,
-      roadRenderedVertices: roadRender.renderedVertices,
-      roadTriangles: roadRender.roadTriangles,
-      metricRoadVertices: roadRender.metricRoadVertices,
-      metricRoadTriangles: roadRender.metricRoadTriangles,
-      metricRoadDrawCalls: roadRender.metricRoadDrawCalls,
-      roadDrawBatches: roadRender.drawBatches,
-      roadLightInstances: roadRender.roadLightInstances,
-      generatedLampInstances: roadRender.generatedLampInstances,
-      visibleLampInstances: roadRender.visibleLampInstances,
-      candidateLampFixtures: roadRender.candidateLampFixtures,
-      selectedLampFixtures: roadRender.selectedLampFixtures,
-      materializedLampBillboards: roadRender.materializedLampBillboards,
-      visibleLampBillboards: roadRender.visibleLampBillboards,
-      connectorLampCandidates: roadRender.connectorLampCandidates,
-      connectorLampSelected: roadRender.connectorLampSelected,
-      connectorLampMaterialized: roadRender.connectorLampMaterialized,
-      connectorLampVisible: roadRender.connectorLampVisible,
-      lampCollections: roadRender.lampCollections,
-      destroyedLampCollections: roadRender.destroyedLampCollections,
-      sceneLampPrimitiveOwners: roadRender.sceneLampPrimitiveOwners,
-      lampHorizonTiles: roadRender.lampHorizonTiles,
-      lampMaterializedTiles: roadRender.lampMaterializedTiles,
-      lampSkippedTiles: roadRender.lampSkippedTiles,
-      lampInstanceBudget: roadRender.lampInstanceBudget,
-      lampGuardTier: roadRender.lampGuardTier,
-      lampGuardTierScale: roadRender.lampGuardTierScale,
-      lampEmergencyTierChanges: roadRender.lampEmergencyTierChanges,
-      lampEstimatedFixtures: roadRender.lampEstimatedFixtures,
-      lampTriggerEligibility: roadRender.lampTriggerEligibility,
-      lampTriggerBudget: roadRender.lampTriggerBudget,
-      lampTriggerTileCount: roadRender.lampTriggerTileCount,
-      lampDensityChanges: roadRender.lampDensityChanges,
-      lampPhysicalPlanChanges: roadRender.lampPhysicalPlanChanges,
-      lampTileAdmissions: roadRender.lampTileAdmissions,
-      lampTileRemovals: roadRender.lampTileRemovals,
-      lampAltitudeBand: roadRender.lampAltitudeBand,
-      lampSpeedBand: roadRender.lampSpeedBand,
-      lampPrewarmMeters: roadRender.lampPrewarmMeters,
-      lampPlanPasses: roadRender.lampPlanPasses,
-      lampPlanSkippedThrottle: roadRender.lampPlanSkippedThrottle,
-      lampPlanSkippedStationary: roadRender.lampPlanSkippedStationary,
-      roadRebuildQueueDepth: roadRender.roadRebuildQueueDepth,
-      eligibleLitRoads: roadRender.eligibleLitRoads,
-      roadGlowSegments: roadRender.roadGlowSegments,
-      visibleRoadGlowSegments: roadRender.visibleRoadGlowSegments,
-      roadGlowVertices: roadRender.roadGlowVertices,
-      visibleRoadGlowVertices: roadRender.visibleRoadGlowVertices,
-      trafficStreams: roadRender.trafficStreams,
-      trafficInstances: roadRender.trafficInstances,
+      roadRasterRequested: roadSurface.requested,
+      roadRasterPainted: roadSurface.painted,
+      roadRasterEmpty: roadSurface.empty,
+      roadRasterInFlight: roadSurface.inFlight,
+      roadRasterDeferred: roadSurface.deferredUnresolved + roadSurface.deferredBusy,
+      roadRasterFailed: roadSurface.failed,
+      roadRasterPaintMsAverage:
+        roadSurface.painted + roadSurface.empty > 0
+          ? roadSurface.paintMsTotal / (roadSurface.painted + roadSurface.empty)
+          : 0,
+      lightCells: lights.residentCells,
+      lightCellsUploaded: lights.uploadedCells,
+      lightCellsBuilding: lightResidency.building,
+      lightUploadsPending: lights.pendingUploads,
+      lightGpuBytes: lights.gpuBytes,
+      lightCommands: lights.commands,
+      roadLightInstances: lights.lamps,
+      trafficInstances: lights.vehicleLights,
+      elevationGrids: elevation.residentGrids,
+      elevationPending:
+        elevation.queued + elevation.inFlight + elevation.rasterizing + elevation.sampling,
+      elevationFallbacks: elevation.fallbacks,
       buildingTiles: buildingStream.active,
       buildingTilesLoaded: buildingStream.loaded,
       buildingTilesPending: buildingStream.pending,
@@ -2021,7 +1957,9 @@ export class SemanticCivilizationSystem {
     this.hydrology.destroy();
     this.hydroRenderer.destroy();
     this.regionalEvidence.destroy();
-    this.roadRenderer.destroy();
+    this.roadSurface.destroy();
+    this.lightResidency.destroy();
+    if (!this.viewer.isDestroyed()) this.viewer.scene.primitives.remove(this.lightField);
     this.buildingRenderer.destroy();
     this.elevation.destroy();
     this.workers.destroy();
@@ -2031,7 +1969,6 @@ export class SemanticCivilizationSystem {
     this.buildingAdmissionQueue.length = 0;
     this.representationQueue.length = 0;
     this.buildingRenderKeys.clear();
-    this.roadRenderKeys.clear();
     this.roadFeatureKeys.clear();
     this.roadFeatures.clear();
     this.generatedBuildings.clear();

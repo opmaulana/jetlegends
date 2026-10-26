@@ -66,3 +66,13 @@ export function roadSurfaceAt(segment: RoadSegment, at = 0.5): RoadSurface {
     })?.value ?? (segment.roadClass === "track" ? "dirt" : "asphalt")
   );
 }
+
+/**
+ * Rail and ferry identities stay in the RoadGraph (topology, routing,
+ * semantics) but are never drawn or lit as pavement. Regional packs carry no
+ * subtype, and everything in them is road.
+ */
+export function isPavedTransport(segment: Pick<RoadSegment, "transportSubtype">): boolean {
+  const subtype = segment.transportSubtype;
+  return subtype === undefined || subtype === "road";
+}

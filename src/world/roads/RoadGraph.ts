@@ -100,12 +100,18 @@ export interface RoadGraphTile {
   connectors: readonly RoadConnector[];
 }
 
+/** Total over untrusted input: a malformed record is rejected, never thrown on. */
 export function isRoadSegment(segment: RoadSegment): boolean {
+  if (!segment || typeof segment !== "object") return false;
   return (
+    typeof segment.id === "string" &&
     segment.id.length > 0 &&
+    Array.isArray(segment.geometry) &&
+    Array.isArray(segment.connectorRefs) &&
     segment.geometry.length >= 2 &&
     segment.geometry.every(
       (point) =>
+        !!point &&
         Number.isFinite(point.latitude) &&
         Number.isFinite(point.longitude) &&
         point.latitude >= -90 &&
@@ -114,7 +120,8 @@ export function isRoadSegment(segment: RoadSegment): boolean {
         point.longitude <= 180
     ) &&
     ROAD_CLASSES.has(segment.roadClass) &&
-    segment.widthRules?.every((rule) => rule.value > 0) !== false
+    (segment.widthRules === undefined ||
+      (Array.isArray(segment.widthRules) && segment.widthRules.every((rule) => rule?.value > 0)))
   );
 }
 
