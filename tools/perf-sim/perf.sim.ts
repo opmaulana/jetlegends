@@ -25,6 +25,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { OsmBuildingCoverageIndex } from "../../src/cesium/buildings/OsmBuildingCoverageIndex";
 import { elevationPostsForLevel } from "../../src/cesium/elevation/TerrainElevationService";
 import { imagePipelineFetchesPerFrame } from "../../src/cesium/post/CesiumImagePipeline";
+import { CityLightField } from "../../src/cesium/lights/CityLightField";
+import { POOL_QUAD_SCALE } from "../../src/cesium/lights/CityLightShaders";
 import { BuildingWorldHost } from "../../src/world/buildings/BuildingWorldHost";
 import type { BuildingWorldEvent } from "../../src/world/buildings/BuildingWorldProtocol";
 import {
@@ -331,6 +333,19 @@ describe("Jet Legends frame-cost gates", () => {
       vehicles = cell.vehicleLightCount;
     }
     expect(lamps).toBeGreaterThan(0);
+    // Each lamp's pool is an instanced quad in the ground plane, so its fill
+    // is its ground area whatever the view angle.
+    const pools = new CityLightField().state;
+    const quadSide = 2 * POOL_QUAD_SCALE * pools.poolRadius;
+    const extent = 2_000;
+    gate({
+      gate: "Light pool fragments per screen pixel of city",
+      thread: "GPU",
+      measured: (quadSide * quadSide * lamps) / (extent * extent),
+      budget: 1,
+      unit: "x",
+      note: `${lamps.toLocaleString()} lamps over ${extent / 1_000} km x ${extent / 1_000} km of Manhattan-density streets, ${pools.poolRadius} m pools`
+    });
     gate({
       gate: "City light-field cell",
       thread: "worker",

@@ -37,7 +37,10 @@ export interface CesiumGpuResource {
   isDestroyed(): boolean;
 }
 
-export type CesiumVertexBuffer = CesiumGpuResource;
+export type CesiumVertexBuffer = CesiumGpuResource & {
+  /** False when several vertex arrays share the buffer; its owner destroys it. */
+  vertexArrayDestroyable: boolean;
+};
 
 export interface CesiumVertexAttribute {
   index: number;
@@ -47,6 +50,8 @@ export interface CesiumVertexAttribute {
   normalize?: boolean;
   offsetInBytes?: number;
   strideInBytes?: number;
+  /** Advance once per instance instead of once per vertex. */
+  instanceDivisor?: number;
 }
 
 export interface CesiumUniformMap {
@@ -96,6 +101,7 @@ interface CesiumRendererNamespace {
     modelMatrix: Matrix4;
     boundingVolume: BoundingSphere;
     count: number;
+    instanceCount?: number;
     owner: unknown;
     cull: boolean;
   }) => CesiumDrawCommand;

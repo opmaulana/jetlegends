@@ -30,13 +30,17 @@ import {
   type CesiumDrawCommand,
   type CesiumFrameState,
   type CesiumGpuResource,
-  type CesiumUniformMap
+  type CesiumUniformMap,
+  type CesiumVertexBuffer
 } from "../CesiumRendererInternals";
 import { PATH_TEXTURE_WIDTH, type LightFieldCell } from "../../world/lights/LightFieldBuilder";
 import {
   LAMP_ATTRIBUTES,
   LAMP_VERTEX_SHADER,
   LIGHT_FRAGMENT_SHADER,
+  POOL_ATTRIBUTES,
+  POOL_FRAGMENT_SHADER,
+  POOL_VERTEX_SHADER,
   TRAFFIC_ATTRIBUTES,
   TRAFFIC_VERTEX_SHADER
 } from "./CityLightShaders";
@@ -55,7 +59,16 @@ export interface CityLightState {
   /** Atmospheric extinction per metre of eye distance. */
   extinction: number;
   maxPointSize: number;
+  /** Multiplier on a lamp's light reaching the ground under it. */
+  poolIntensity: number;
+  /** How far a lamp's pool reaches, metres. */
+  poolRadius: number;
+  /** Lamp height above the ground it lights, metres. */
+  lampHeight: number;
 }
+
+/** The four corners of a pool quad, drawn as a triangle strip. */
+const POOL_CORNERS = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
 
 interface ResidentCell {
   payload: LightFieldCell;
@@ -64,6 +77,7 @@ interface ResidentCell {
   centerWC: Cartesian3;
   resources: CesiumGpuResource[];
   lampCommand?: CesiumDrawCommand;
+  poolCommand?: CesiumDrawCommand;
   trafficCommand?: CesiumDrawCommand;
   uploaded: boolean;
   bytes: number;
@@ -78,6 +92,7 @@ export interface CityLightFieldStats {
   gpuBytes: number;
   drawnCells: number;
   commands: number;
+  poolCommands: number;
 }
 
 const ADDITIVE = {
@@ -94,6 +109,8 @@ export class CityLightField {
   show = true;
   lampsVisible = true;
   trafficVisible = true;
+  /** Light pools need the terrain depth Cesium copies after drawing a globe. */
+  poolsVisible = true;
   /** Upload at most this many bytes of new cell data per frame. */
   uploadBytesPerFrame = 1_500_000;
   readonly state: CityLightState = {
@@ -106,16 +123,24 @@ export class CityLightField {
     trafficBudget: 1,
     trafficMaxDistance: 9_000,
     extinction: 0,
-    maxPointSize: 28
+    maxPointSize: 28,
+    poolIntensity: 1.6,
+    poolRadius: 26,
+    lampHeight: 9
   };
   private readonly cells = new Map<string, ResidentCell>();
   private readonly uploadQueue: string[] = [];
   private lampProgram?: CesiumGpuResource;
   private trafficProgram?: CesiumGpuResource;
+  private poolProgram?: CesiumGpuResource;
+  /** Shared by every cell's pool quads. */
+  private poolCorners?: CesiumVertexBuffer;
   private renderState?: unknown;
+  private poolRenderState?: unknown;
   private readonly sharedUniforms: CesiumUniformMap;
   private drawnCells = 0;
   private commands = 0;
+  private poolCommands = 0;
   private destroyed = false;
 
   constructor() {
@@ -182,7 +207,8 @@ export class CityLightField {
       vehicleLights,
       gpuBytes,
       drawnCells: this.drawnCells,
-      commands: this.commands
+      commands: this.commands,
+      poolCommands: this.poolCommands
     };
   }
 
@@ -193,6 +219,7 @@ export class CityLightField {
     this.uploadPending(context);
     this.drawnCells = 0;
     this.commands = 0;
+    this.poolCommands = 0;
     if (!this.show || !frameState.passes.render) return;
     const lamps = this.lampsVisible && this.state.lampIntensity > 0.002;
     const traffic =
@@ -202,6 +229,12 @@ export class CityLightField {
     for (const cell of this.cells.values()) {
       if (!cell.uploaded || !sphereVisible(frameState, cell.sphere, Intersect.OUTSIDE)) continue;
       this.drawnCells += 1;
+      // Pools first: they scale the ground, and must not scale the lamp sprites.
+      if (lamps && this.poolsVisible && cell.poolCommand && this.state.poolIntensity > 0) {
+        frameState.commandList.push(cell.poolCommand);
+        this.commands += 1;
+        this.poolCommands += 1;
+      }
       if (lamps && cell.lampCommand) {
         frameState.commandList.push(cell.lampCommand);
         this.commands += 1;
@@ -222,11 +255,13 @@ export class CityLightField {
     this.uploadQueue.length = 0;
     this.lampProgram?.destroy();
     this.trafficProgram?.destroy();
+    this.poolProgram?.destroy();
+    this.poolCorners?.destroy();
     this.destroyed = true;
   }
 
   private ensurePrograms(context: CesiumContext): void {
-    if (this.lampProgram && this.trafficProgram) return;
+    if (this.lampProgram && this.trafficProgram && this.poolProgram) return;
     this.lampProgram = CesiumRenderer.ShaderProgram.fromCache({
       context,
       vertexShaderSource: LAMP_VERTEX_SHADER,
@@ -239,7 +274,24 @@ export class CityLightField {
       fragmentShaderSource: LIGHT_FRAGMENT_SHADER,
       attributeLocations: TRAFFIC_ATTRIBUTES
     });
+    this.poolProgram = CesiumRenderer.ShaderProgram.fromCache({
+      context,
+      vertexShaderSource: POOL_VERTEX_SHADER,
+      fragmentShaderSource: POOL_FRAGMENT_SHADER,
+      attributeLocations: POOL_ATTRIBUTES
+    });
+    this.poolCorners = CesiumRenderer.Buffer.createVertexBuffer({
+      context,
+      typedArray: POOL_CORNERS,
+      usage: CesiumRenderer.BufferUsage.STATIC_DRAW
+    });
+    this.poolCorners.vertexArrayDestroyable = false;
     this.renderState = CesiumRenderer.RenderState.fromCache({
+      depthTest: { enabled: true, func: DepthFunction.LESS_OR_EQUAL },
+      depthMask: false,
+      blending: ADDITIVE
+    });
+    this.poolRenderState = CesiumRenderer.RenderState.fromCache({
       depthTest: { enabled: true, func: DepthFunction.LESS_OR_EQUAL },
       depthMask: false,
       blending: ADDITIVE
@@ -266,22 +318,31 @@ export class CityLightField {
 
   private upload(context: CesiumContext, cell: ResidentCell): void {
     const { payload } = cell;
-    const vertexBuffer = (typedArray: Float32Array) =>
+    const vertexBuffer = (typedArray: Float32Array): CesiumVertexBuffer =>
       CesiumRenderer.Buffer.createVertexBuffer({
         context,
         typedArray,
         usage: CesiumRenderer.BufferUsage.STATIC_DRAW
       });
-    const attribute = (index: number, buffer: CesiumGpuResource, components: number) => ({
+    const attribute = (
+      index: number,
+      buffer: CesiumVertexBuffer,
+      components: number,
+      instanceDivisor?: number
+    ) => ({
       index,
       vertexBuffer: buffer,
       componentsPerAttribute: components,
-      componentDatatype: ComponentDatatype.FLOAT
+      componentDatatype: ComponentDatatype.FLOAT,
+      instanceDivisor
     });
     const uniforms: CesiumUniformMap = { ...this.sharedUniforms };
     if (payload.lampCount > 0) {
       const positions = vertexBuffer(payload.lampPositions);
       const params = vertexBuffer(payload.lampParams);
+      // Shared by the lamp sprites and the pool quads: the cell destroys them.
+      positions.vertexArrayDestroyable = false;
+      params.vertexArrayDestroyable = false;
       const vertexArray = new CesiumRenderer.VertexArray({
         context,
         attributes: [
@@ -289,7 +350,15 @@ export class CityLightField {
           attribute(LAMP_ATTRIBUTES.params, params, 4)
         ]
       });
-      cell.resources.push(vertexArray);
+      const poolArray = new CesiumRenderer.VertexArray({
+        context,
+        attributes: [
+          attribute(POOL_ATTRIBUTES.corner, this.poolCorners!, 2),
+          attribute(POOL_ATTRIBUTES.position, positions, 3, 1),
+          attribute(POOL_ATTRIBUTES.params, params, 4, 1)
+        ]
+      });
+      cell.resources.push(vertexArray, poolArray, positions, params);
       const state = this.state;
       cell.lampCommand = new CesiumRenderer.DrawCommand({
         vertexArray,
@@ -305,6 +374,28 @@ export class CityLightField {
         modelMatrix: cell.modelMatrix,
         boundingVolume: cell.sphere,
         count: payload.lampCount,
+        owner: this,
+        cull: true
+      });
+      cell.poolCommand = new CesiumRenderer.DrawCommand({
+        vertexArray: poolArray,
+        shaderProgram: this.poolProgram!,
+        renderState: this.poolRenderState,
+        uniformMap: {
+          ...uniforms,
+          u_centerWC: () => cell.centerWC,
+          u_lampDensity: () => state.lampDensity,
+          u_lampIntensity: () => state.lampIntensity,
+          u_poolIntensity: () => state.poolIntensity,
+          u_poolRadius: () => state.poolRadius,
+          u_lampHeight: () => state.lampHeight
+        },
+        primitiveType: PrimitiveType.TRIANGLE_STRIP,
+        pass: CesiumRenderer.Pass.TRANSLUCENT,
+        modelMatrix: cell.modelMatrix,
+        boundingVolume: cell.sphere,
+        count: POOL_CORNERS.length / 2,
+        instanceCount: payload.lampCount,
         owner: this,
         cull: true
       });

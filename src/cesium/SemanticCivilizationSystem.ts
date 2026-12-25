@@ -1062,6 +1062,11 @@ export class SemanticCivilizationSystem {
     field.lampsVisible = lampsVisible;
     field.trafficVisible = trafficVisible;
     field.show = lampsVisible || trafficVisible;
+    // Pools read the terrain depth Cesium copies after drawing the globe; the
+    // photorealistic-tiles world has no globe. They cost fill near the ground,
+    // so a saturated GPU declines them before the lamps themselves.
+    field.poolsVisible =
+      this.viewer.scene.globe?.show === true && (budget?.qualityPressure ?? 0) < 0.7;
     if (!field.show) {
       if (!this.lightsReleased) {
         this.lightResidency.clear();
