@@ -1,3 +1,5 @@
+import type { SemanticBuilding } from "./BuildingGraph";
+
 export interface BuildingInstance {
   /** Easting in meters from the chunk's local ENU origin. */
   eastMeters: number;
@@ -44,15 +46,6 @@ export interface IrregularBuildingInstance {
   styleCode: number;
 }
 
-export interface BuildingChunkWorkerRequest {
-  requestId: number;
-  chunkId: string;
-  buildings: BuildingInstance[];
-  irregularBuildings?: IrregularBuildingInstance[];
-  longitudeDegrees: number;
-  latitudeDegrees: number;
-}
-
 export interface BuildingChunkMetrics {
   /** Logical vertices submitted after GPU instancing is expanded. */
   vertices: number;
@@ -60,19 +53,3 @@ export interface BuildingChunkMetrics {
   instances: number;
   glbBytes: number;
 }
-
-export interface BuildingChunkWorkerSuccess {
-  requestId: number;
-  chunkId: string;
-  glb: ArrayBuffer;
-  metrics: BuildingChunkMetrics;
-}
-
-export interface BuildingChunkWorkerFailure {
-  requestId: number;
-  chunkId: string;
-  error: string;
-}
-
-export type BuildingChunkWorkerResponse = BuildingChunkWorkerSuccess | BuildingChunkWorkerFailure;
-import type { SemanticBuilding } from "../../world/buildings";

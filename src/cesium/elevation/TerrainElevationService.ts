@@ -77,6 +77,12 @@ interface SamplingJob {
   next: number;
 }
 
+/** A consumer of grid changes outside the world worker pool. */
+export interface ElevationMirror {
+  put(grids: readonly ElevationGrid[]): void;
+  drop(tiles: readonly TileAddress[]): void;
+}
+
 export interface TerrainElevationTelemetry {
   residentGrids: number;
   queued: number;
@@ -120,6 +126,7 @@ export class TerrainElevationService implements GroundSource {
   private readonly queue: TileRecord[] = [];
   private readonly sampling: SamplingJob[] = [];
   private readonly pendingBroadcast: ElevationGrid[] = [];
+  private readonly mirrors = new Set<ElevationMirror>();
   private readonly maximumGrids: number;
   private readonly maximumConcurrent: number;
   private readonly minimumResidencyMs: number;
@@ -203,10 +210,27 @@ export class TerrainElevationService implements GroundSource {
         this.completeGrid(job.record, job.heights, job.posts);
       }
     }
-    if (this.pendingBroadcast.length > 0) {
-      this.transport.broadcast({ type: "elevation:put", grids: this.pendingBroadcast.splice(0) });
-    }
+    this.flushBroadcast();
     this.evict();
+  }
+
+  /**
+   * Also send every grid change to `mirror` (a consumer outside the worker
+   * pool), starting with every grid already resident. Returns a detach.
+   */
+  addMirror(mirror: ElevationMirror): () => void {
+    this.mirrors.add(mirror);
+    const resident = [...this.store.values()];
+    if (resident.length > 0) mirror.put(resident);
+    return () => this.mirrors.delete(mirror);
+  }
+
+  /** Send grids completed since the last frame now, before anything that depends on them. */
+  flushBroadcast(): void {
+    if (this.pendingBroadcast.length === 0) return;
+    const grids = this.pendingBroadcast.splice(0);
+    this.transport.broadcast({ type: "elevation:put", grids });
+    for (const mirror of this.mirrors) mirror.put(grids);
   }
 
   get telemetry(): TerrainElevationTelemetry {
@@ -476,7 +500,10 @@ export class TerrainElevationService implements GroundSource {
       dropped.push(...this.release(record));
       excess -= 1;
     }
-    if (dropped.length > 0) this.transport.broadcast({ type: "elevation:drop", tiles: dropped });
+    if (dropped.length > 0) {
+      this.transport.broadcast({ type: "elevation:drop", tiles: dropped });
+      for (const mirror of this.mirrors) mirror.drop(dropped);
+    }
   }
 
   /** Failed tiles hold no data; forget old ones so a long flight cannot accumulate them. */

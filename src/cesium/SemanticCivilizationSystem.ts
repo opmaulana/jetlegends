@@ -1,14 +1,8 @@
 import type { Cesium3DTileset, Viewer } from "cesium";
-import {
-  ProceduralBuildingRenderer,
-  type BuildingRenderOwnership,
-  type ProceduralBuildingStats
-} from "./buildings/ProceduralBuildingRenderer";
-
-/** Shared empty owner set for keys that carry no ownership state (generated fill, c1 tiles). */
-const EMPTY_RENDER_DISOWNED: ReadonlySet<string> = new Set<string>();
+import { BuildingWorldClient, type ProceduralBuildingStats } from "./buildings/BuildingWorldClient";
 import { OsmBuildingsNightShader } from "./buildings/OsmBuildingsNightShader";
 import { OsmBuildingCoverageIndex } from "./buildings/OsmBuildingCoverageIndex";
+import { emptyStreamerLifecycle, emptyStreamerStats } from "../world/semantic/SemanticTileStreamer";
 import {
   assertCompatibleManifest,
   computeRouteWarmDemand,
@@ -17,40 +11,13 @@ import {
   WorldDataAttributionRegistry,
   WorldTileAvailability,
   type RouteWarmState,
-  type SemanticGlobalCoverage,
   type SemanticStreamPosition,
   type SemanticWorldManifest
 } from "../world/semantic";
-import {
-  BuildingGraphStreamer,
-  roadAwareFallbackBuildings,
-  fallbackQueryStats,
-  roadClearancePrepareDistribution,
-  semanticBuildingTileRadius,
-  type BuildingGraphMutation,
-  type BuildingGraphTile,
-  type SemanticBuilding,
-  type SemanticBuildingPart
-} from "../world/buildings";
-import {
-  BuildingSpatialIndex,
-  readBuildingIndexArmFromStorage
-} from "../world/buildings/BuildingSpatialIndex";
-import { localCountArm, readLocalCountArmFromStorage } from "../world/buildings/LocalCountArm";
-import {
-  generatedInvalidationArm,
-  readGeneratedInvalidationArmFromStorage
-} from "../world/buildings/GeneratedInvalidationArm";
-import { GeneratedRegionScheduler, footprintExtent } from "./GeneratedRegionScheduler";
+import { semanticBuildingTileRadius } from "../world/buildings/BuildingWorldLod";
 import { readRegionalFastPathArmFromStorage } from "../world/character/RegionalCharacterField";
 import { defaultRenderLayers, type RenderLayerState } from "../game/RenderLayers";
-import {
-  buildingActivationLog,
-  buildingActivationProfile,
-  buildingOwnershipTelemetry
-} from "../world/buildings/BuildingGraph";
-import { BuildingRepresentationResolver } from "../world/buildings/BuildingRepresentation";
-import { RoadGraphStreamer, trafficActivityAt, type RoadGraphTile } from "../world/roads";
+import { trafficActivityAt } from "../world/roads";
 import { TerrainElevationService } from "./elevation/TerrainElevationService";
 import { RoadSurfaceLayer, type RoadLeafAvailability } from "./roads/RoadSurfaceImageryProvider";
 import { createRoadLeafAvailability } from "./roads/RoadLeafAvailability";
@@ -307,8 +274,21 @@ export interface SemanticCivilizationQueueTelemetry {
   elevationPending: number;
 }
 
-/** Main-thread streaming work: semantic tiles, activations, admissions, chunk uploads. */
+/**
+ * Streaming work the render thread itself pays for: GPU uploads of building
+ * chunks and light cells. Semantic streaming, admission and geometry run in
+ * workers, so they cannot make the frame governor blame streaming.
+ */
 export function streamingQueueDepth(queue: SemanticCivilizationQueueTelemetry): number {
+  return queue.buildingChunksPending + queue.lightUploadsPending;
+}
+
+/**
+ * Work behind the streams, off the render thread: semantic tiles and their
+ * activation, building admissions and refinement, raster paints, light cell
+ * builds, height grids and admissions parked on ground.
+ */
+export function representationQueueDepth(queue: SemanticCivilizationQueueTelemetry): number {
   return (
     queue.roadTilesPending +
     queue.roadActivationsPending +
@@ -316,19 +296,8 @@ export function streamingQueueDepth(queue: SemanticCivilizationQueueTelemetry): 
     queue.buildingActivationsPending +
     queue.buildingAdmissionsPending +
     queue.buildingRepresentationsPending +
-    queue.buildingChunksPending
-  );
-}
-
-/**
- * Representation work behind the streams, mostly off-thread: raster paints,
- * light cell builds and uploads, height grids, and admissions parked on ground.
- */
-export function representationQueueDepth(queue: SemanticCivilizationQueueTelemetry): number {
-  return (
     queue.roadRasterInFlight +
     queue.lightCellsBuilding +
-    queue.lightUploadsPending +
     queue.elevationPending +
     queue.buildingGroundDeferred
   );
@@ -349,11 +318,6 @@ function resolveOptionalEndpoint(
     ? { ...endpoint, template: new URL(endpoint.template, base).toString() }
     : undefined;
 }
-
-// The instanced building GLB supports 8,192 identities. A parent with parts is
-// represented by those parts (not by parent + parts), so split by the actual
-// expanded render count and leave headroom below the builder's hard limit.
-export const MAX_BUILDING_IDENTITIES_PER_ADMISSION = 7_500;
 
 /** Split only Cesium materialization; the authoritative RoadGraph tile remains whole. */
 /**
@@ -378,74 +342,11 @@ export const MAX_BUILDING_IDENTITIES_PER_ADMISSION = 7_500;
  * that identity as a content revision key. A replaced feature is a new object
  * and so re-splits; entries release with their source.
  */
-type BuildingAdmissionJob = { baseKey: string; key: string; feature: BuildingGraphTile };
-
-const splitAdmissionCache = new WeakMap<BuildingGraphTile, BuildingAdmissionJob[]>();
-const parentOnlySplitAdmissionCache = new WeakMap<BuildingGraphTile, BuildingAdmissionJob[]>();
-
-export function splitBuildingAdmissionsCached(
-  baseKey: string,
-  feature: BuildingGraphTile,
-  featureIndex: number,
-  includeParts = true
-): BuildingAdmissionJob[] {
-  const cache = includeParts ? splitAdmissionCache : parentOnlySplitAdmissionCache;
-  const cached = cache.get(feature);
-  if (cached?.[0]?.key === `${baseKey}:${featureIndex}:0`) return cached;
-  const jobs = splitBuildingAdmissions(baseKey, feature, featureIndex, includeParts);
-  if (jobs.length > 0) cache.set(feature, jobs);
-  return jobs;
-}
-
-export function splitBuildingAdmissions(
-  baseKey: string,
-  feature: BuildingGraphTile,
-  featureIndex: number,
-  includeParts = true
-): BuildingAdmissionJob[] {
-  const externalParts = new Map<string, SemanticBuildingPart[]>();
-  if (includeParts) {
-    for (const part of feature.parts) {
-      const parts = externalParts.get(part.buildingId) ?? [];
-      parts.push(part);
-      externalParts.set(part.buildingId, parts);
-    }
-  }
-  const jobs: BuildingAdmissionJob[] = [];
-  let buildings: SemanticBuilding[] = [];
-  let identityCount = 0;
-  const flush = () => {
-    if (buildings.length === 0) return;
-    const parentIds = new Set(buildings.map((building) => building.id));
-    jobs.push({
-      baseKey,
-      key: `${baseKey}:${featureIndex}:${jobs.length}`,
-      feature: {
-        buildings,
-        parts: includeParts ? feature.parts.filter((part) => parentIds.has(part.buildingId)) : [],
-        ...(feature.compiledUrban ? { compiledUrban: feature.compiledUrban } : {})
-      }
-    });
-    buildings = [];
-    identityCount = 0;
-  };
-  for (const building of feature.buildings) {
-    const partCount = includeParts
-      ? (building.parts?.length ?? externalParts.get(building.id)?.length ?? 0)
-      : 0;
-    const buildingIdentityCount = Math.max(1, partCount);
-    if (
-      buildings.length > 0 &&
-      identityCount + buildingIdentityCount > MAX_BUILDING_IDENTITIES_PER_ADMISSION
-    ) {
-      flush();
-    }
-    buildings.push(building);
-    identityCount += buildingIdentityCount;
-  }
-  flush();
-  return jobs;
-}
+export {
+  MAX_BUILDING_IDENTITIES_PER_ADMISSION,
+  splitBuildingAdmissions,
+  splitBuildingAdmissionsCached
+} from "../world/buildings/BuildingPipeline";
 
 function tilesetRenderStatistics(tileset?: Cesium3DTileset): CesiumRenderStatistics {
   if (!tileset) return {};
@@ -459,45 +360,6 @@ function tilesetRenderStatistics(tileset?: Cesium3DTileset): CesiumRenderStatist
   return (
     (tileset as unknown as { _statisticsPerPass?: CesiumRenderStatistics[] })
       ._statisticsPerPass?.[0] ?? {}
-  );
-}
-
-function roadTileBounds(tile: RoadGraphTile):
-  | {
-      minLongitude: number;
-      minLatitude: number;
-      maxLongitude: number;
-      maxLatitude: number;
-    }
-  | undefined {
-  let minLongitude = Number.POSITIVE_INFINITY;
-  let minLatitude = Number.POSITIVE_INFINITY;
-  let maxLongitude = Number.NEGATIVE_INFINITY;
-  let maxLatitude = Number.NEGATIVE_INFINITY;
-  for (const segment of tile.segments) {
-    for (const point of segment.geometry) {
-      minLongitude = Math.min(minLongitude, point.longitude);
-      minLatitude = Math.min(minLatitude, point.latitude);
-      maxLongitude = Math.max(maxLongitude, point.longitude);
-      maxLatitude = Math.max(maxLatitude, point.latitude);
-    }
-  }
-  if (!Number.isFinite(minLongitude)) return undefined;
-  return { minLongitude, minLatitude, maxLongitude, maxLatitude };
-}
-
-function buildingIntersectsBounds(
-  building: SemanticBuilding,
-  bounds: NonNullable<ReturnType<typeof roadTileBounds>>
-): boolean {
-  return building.footprint.polygons.some((polygon) =>
-    polygon.outer.some(
-      (point) =>
-        point.longitude >= bounds.minLongitude &&
-        point.longitude <= bounds.maxLongitude &&
-        point.latitude >= bounds.minLatitude &&
-        point.latitude <= bounds.maxLatitude
-    )
   );
 }
 
@@ -571,10 +433,11 @@ export class SemanticCivilizationSystem {
     byTier: { P0: 0, P1: 0, P2: 0, P3: 0 } as Record<string, number>
   };
   private routeWarmInFlight = false;
-  private lazyMisses = 0;
-  private readyInconsistencies = 0;
-  private readonly roads: RoadGraphStreamer;
-  private readonly buildings: BuildingGraphStreamer;
+  /**
+   * Building and road semantics, generated fill and admission, in their own
+   * worker; this thread only uploads the chunks it builds.
+   */
+  private readonly buildingWorld: BuildingWorldClient;
   private readonly hydrology: SemanticHydrologyStreamer;
   private readonly hydroRenderer: CesiumHydroRenderer;
   private readonly regionalEvidence: RegionalEvidenceStreamer;
@@ -586,7 +449,6 @@ export class SemanticCivilizationSystem {
   private readonly leafAvailability: RoadLeafAvailability;
   private readonly lightClockOriginMs = performance.now();
   private lightsReleased = false;
-  private readonly buildingRenderer: ProceduralBuildingRenderer;
   /** Off-thread world work: terrain rasterisation, tile decoding, painting, light fields. */
   private readonly workers: WorldWorkerTransport;
   /** Ground heights for every placed feature; never `globe.getHeight`. */
@@ -594,172 +456,27 @@ export class SemanticCivilizationSystem {
   private readonly night = new NightLightingSystem();
   private readonly osmNight?: OsmBuildingsNightShader;
   private readonly osmCoverage?: OsmBuildingCoverageIndex;
-  private readonly representationResolver = new BuildingRepresentationResolver();
   private readonly attributionElement: HTMLDivElement;
   private destroyed = false;
-  private osmCoverageRevision = 0;
-  private lastRepresentationEvaluationMs = 0;
-  private readonly representationQueue: Array<{
-    baseKey: string;
-    key: string;
-    feature: BuildingGraphTile;
-  }> = [];
-  private readonly buildingAdmissionQueue: Array<{
-    baseKey: string;
-    key: string;
-    feature: BuildingGraphTile;
-  }> = [];
-  private readonly buildingRenderKeys = new Map<string, string[]>();
-  private readonly roadFeatureKeys = new Map<string, string[]>();
-  private readonly roadFeatures = new Map<string, RoadGraphTile>();
-  private readonly generatedBuildings = new Map<string, readonly SemanticBuilding[]>();
-  private generatedRefreshQueue: string[] = [];
-  private generatedRefreshDirty = false;
-  /** Exact dependency-scoped scheduling; the global wave above is the DEV oracle. */
-  private readonly generatedScheduler = new GeneratedRegionScheduler();
-  private readonly generatedRoadRevisions = new Map<string, number>();
-  private readonly buildingIndexArmInit =
-    (readBuildingIndexArmFromStorage(),
-    readGeneratedInvalidationArmFromStorage(),
-    readLocalCountArmFromStorage(),
-    readRegionalFastPathArmFromStorage(),
-    true);
-  private readonly buildingIndex = new BuildingSpatialIndex();
+  private readonly regionalFastPathArmInit = (readRegionalFastPathArmFromStorage(), true);
 
-  /** U1 transports c2 parts as semantics but deliberately renders the legacy parent set. */
-  /**
-   * Ordinary-render ownership for one render-admission key.
-   *
-   * Render keys are `<z>/<x>/<y>:<featureIndex>:<jobIndex>` and graph keys are
-   * `<z>/<x>/<y>:<featureIndex>`, so the graph key is the render key without its last segment.
-   * Tile addresses use slashes, never colons, so the split is unambiguous.
-   */
-  private renderOwnershipFor(renderKey: string): BuildingRenderOwnership {
-    const lastSeparator = renderKey.lastIndexOf(":");
-    if (lastSeparator <= 0) return { disowned: EMPTY_RENDER_DISOWNED, revision: 0 };
-    return this.buildings.graph.renderOwnership(renderKey.slice(0, lastSeparator));
-  }
-
-  private includeBuildingPartsInRenderAdmissions(feature: BuildingGraphTile): boolean {
-    return feature.compiledUrban?.compilerVersion !== "u1";
-  }
-  /**
-   * Obstacle-query index for generated-building placement.
-   *
-   * Deliberately separate from `buildingSpatialIndex`, which files a building
-   * under its *first footprint point* only. That is sufficient for the coarse
-   * road-bounds sweep it was built for, but incomplete for candidate-local
-   * collision queries: a large footprint can overlap a candidate while its
-   * first vertex sits in a different cell. This index files each building into
-   * every cell its footprint bounding box covers, so a bbox query is complete.
-   */
-
-  /** DEV decomposition of the generated-fill stage; cumulative per capture. */
-  private readonly generatedProfile = {
-    indexRebuildMs: 0,
-    indexRebuilds: 0,
-    /** Buildings walked by a *full* rebuild only; incremental work is counted below. */
-    indexBuildingsScanned: 0,
-    indexFullRebuilds: 0,
-    indexFullRebuildBuildingsScanned: 0,
-    indexTileAdds: 0,
-    indexTileRemoves: 0,
-    indexBuildingsAdded: 0,
-    indexBuildingsRemoved: 0,
-    indexBinsTouchedAdd: 0,
-    indexBinsTouchedRemove: 0,
-    indexMaintenanceMs: 0,
-    localCountQueries: 0,
-    localCountCellsVisited: 0,
-    localCountInteriorCells: 0,
-    localCountBoundaryCells: 0,
-    localCountInteriorBuildingsAggregated: 0,
-    localCountBoundaryBuildingsInspected: 0,
-    localCountMatches: 0,
-    localCountMs: 0,
-    localCountMismatches: 0,
-    roadQueueBuildMs: 0,
-    roadQueueBuilds: 0,
-    roadFeaturesQueued: 0,
-    // Exact local invalidation (section 25/77 telemetry).
-    dependencyKeysDirtied: 0,
-    certificateHits: 0,
-    resultCacheHits: 0,
-    exactRecomputes: 0,
-    staleEvaluationRetries: 0,
-    referenceArmMismatches: 0,
-    localLookupMs: 0,
-    fallbackGenerationMs: 0,
-    rendererActivationMs: 0,
-    refreshes: 0,
-    localRealMatched: 0,
-    generatedCreated: 0,
-    // Wave accounting: a cheap [...keys()] can still author seconds of work.
-    queueClears: 0,
-    pendingKeysDropped: 0,
-    wavesStarted: 0,
-    wavesCompleted: 0,
-    wavesSuperseded: 0,
-    buildingMutations: 0,
-    quietWindowEligible: 0,
-    dirtyWaitTotalMs: 0
-  };
-  private generatedWaveActive = false;
-  private generatedDirtySinceMs: number | null = null;
-
-  /** Per-call generator durations; G1 acceptance is this distribution. */
-  private readonly fallbackSamples: number[] = [];
-
+  /** Generated-fill decomposition, cumulative, from the building world. */
   get generatedFillProfile(): Readonly<Record<string, number>> {
-    return {
-      ...this.generatedProfile,
-      residentRoadFeatures: this.roadFeatures.size,
-      ...fallbackQueryStats
-    };
+    return this.buildingWorld.telemetry?.pipeline.generatedFillProfile ?? {};
   }
 
   /**
-   * Valid distribution over individual generator invocations.
-   *
-   * Deliberately not routed through the churn counters: those are cumulative
-   * and get differenced per window, which is meaningless for a percentile and
-   * produced the impossible P95 > P99 reading.
+   * Distribution over individual generator invocations. Not routed through the
+   * churn counters: a percentile cannot be differenced per window.
    */
-  /**
-   * Whether the prepared-clearance WeakMap is seeing stable tile identities.
-   * More distinct objects than feature keys means the same semantic feature is
-   * arriving as fresh objects and the cache cannot hold.
-   */
-  private readonly seenRoadTiles = new WeakSet<object>();
-  private readonly roadTileObjectsByKey = new Map<string, number>();
-  private uniqueRoadTileObjects = 0;
-
-  get roadClearancePreparation(): Readonly<Record<string, number>> {
-    return {
-      ...roadClearancePrepareDistribution(),
-      uniqueRoadTileObjects: this.uniqueRoadTileObjects,
-      uniqueRoadFeatureKeys: this.roadTileObjectsByKey.size,
-      repeatedPreparationsForSameFeature:
-        this.uniqueRoadTileObjects - this.roadTileObjectsByKey.size
-    };
-  }
-
   get generatedFallbackDistribution(): Readonly<Record<string, number>> {
-    const sorted = [...this.fallbackSamples].sort((left, right) => left - right);
-    const at = (fraction: number): number =>
-      sorted.length === 0
-        ? 0
-        : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
-    return {
-      count: sorted.length,
-      totalMs: +sorted.reduce((sum, value) => sum + value, 0).toFixed(3),
-      p50: +at(0.5).toFixed(3),
-      p95: +at(0.95).toFixed(3),
-      p99: +at(0.99).toFixed(3),
-      max: sorted.length === 0 ? 0 : +sorted[sorted.length - 1].toFixed(3)
-    };
+    return this.buildingWorld.telemetry?.pipeline.generatedFallbackDistribution ?? {};
   }
-  private lastBuildingMutationMs = 0;
+
+  /** Whether the prepared-clearance cache sees stable road tile identities. */
+  get roadClearancePreparation(): Readonly<Record<string, number>> {
+    return this.buildingWorld.telemetry?.pipeline.roadClearancePreparation ?? {};
+  }
   private debugMode: CivilizationDebugMode = "final";
   /**
    * Live per-layer render switchboard.
@@ -769,17 +486,6 @@ export class SemanticCivilizationSystem {
    * running, which is what makes a toggle a clean attribution of DRAW cost.
    */
   private renderLayers: RenderLayerState = defaultRenderLayers();
-
-  /**
-   * True while the player has the Overture city switched off.
-   *
-   * Gates ADMISSION, not just visibility: residency keeps re-admitting resident tiles every
-   * frame, so a visibility-only switch would rebuild the chunks it just released and the city
-   * would never actually clear.
-   */
-  private get buildingLayerOff(): boolean {
-    return !this.renderLayers.overtureBuildings;
-  }
 
   /**
    * Replace the live layer switchboard.
@@ -793,26 +499,15 @@ export class SemanticCivilizationSystem {
     const previous = this.renderLayers;
     this.renderLayers = layers;
 
-    // Any building-layer change rebuilds the city's render products. A tier lives inside the
-    // same chunk bookkeeping as its siblings, so releasing one tier selectively would mean
-    // hand-maintaining per-tier counts; clearing and re-admitting reuses the paths that
-    // residency already exercises every frame and cannot drift.
-    const buildingLayerKeys = [
-      "overtureBuildings",
-      "buildingMassing",
-      "buildingStructural",
-      "buildingFull",
-      "buildingObstruction"
-    ] as const;
-    const buildingLayersChanged = buildingLayerKeys.some((key) => previous[key] !== layers[key]);
-    if (buildingLayersChanged) {
-      this.buildingRenderer.clearAll();
-      this.buildingAdmissionQueue.length = 0;
-      this.representationQueue.length = 0;
-      this.buildingRenderKeys.clear();
-      // Re-admit unless the whole city is off, in which case there is nothing to draw.
-      if (layers.overtureBuildings) this.requeueBuildingAdmissions();
-    }
+    // Any building-layer change rebuilds the city's render products: the
+    // building world releases every chunk and re-admits from resident tiles.
+    this.buildingWorld.setLayers({
+      overtureBuildings: layers.overtureBuildings,
+      buildingMassing: layers.buildingMassing,
+      buildingStructural: layers.buildingStructural,
+      buildingFull: layers.buildingFull,
+      buildingObstruction: layers.buildingObstruction
+    });
 
     // Roads and lights read the layer switches every frame; switching off
     // releases the imagery layer and the light cells outright.
@@ -821,25 +516,6 @@ export class SemanticCivilizationSystem {
       // `show = false` alone keeps every selected tile resident on the GPU. Trimming releases
       // the ones the tileset is no longer drawing.
       this.osmBuildings.trimLoadedTiles();
-    }
-  }
-
-  /** Re-admit every resident building tile after the layer was cleared. */
-  private requeueBuildingAdmissions(): void {
-    for (const tile of this.buildings.activeTiles) {
-      const baseKey = semanticTileKey(tile.address);
-      const keys: string[] = [];
-      for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
-        const jobs = splitBuildingAdmissionsCached(
-          baseKey,
-          tile.features[featureIndex],
-          featureIndex,
-          this.includeBuildingPartsInRenderAdmissions(tile.features[featureIndex])
-        );
-        for (const job of jobs) keys.push(job.key);
-        this.buildingAdmissionQueue.push(...jobs);
-      }
-      this.buildingRenderKeys.set(baseKey, keys);
     }
   }
 
@@ -981,11 +657,6 @@ export class SemanticCivilizationSystem {
       availableLevels: manifest.availableLevels,
       field: this.lightField
     });
-    this.buildingRenderer = new ProceduralBuildingRenderer(
-      viewer,
-      this.elevation,
-      this.urbanConfig
-    );
     if (
       osmBuildings &&
       (this.buildingRenderingSuppressed ||
@@ -994,164 +665,24 @@ export class SemanticCivilizationSystem {
       osmBuildings.preloadWhenHidden = false;
     }
     if (osmBuildings) this.osmCoverage = new OsmBuildingCoverageIndex(osmBuildings);
-    const coverage: SemanticGlobalCoverage | undefined = this.availability
-      ? {
-          tileState: (address) => this.availability?.peek({ kind: "roads", address }) ?? "UNKNOWN",
-          onLazyMiss: () => {
-            this.lazyMisses += 1;
-          },
-          onReadyInconsistency: (report) => {
-            // A READY tile whose object is absent or unusable is a registry/store
-            // disagreement, not a cache miss. Invalidate and re-ask rather than
-            // silently demoting it to MISSING and retrying forever.
-            this.readyInconsistencies += 1;
-            void this.availability?.reconcileInconsistency({
-              kind: "roads",
-              address: report.address
-            });
-          }
-        }
-      : undefined;
-    const buildingCoverage: SemanticGlobalCoverage | undefined = this.availability
-      ? {
-          tileState: (address) =>
-            this.availability?.peek({ kind: "buildings", address }) ?? "UNKNOWN",
-          onLazyMiss: () => {
-            this.lazyMisses += 1;
-          },
-          onReadyInconsistency: (report) => {
-            // A READY tile whose object is absent or unusable is a registry/store
-            // disagreement, not a cache miss. Invalidate and re-ask rather than
-            // silently demoting it to MISSING and retrying forever.
-            this.readyInconsistencies += 1;
-            void this.availability?.reconcileInconsistency({
-              kind: "buildings",
-              address: report.address
-            });
-          }
-        }
-      : undefined;
-    this.roads = new RoadGraphStreamer(
-      manifest,
-      (tile) => {
-        // The road graph here feeds gameplay-side consumers (generated
-        // fallback buildings). Drawing roads and lights reads the same
-        // immutable leaves in the workers, independent of this residency.
-        const baseKey = semanticTileKey(tile.address);
-        const featureKeys: string[] = [];
-        tile.features.forEach((feature: RoadGraphTile, featureIndex) => {
-          const featureKey = `${baseKey}:${featureIndex}`;
-          featureKeys.push(featureKey);
-          this.roadFeatures.set(featureKey, feature);
-        });
-        this.roadFeatureKeys.set(baseKey, featureKeys);
-        for (const featureKey of featureKeys) this.registerGeneratedRegion(featureKey);
-        this.scheduleGeneratedRefresh();
-      },
-      (tile) => {
-        const baseKey = semanticTileKey(tile.address);
-        for (const key of this.roadFeatureKeys.get(baseKey) ?? []) {
-          this.roadFeatures.delete(key);
-          this.generatedBuildings.delete(key);
-          this.generatedScheduler.deactivateRegion(key);
-          if (!this.buildingRenderingSuppressed) {
-            this.buildingRenderer.deactivateTile(`generated:${key}`);
-          }
-        }
-        this.roadFeatureKeys.delete(baseKey);
-        this.scheduleGeneratedRefresh();
-      },
-      coverage
-    );
-    this.buildings = new BuildingGraphStreamer(
-      manifest,
-      (tile, mutation) => {
-        const callbackStartedAt = performance.now();
-        const baseKey = semanticTileKey(tile.address);
-        const jobs = this.buildingRenderingSuppressed
-          ? []
-          : tile.features.flatMap((feature, featureIndex) =>
-              splitBuildingAdmissionsCached(
-                baseKey,
-                feature,
-                featureIndex,
-                this.includeBuildingPartsInRenderAdmissions(feature)
-              )
-            );
-        this.buildingRenderKeys.set(
-          baseKey,
-          jobs.map((job) => job.key)
-        );
-        this.buildingAdmissionQueue.push(...jobs);
-        this.lastBuildingMutationMs = performance.now();
-        // Fold this tile into the persistent index instead of invalidating the
-        // whole thing: cost is now this tile's buildings, not every resident one.
-        // Mirror the authoritative graph delta exactly. Deriving the population
-        // from tile features or per-tile accepted lists diverges from
-        // graph.values(), which is the population the generator has always seen.
-        const afterAdmissionPrep = performance.now();
-        this.buildingIndex.applyMutation(mutation);
-        this.invalidateGeneratedForMutation(mutation);
-        const afterIndexDelta = performance.now();
-        this.syncBuildingIndexStats();
-        this.scheduleGeneratedRefresh();
-        const finishedCallback = performance.now();
-        buildingActivationProfile.admissionPrepMs += afterAdmissionPrep - callbackStartedAt;
-        buildingActivationProfile.indexDeltaMs += afterIndexDelta - afterAdmissionPrep;
-        buildingActivationProfile.accountingMs += finishedCallback - afterIndexDelta;
-        buildingActivationProfile.admissionJobs += jobs.length;
-        buildingActivationProfile.callbackMs += finishedCallback - callbackStartedAt;
-        const activationEntry = buildingActivationLog[buildingActivationLog.length - 1];
-        if (activationEntry) {
-          activationEntry.admissionPrepMs = +(afterAdmissionPrep - callbackStartedAt).toFixed(2);
-          activationEntry.indexDeltaMs = +(afterIndexDelta - afterAdmissionPrep).toFixed(2);
-          activationEntry.accountingMs = +(finishedCallback - afterIndexDelta).toFixed(2);
-          activationEntry.admissionJobs = jobs.length;
+    const iso = this.worldPerformanceIsolation;
+    this.buildingWorld = new BuildingWorldClient(
+      viewer,
+      this.elevation,
+      {
+        manifest,
+        urbanConfig: this.urbanConfig,
+        osmTilesetPresent: osmBuildings !== undefined,
+        isolation: {
+          renderingSuppressed: this.buildingRenderingSuppressed,
+          drawSuppressed: this.buildingDrawSuppressed,
+          massingOnly: ["massing-only", "massing-only-frozen"].includes(iso),
+          buildingsUnstreamed: iso === "roads-basic",
+          inert: iso === "base"
         }
       },
-      (tile, mutation) => {
-        const baseKey = semanticTileKey(tile.address);
-        const keys = new Set(this.buildingRenderKeys.get(baseKey) ?? []);
-        for (const key of keys) this.buildingRenderer.deactivateTile(key);
-        this.buildingRenderKeys.delete(baseKey);
-        for (let index = this.buildingAdmissionQueue.length - 1; index >= 0; index -= 1) {
-          if (this.buildingAdmissionQueue[index].baseKey === baseKey) {
-            this.buildingAdmissionQueue.splice(index, 1);
-          }
-        }
-        for (let index = this.representationQueue.length - 1; index >= 0; index -= 1) {
-          if (this.representationQueue[index].baseKey === baseKey) {
-            this.representationQueue.splice(index, 1);
-          }
-        }
-        for (const feature of tile.features) {
-          for (const building of feature.buildings) {
-            if (!this.buildings.graph.hasBuilding(building.id)) {
-              this.representationResolver.forget(building.id);
-            }
-            for (const part of building.parts ?? []) {
-              if (!this.buildings.graph.hasPart(part.id)) {
-                this.representationResolver.forget(part.id);
-              }
-            }
-          }
-          for (const part of feature.parts) {
-            if (!this.buildings.graph.hasPart(part.id)) {
-              this.representationResolver.forget(part.id);
-            }
-          }
-        }
-        this.lastBuildingMutationMs = performance.now();
-        this.buildingIndex.applyMutation(mutation);
-        this.invalidateGeneratedForMutation(mutation);
-        this.syncBuildingIndexStats();
-        this.scheduleGeneratedRefresh();
-      },
-      this.regionalCharacter,
-      buildingCoverage,
-      this.urbanConfig.enabled && this.urbanConfig.useCompiledTiles
-        ? this.urbanConfig.mode
-        : "legacy"
+      undefined,
+      this.osmCoverage
     );
     this.hydroRenderer = new CesiumHydroRenderer(viewer);
     this.hydrology = new SemanticHydrologyStreamer(
@@ -1213,6 +744,7 @@ export class SemanticCivilizationSystem {
   freezeBuildingLifecycle(frozen: boolean): void {
     if (!import.meta.env.DEV) return;
     this.buildingLifecycleFrozen = frozen;
+    this.buildingWorld.freeze(frozen);
   }
 
   get buildingLifecycleFrozenForBenchmark(): boolean {
@@ -1233,7 +765,7 @@ export class SemanticCivilizationSystem {
       // resident representation is torn down midway through a capture.
       this.roadSurface.setVisible(false);
       this.lightField.show = false;
-      this.buildingRenderer.setVisibility(false, false, false);
+      this.buildingWorld.setVisibility(false, false, false);
       if (this.osmBuildings) this.osmBuildings.show = false;
       if (this.profilingEnabled) profile.total = performance.now() - frameStartedAt;
       return;
@@ -1264,7 +796,7 @@ export class SemanticCivilizationSystem {
       altitudeMeters: frame.altitudeMeters,
       regionalEmission: Math.min(
         1,
-        Math.log1p(this.buildings.graph.buildingCount) / Math.log(5_001)
+        Math.log1p(this.buildingWorld.telemetry?.pipeline.buildingCount ?? 0) / Math.log(5_001)
       ),
       atmosphericScatter: frame.atmosphericScatter,
       quality: frame.quality
@@ -1276,12 +808,20 @@ export class SemanticCivilizationSystem {
     const radius = semanticBuildingTileRadius();
     const residencyStartedAt = this.profilingEnabled ? performance.now() : 0;
     stageStartedAt = residencyStartedAt;
-    this.roads.update(positions, frame.groundMetresPerPixel, radius);
-    if (this.profilingEnabled) profile.roadResidency = performance.now() - stageStartedAt;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    if (this.worldPerformanceIsolation !== "roads-basic" && !this.buildingLifecycleFrozen) {
-      this.buildings.update(positions, frame.groundMetresPerPixel, radius);
-    }
+    // Building and road residency, admission, generated fill and premium
+    // refinement all run in the building world; this is one postMessage.
+    const budget = frame.renderBudget;
+    this.buildingWorld.update({
+      positions,
+      groundMetresPerPixel: frame.groundMetresPerPixel,
+      radius,
+      caps: {
+        maxMassingInstances: budget?.maxMassingInstances ?? 40_000,
+        maxStructuralBuildings: budget?.maxStructuralBuildings ?? 4_000,
+        maxFullBuildings: budget?.maxFullBuildings ?? 1_000,
+        maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
+      }
+    });
     if (this.profilingEnabled) profile.buildingResidency = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (this.worldPerformanceIsolation !== "roads-basic") {
@@ -1298,125 +838,6 @@ export class SemanticCivilizationSystem {
     }
     if (import.meta.env.DEV) this.logResolvedResidency();
     const nowMs = performance.now();
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    const admission =
-      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen || this.buildingLayerOff
-        ? undefined
-        : this.buildingAdmissionQueue.shift();
-    if (admission) {
-      this.buildingRenderer.activateTile(
-        admission.key,
-        admission.feature,
-        !!this.osmBuildings,
-        (building) =>
-          this.representationResolver.resolve(
-            building.id,
-            this.osmCoverage?.matches(building) ?? false,
-            nowMs
-          ) === "premium",
-        this.renderOwnershipFor(admission.key)
-      );
-    } else if (
-      !this.buildingRenderingSuppressed &&
-      !this.buildingLifecycleFrozen &&
-      !this.buildingLayerOff
-    ) {
-      // At most one heavy admission per frame: a parked one completes only on a free frame.
-      this.buildingRenderer.pumpDeferredAdmissions();
-    }
-    if (this.profilingEnabled) profile.admission = performance.now() - stageStartedAt;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    if (
-      !this.buildingRenderingSuppressed &&
-      !this.buildingLifecycleFrozen &&
-      !this.buildingLayerOff &&
-      this.generatedRefreshDirty &&
-      this.buildingAdmissionQueue.length === 0 &&
-      nowMs - this.lastBuildingMutationMs >= 300
-    ) {
-      // No rebuild step: every authoritative tile is folded into the index when
-      // it activates and released when it deactivates, so the index is always
-      // current. The previous dirty-then-rescan path walked every resident
-      // building on each tile change.
-      this.syncBuildingIndexStats();
-      const queueStartedAt = performance.now();
-      this.generatedProfile.quietWindowEligible += 1;
-      this.generatedProfile.wavesStarted += 1;
-      this.generatedWaveActive = true;
-      if (this.generatedDirtySinceMs !== null) {
-        this.generatedProfile.dirtyWaitTotalMs += queueStartedAt - this.generatedDirtySinceMs;
-        this.generatedDirtySinceMs = null;
-      }
-      // The old wave: every active key, regardless of what actually changed.
-      // Retained as the DEV oracle arm so exact invalidation can be A/B'd and
-      // golden-checked against it in a live capture.
-      this.generatedRefreshQueue = generatedInvalidationArm.forceGlobalRefresh
-        ? [...this.roadFeatures.keys()]
-        : [...this.generatedScheduler.dirtyKeys];
-      this.generatedProfile.roadQueueBuilds += 1;
-      this.generatedProfile.roadFeaturesQueued += this.generatedRefreshQueue.length;
-      this.generatedProfile.roadQueueBuildMs += performance.now() - queueStartedAt;
-      this.generatedRefreshDirty = false;
-    }
-    const generatedKey =
-      this.buildingRenderingSuppressed || this.buildingLifecycleFrozen || this.buildingLayerOff
-        ? undefined
-        : this.generatedRefreshQueue.shift();
-    if (generatedKey) this.refreshGeneratedBuildings(generatedKey);
-    if (this.profilingEnabled) profile.generated = performance.now() - stageStartedAt;
-    const coverageChanged =
-      this.osmCoverage !== undefined && this.osmCoverage.revision !== this.osmCoverageRevision;
-    const representationTimerDue =
-      this.representationResolver.hasPendingTransitions &&
-      nowMs - this.lastRepresentationEvaluationMs >= 125;
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    if (
-      !this.buildingRenderingSuppressed &&
-      !this.buildingLifecycleFrozen &&
-      this.osmCoverage &&
-      (coverageChanged || representationTimerDue) &&
-      this.representationQueue.length === 0
-    ) {
-      this.osmCoverageRevision = this.osmCoverage.revision;
-      this.lastRepresentationEvaluationMs = nowMs;
-      for (const tile of this.buildings.activeTiles) {
-        const baseKey = semanticTileKey(tile.address);
-        for (let featureIndex = 0; featureIndex < tile.features.length; featureIndex += 1) {
-          this.representationQueue.push(
-            ...splitBuildingAdmissionsCached(
-              baseKey,
-              tile.features[featureIndex],
-              featureIndex,
-              this.includeBuildingPartsInRenderAdmissions(tile.features[featureIndex])
-            )
-          );
-        }
-      }
-    }
-    if (this.profilingEnabled) profile.representationScan = performance.now() - stageStartedAt;
-    const representation =
-      admission ||
-      this.buildingRenderingSuppressed ||
-      this.buildingLifecycleFrozen ||
-      this.buildingLayerOff
-        ? undefined
-        : this.representationQueue.shift();
-    stageStartedAt = this.profilingEnabled ? performance.now() : 0;
-    if (representation) {
-      this.buildingRenderer.activateTile(
-        representation.key,
-        representation.feature,
-        true,
-        (building) =>
-          this.representationResolver.resolve(
-            building.id,
-            this.osmCoverage?.matches(building) ?? false,
-            nowMs
-          ) === "premium",
-        this.renderOwnershipFor(representation.key)
-      );
-    }
-    if (this.profilingEnabled) profile.representationApply = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     const isolatedLighting = ISOLATED_LIGHTING_MODES.includes(this.debugMode);
     // One table, one rule: `final` ships the ladder untouched, an isolation
@@ -1460,28 +881,21 @@ export class SemanticCivilizationSystem {
       renderState.windowWeight = 0;
     }
     if (this.debugMode === "no-lighting") renderState.nightFactor = 0;
-    const budget = frame.renderBudget;
     const renderersStartedAt = stageStartedAt;
+    const uploader = this.buildingWorld.uploader;
     if (!this.buildingRenderingSuppressed) {
-      this.buildingRenderer.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
-      this.buildingRenderer.setDetailBudget(budget?.buildingDetail ?? 1);
-      this.buildingRenderer.setRepresentationRadii({
+      uploader.setUploadBudget(budget?.maxGpuUploadsPerFrame ?? 1);
+      uploader.setDetailBudget(budget?.buildingDetail ?? 1);
+      uploader.setRepresentationRadii({
         massingRadius: budget?.buildingMassingRadius ?? 140_000,
         structuralRadius: budget?.buildingStructuralRadius ?? 48_000,
         fullGeometryRadius: budget?.buildingFullGeometryRadius ?? 8_000
       });
-      this.buildingRenderer.setRepresentationCaps({
-        maxMassingInstances: budget?.maxMassingInstances ?? 40_000,
-        maxStructuralBuildings: budget?.maxStructuralBuildings ?? 4_000,
-        maxFullBuildings: budget?.maxFullBuildings ?? 1_000,
-        maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
-      });
-      this.buildingRenderer.setObstructionDetailRadius(budget?.obstructionLightRadius ?? 70_000);
     }
     if (this.profilingEnabled) profile.buildingBudget = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (!this.buildingRenderingSuppressed) {
-      this.buildingRenderer.updateNight({
+      uploader.setNightState({
         ...renderState,
         // The frame budget may thin *detail*, but it must not be able to darken
         // the city: the proxy and aggregate terms below the detail tiers are what
@@ -1491,6 +905,11 @@ export class SemanticCivilizationSystem {
         floorWeight: renderState.floorWeight * (budget?.buildingDetail ?? 1),
         windowWeight: renderState.windowWeight * (budget?.windowDetail ?? 1)
       });
+      this.buildingWorld.setObstructionNight(
+        renderState.localTimeHours * 3_600,
+        renderState.nightFactor,
+        budget?.obstructionLightRadius ?? 70_000
+      );
     }
     if (this.profilingEnabled) profile.buildingNight = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
@@ -1574,7 +993,7 @@ export class SemanticCivilizationSystem {
       layers.overtureBuildings &&
       !proceduralRenderOff &&
       !suppressAllCustomCivilizationVisuals;
-    this.buildingRenderer.setVisibility(
+    this.buildingWorld.setVisibility(
       drawProcedural,
       drawProcedural,
       drawProcedural &&
@@ -1582,7 +1001,7 @@ export class SemanticCivilizationSystem {
         ["final", "obstruction-lights-only"].includes(this.debugMode) &&
         this.worldPerformanceIsolation !== "massing-only"
     );
-    this.buildingRenderer.setTierVisibility({
+    uploader.setTierVisibility({
       massing:
         drawProcedural &&
         layers.buildingMassing &&
@@ -1675,32 +1094,38 @@ export class SemanticCivilizationSystem {
 
   /** O(1) lifecycle attribution snapshots for moving benchmark capture. */
   get attributionTelemetry() {
+    const pipeline = this.buildingWorld.telemetry?.pipeline;
     return {
       isolationMode: this.worldPerformanceIsolation,
-      roadStream: this.roads.lifecycleTelemetry,
-      buildingStream: this.buildings.lifecycleTelemetry,
+      roadStream: pipeline?.roadLifecycle ?? emptyStreamerLifecycle(),
+      buildingStream: pipeline?.buildingLifecycle ?? emptyStreamerLifecycle(),
       roadSurface: this.roadSurface.stats,
       lights: { field: this.lightField.stats, residency: this.lightResidency.stats },
       elevation: this.elevation.telemetry,
-      buildingRenderer: this.buildingRenderer.lifecycleTelemetry,
-      buildingChunks: this.buildingRenderer.chunkLifecycleTelemetry
+      buildingRenderer: this.buildingWorld.lifecycleTelemetry,
+      buildingChunks: this.buildingWorld.uploader.lifecycleTelemetry,
+      buildingWorker: this.buildingWorld.workerTick
     };
   }
 
-  /** Per-frame queue pressure without the full telemetry snapshot's resident-map scans. */
+  /**
+   * Per-frame queue pressure without the full telemetry snapshot's scans.
+   * Building-world counts come from its latest snapshot (at most 0.5 s old).
+   */
   get queueTelemetry(): SemanticCivilizationQueueTelemetry {
     const elevation = this.elevation.telemetry;
     const lights = this.lightField.stats;
+    const pipeline = this.buildingWorld.telemetry?.pipeline;
     return {
-      roadTilesPending: this.roads.queueDepth.pending,
-      roadActivationsPending: this.roads.queueDepth.activationPending,
+      roadTilesPending: pipeline?.roadStream.pending ?? 0,
+      roadActivationsPending: pipeline?.roadStream.activationPending ?? 0,
       roadRasterInFlight: this.roadSurface.stats.inFlight,
-      buildingTilesPending: this.buildings.queueDepth.pending,
-      buildingActivationsPending: this.buildings.queueDepth.activationPending,
-      buildingAdmissionsPending: this.buildingAdmissionQueue.length,
-      buildingRepresentationsPending: this.representationQueue.length,
-      buildingChunksPending: this.buildingRenderer.queueDepth.pendingChunks,
-      buildingGroundDeferred: this.buildingRenderer.deferredAdmissions,
+      buildingTilesPending: pipeline?.buildingStream.pending ?? 0,
+      buildingActivationsPending: pipeline?.buildingStream.activationPending ?? 0,
+      buildingAdmissionsPending: pipeline?.admissionQueue ?? 0,
+      buildingRepresentationsPending: pipeline?.representationQueue ?? 0,
+      buildingChunksPending: this.buildingWorld.uploader.queueDepth.pendingChunks,
+      buildingGroundDeferred: pipeline?.deferredAdmissions ?? 0,
       lightCellsBuilding: this.lightResidency.stats.building,
       lightUploadsPending: lights.pendingUploads,
       elevationPending:
@@ -1789,14 +1214,17 @@ export class SemanticCivilizationSystem {
   }
 
   get telemetry(): SemanticCivilizationTelemetry {
-    const roadStream = this.roads.stats;
-    const buildingStream = this.buildings.stats;
+    const world = this.buildingWorld.telemetry;
+    const pipeline = world?.pipeline;
+    const roadStream = pipeline?.roadStream ?? emptyStreamerStats();
+    const buildingStream = pipeline?.buildingStream ?? emptyStreamerStats();
     const roadSurface = this.roadSurface.stats;
     const lights = this.lightField.stats;
     const lightResidency = this.lightResidency.stats;
     const elevation = this.elevation.telemetry;
-    const buildingRender = this.buildingRenderer.stats;
-    const representationCounts = this.representationResolver.counts;
+    const buildingRender = this.buildingWorld.stats;
+    const representationCounts = pipeline?.representationCounts;
+    const ownership = pipeline?.ownership;
     const premium = tilesetRenderStatistics(this.osmBuildings);
     const frameState = this.viewer.scene as unknown as {
       frameState?: { commandList?: unknown[] };
@@ -1818,7 +1246,7 @@ export class SemanticCivilizationSystem {
         cachedEntries: availabilityStats.cachedEntries,
         lastLatencyMs: availabilityStats.lastLatencyMs,
         maxLatencyMs: availabilityStats.maxLatencyMs,
-        readyInconsistencies: this.readyInconsistencies
+        readyInconsistencies: pipeline?.readyInconsistencies ?? 0
       },
       routeWarm: this.availability && {
         demanded: this.routeWarm.demanded,
@@ -1827,7 +1255,7 @@ export class SemanticCivilizationSystem {
         aheadReadyMeters: this.routeWarm.aheadReadyMeters,
         byTier: this.routeWarm.byTier
       },
-      lazyMisses: this.lazyMisses,
+      lazyMisses: pipeline?.lazyMisses ?? 0,
       // The browser has no compiler, no DuckDB and no source credentials. This
       // is reported so QA can assert it rather than trust the architecture.
       rawSourceCompilations: 0,
@@ -1846,13 +1274,13 @@ export class SemanticCivilizationSystem {
       roadTilesNegativeCached: roadStream.negativeCachedTiles,
       roadTargetRadiusMeters: roadStream.targetRadiusMeters,
       roadActualResidentRadiusMeters: roadStream.actualResidentRadiusMeters,
-      activeRoadTileUrls: this.roads.activeTileUrls,
+      activeRoadTileUrls: pipeline?.activeRoadTileUrls ?? [],
       roadActivationPending: roadStream.activationPending,
       roadFetchMaxMs: roadStream.fetchMaxMs,
       roadDecodeMaxMs: roadStream.decodeMaxMs,
       roadActivationMaxMs: roadStream.activationMaxMs,
-      roadSegments: this.roads.graph.segmentCount,
-      connectors: this.roads.graph.connectorCount,
+      roadSegments: pipeline?.roadSegments ?? 0,
+      connectors: pipeline?.connectors ?? 0,
       roadRasterRequested: roadSurface.requested,
       roadRasterPainted: roadSurface.painted,
       roadRasterEmpty: roadSurface.empty,
@@ -1885,20 +1313,20 @@ export class SemanticCivilizationSystem {
       buildingTilesNegativeCached: buildingStream.negativeCachedTiles,
       buildingTargetRadiusMeters: buildingStream.targetRadiusMeters,
       buildingActualResidentRadiusMeters: buildingStream.actualResidentRadiusMeters,
-      activeBuildingTileUrls: this.buildings.activeTileUrls,
+      activeBuildingTileUrls: pipeline?.activeBuildingTileUrls ?? [],
       buildingActivationPending:
         buildingStream.activationPending +
-        this.buildingAdmissionQueue.length +
-        this.representationQueue.length,
+        (pipeline?.admissionQueue ?? 0) +
+        (pipeline?.representationQueue ?? 0),
       buildingFetchMaxMs: buildingStream.fetchMaxMs,
       buildingDecodeMaxMs: buildingStream.decodeMaxMs,
       buildingActivationMaxMs: buildingStream.activationMaxMs,
-      buildings: this.buildings.graph.buildingCount,
-      buildingParts: this.buildings.graph.partCount,
+      buildings: pipeline?.buildingCount ?? 0,
+      buildingParts: pipeline?.partCount ?? 0,
       proceduralBuildings: buildingRender.buildings,
       irregularBuildings: buildingRender.irregularBuildings,
       generatedBuildings: buildingRender.generatedBuildings,
-      buildingBlueprints: this.buildings.graph.blueprintCount,
+      buildingBlueprints: pipeline?.blueprintCount ?? 0,
       buildingMassingInstances: buildingRender.massingInstances,
       structuralBuildings: buildingRender.structuralBuildings,
       fullProceduralBuildings: buildingRender.fullBuildings,
@@ -1914,20 +1342,20 @@ export class SemanticCivilizationSystem {
       buildingUploadMaxMs: buildingRender.uploadMaxMs,
       buildingTransferredBytes: buildingRender.transferredBytes,
       obstructionLights: buildingRender.obstructionLights,
-      ...effectiveUrbanTelemetry(this.buildings.effectiveUrbanMode, buildingRender),
-      semanticIdentities: buildingOwnershipTelemetry.semanticIdentities,
-      renderOwnedIdentities: buildingOwnershipTelemetry.renderOwned,
-      authorityOwnedIdentities: buildingOwnershipTelemetry.authorityOwned,
-      coverageFallbackOwnedIdentities: buildingOwnershipTelemetry.coverageFallbackOwned,
-      preventedDuplicateAdmissions: buildingOwnershipTelemetry.preventedDuplicateAdmissions,
-      ownerHandoffs: buildingOwnershipTelemetry.ownerHandoffs,
-      authorityToCoverageTransitions: buildingOwnershipTelemetry.authorityToCoverage,
-      coverageToAuthorityTransitions: buildingOwnershipTelemetry.coverageToAuthority,
+      ...effectiveUrbanTelemetry(pipeline?.effectiveUrbanMode ?? "legacy", buildingRender),
+      semanticIdentities: ownership?.semanticIdentities ?? 0,
+      renderOwnedIdentities: ownership?.renderOwned ?? 0,
+      authorityOwnedIdentities: ownership?.authorityOwned ?? 0,
+      coverageFallbackOwnedIdentities: ownership?.coverageFallbackOwned ?? 0,
+      preventedDuplicateAdmissions: ownership?.preventedDuplicateAdmissions ?? 0,
+      ownerHandoffs: ownership?.ownerHandoffs ?? 0,
+      authorityToCoverageTransitions: ownership?.authorityToCoverage ?? 0,
+      coverageToAuthorityTransitions: ownership?.coverageToAuthority ?? 0,
       premium3dActive: this.osmNight !== undefined,
       osmNightActive: this.osmNight?.active ?? false,
       premiumMatchedIdentities: this.osmCoverage?.matchedIdentityCount ?? 0,
-      premiumPendingRepresentations: representationCounts["premium-pending"],
-      proceduralRecoveryRepresentations: representationCounts["procedural-recovery"],
+      premiumPendingRepresentations: representationCounts?.["premium-pending"] ?? 0,
+      proceduralRecoveryRepresentations: representationCounts?.["procedural-recovery"] ?? 0,
       cesiumCommands: frameState.frameState?.commandList?.length ?? 0,
       cesiumPrimitives:
         this.viewer.scene.primitives.length + this.viewer.scene.groundPrimitives.length,
@@ -1952,36 +1380,25 @@ export class SemanticCivilizationSystem {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.roads.destroy();
-    this.buildings.destroy();
+    this.buildingWorld.destroy();
     this.hydrology.destroy();
     this.hydroRenderer.destroy();
     this.regionalEvidence.destroy();
     this.roadSurface.destroy();
     this.lightResidency.destroy();
     if (!this.viewer.isDestroyed()) this.viewer.scene.primitives.remove(this.lightField);
-    this.buildingRenderer.destroy();
     this.elevation.destroy();
     this.workers.destroy();
     this.osmNight?.destroy();
     this.osmCoverage?.destroy();
-    this.representationResolver.clear();
-    this.buildingAdmissionQueue.length = 0;
-    this.representationQueue.length = 0;
-    this.buildingRenderKeys.clear();
-    this.roadFeatureKeys.clear();
-    this.roadFeatures.clear();
-    this.generatedBuildings.clear();
-    this.buildingIndex.clear();
-    this.generatedRefreshQueue.length = 0;
-    this.generatedScheduler.clear();
-    this.generatedRoadRevisions.clear();
     this.attributionElement.remove();
   }
 
   private logResolvedResidency(): void {
-    const roadStats = this.roads.stats;
-    const buildingStats = this.buildings.stats;
+    const pipeline = this.buildingWorld.telemetry?.pipeline;
+    if (!pipeline) return;
+    const roadStats = pipeline.roadStream;
+    const buildingStats = pipeline.buildingStream;
     if (roadStats.pending > 0 || buildingStats.pending > 0) return;
     const signature = [
       roadStats.expectedTiles,
@@ -2001,343 +1418,15 @@ export class SemanticCivilizationSystem {
         resolved: roadStats.resolvedTiles,
         missing: roadStats.missingTiles,
         negativeCached: roadStats.negativeCachedTiles,
-        activeTileUrls: this.roads.activeTileUrls
+        activeTileUrls: pipeline.activeRoadTileUrls
       },
       buildings: {
         expected: buildingStats.expectedTiles,
         resolved: buildingStats.resolvedTiles,
         missing: buildingStats.missingTiles,
         negativeCached: buildingStats.negativeCachedTiles,
-        activeTileUrls: this.buildings.activeTileUrls
+        activeTileUrls: pipeline.activeBuildingTileUrls
       }
     });
-  }
-
-  /**
-   * Registers a road feature as a generated region with the dependency
-   * scheduler. The road revision is the tile object identity counter: the
-   * streamer hands a fresh feature object per activation, so a changed object
-   * means candidate geometry and clearance may both differ.
-   */
-  private registerGeneratedRegion(key: string): void {
-    const roadTile = this.roadFeatures.get(key);
-    if (!roadTile) return;
-    const bounds = roadTileBounds(roadTile);
-    if (!bounds) return;
-    const revision = (this.generatedRoadRevisions.get(key) ?? 0) + 1;
-    this.generatedRoadRevisions.set(key, revision);
-    this.generatedScheduler.activateRegion(
-      {
-        key,
-        bounds,
-        roadSegmentCount: roadTile.segments.length,
-        roadRevision: revision
-      },
-      performance.now()
-    );
-    this.generatedScheduler.applyGlobalBuildingCount(
-      this.buildings.graph.buildingCount,
-      performance.now()
-    );
-  }
-
-  /**
-   * Translates one authoritative building delta into exact generated
-   * invalidation. Each op is applied by full footprint extent so a building
-   * reaching a region only through the obstacle bins is not missed.
-   */
-  private invalidateGeneratedForMutation(mutation: BuildingGraphMutation): void {
-    const nowMs = performance.now();
-    for (const op of mutation.ops) {
-      const extent = footprintExtent(op.building.footprint.polygons);
-      if (!extent) continue;
-      this.generatedProfile.dependencyKeysDirtied +=
-        this.generatedScheduler.invalidateBuildingExtent(extent, nowMs);
-    }
-    // The global density term, handled exactly: this is a no-op unless the
-    // count crosses a regime boundary that can actually move a region's value.
-    this.generatedProfile.dependencyKeysDirtied += this.generatedScheduler.applyGlobalBuildingCount(
-      this.buildings.graph.buildingCount,
-      nowMs
-    );
-  }
-
-  private scheduleGeneratedRefresh(): void {
-    this.generatedProfile.buildingMutations += 1;
-    if (this.generatedRefreshQueue.length > 0) {
-      // Historically this was the starvation mechanism: every mutation threw
-      // away queued work, so under constant mutation a wave never finished
-      // draining. Dirty state now lives in the scheduler rather than in this
-      // array, so clearing it drops nothing -- the queue is rebuilt from the
-      // authoritative dirty set and a pending region stays pending.
-      this.generatedProfile.queueClears += 1;
-      this.generatedProfile.pendingKeysDropped += this.generatedRefreshQueue.length;
-      if (this.generatedWaveActive) {
-        this.generatedProfile.wavesSuperseded += 1;
-        this.generatedWaveActive = false;
-      }
-    }
-    if (this.generatedDirtySinceMs === null) this.generatedDirtySinceMs = performance.now();
-    this.generatedRefreshDirty = true;
-    this.generatedRefreshQueue.length = 0;
-  }
-
-  private refreshGeneratedBuildings(key: string): void {
-    if (this.buildingRenderingSuppressed) return;
-    const roadTile = this.roadFeatures.get(key);
-    if (!roadTile) return;
-    const bounds = roadTileBounds(roadTile);
-    if (!bounds) return;
-    // Exact reuse. The stored result stays valid while the region is clean,
-    // because every input that can alter its output propagates dirt to it. This
-    // covers a zero result and a non-zero one identically: the certificate is a
-    // statement about dependency validity, never about density.
-    if (
-      !generatedInvalidationArm.forceGlobalRefresh &&
-      this.generatedScheduler.hasValidCertificate(key) &&
-      this.generatedBuildings.has(key)
-    ) {
-      this.generatedScheduler.recordCertificateHit(this.generatedBuildings.get(key)?.length === 0);
-      this.generatedProfile.certificateHits += 1;
-      if ((this.generatedBuildings.get(key)?.length ?? 0) > 0) {
-        this.generatedProfile.resultCacheHits += 1;
-      }
-      return;
-    }
-    const evaluation = generatedInvalidationArm.forceGlobalRefresh
-      ? undefined
-      : this.generatedScheduler.beginEvaluation(key);
-    this.generatedProfile.exactRecomputes += 1;
-    if (!this.seenRoadTiles.has(roadTile)) {
-      this.seenRoadTiles.add(roadTile);
-      this.uniqueRoadTileObjects += 1;
-      this.roadTileObjectsByKey.set(key, (this.roadTileObjectsByKey.get(key) ?? 0) + 1);
-    }
-    const localLookupStartedAt = performance.now();
-    // Broad population signal only. The geometric obstacle set is now resolved
-    // per candidate instead of handing this whole array to the generator.
-    // Only the count is consumed, so the aggregate query replaces materializing
-    // and de-duplicating up to ~200k identities per road tile.
-    const localRealCount = localCountArm.useLegacyQuery
-      ? this.localBuildingsForBounds(bounds).length
-      : this.countBuildingsForBounds(bounds);
-    if (localCountArm.verify) {
-      const reference = this.localBuildingsForBounds(bounds).length;
-      const candidate = localCountArm.useLegacyQuery
-        ? this.countBuildingsForBounds(bounds)
-        : localRealCount;
-      if (reference !== candidate) this.generatedProfile.localCountMismatches += 1;
-    }
-    this.generatedProfile.localLookupMs += performance.now() - localLookupStartedAt;
-    this.generatedProfile.localRealMatched += localRealCount;
-    const totalReal = this.buildings.graph.buildingCount;
-    const fallbackStartedAt = performance.now();
-    const roadSupportedPopulation =
-      roadTile.segments.length >= 180 ? Math.min(10_000, roadTile.segments.length * 12) : 0;
-    const generated = roadAwareFallbackBuildings(roadTile, {
-      populationDensity:
-        totalReal < 25 ? roadSupportedPopulation : Math.min(25_000, totalReal * 1.5),
-      realBuildingCount: localRealCount,
-      // Preserve the old candidate universe exactly: the generator may only see
-      // authoritative buildings that the previous road-bounds selection would
-      // also have included, so G1 changes discovery cost and nothing else.
-      queryRealBuildings: (candidateBounds) =>
-        this.queryObstacleCandidates(candidateBounds).filter((building) =>
-          buildingIntersectsBounds(building, bounds)
-        ),
-      maximumBuildings: localRealCount === 0 ? 96 : localRealCount < 20 ? 48 : 16,
-      // The generator independently rejects bridge/tunnel/indoor corridors and
-      // known-footprint cells. Dedicated hydrology/slope/airport masks are not
-      // available in the Cesium semantic runtime, so keep the fill deliberately
-      // bounded rather than pretending those authorities exist here.
-      placementAllowed: () => true
-    });
-    const fallbackElapsed = performance.now() - fallbackStartedAt;
-    this.generatedProfile.fallbackGenerationMs += fallbackElapsed;
-    if (this.fallbackSamples.length < 5_000) this.fallbackSamples.push(fallbackElapsed);
-    this.generatedProfile.refreshes += 1;
-    this.generatedProfile.generatedCreated += generated.length;
-    // Close the evaluation before installing. If a dependency mutated while the
-    // generator was running, the scheduler has already requeued the region with
-    // its newer state and this result is stale, so it must not be installed.
-    if (evaluation) {
-      const accepted = this.generatedScheduler.completeEvaluation(
-        key,
-        evaluation.epoch,
-        evaluation.density
-      );
-      if (!accepted) {
-        this.generatedProfile.staleEvaluationRetries += 1;
-        return;
-      }
-    }
-    this.generatedBuildings.set(key, generated);
-    const activationStartedAt = performance.now();
-    this.buildingRenderer.activateTile(
-      `generated:${key}`,
-      { buildings: generated, parts: [] },
-      false
-    );
-    this.generatedProfile.rendererActivationMs += performance.now() - activationStartedAt;
-    if (this.generatedRefreshQueue.length === 0) {
-      if (this.generatedWaveActive) {
-        this.generatedProfile.wavesCompleted += 1;
-        this.generatedWaveActive = false;
-      }
-      this.lastBuildingMutationMs = performance.now();
-    }
-  }
-
-  private static obstacleCellKeys(
-    minLongitude: number,
-    minLatitude: number,
-    maxLongitude: number,
-    maxLatitude: number
-  ): string[] {
-    const cell = 0.002;
-    const keys: string[] = [];
-    const minX = Math.floor(minLongitude / cell);
-    const maxX = Math.floor(maxLongitude / cell);
-    const minY = Math.floor(minLatitude / cell);
-    const maxY = Math.floor(maxLatitude / cell);
-    for (let x = minX; x <= maxX; x += 1) {
-      for (let y = minY; y <= maxY; y += 1) keys.push(`${x}:${y}`);
-    }
-    return keys;
-  }
-
-  /** Complete bbox-overlap candidate set for one generated placement. */
-  private queryObstacleCandidates(bounds: {
-    minLongitude: number;
-    minLatitude: number;
-    maxLongitude: number;
-    maxLatitude: number;
-  }): SemanticBuilding[] {
-    const seen = new Set<SemanticBuilding>();
-    for (const key of SemanticCivilizationSystem.obstacleCellKeys(
-      bounds.minLongitude,
-      bounds.minLatitude,
-      bounds.maxLongitude,
-      bounds.maxLatitude
-    )) {
-      const bucket = this.buildingIndex.obstacleBucket(key);
-      if (!bucket) continue;
-      for (const building of bucket) seen.add(building);
-    }
-    return [...seen];
-  }
-
-  /**
-   * Mirror the index's own counters into the generated profile so a capture
-   * reports maintenance cost without the index needing to know about profiling.
-   */
-  private syncBuildingIndexStats(): void {
-    const stats = this.buildingIndex.stats;
-    this.generatedProfile.indexFullRebuilds = stats.fullRebuilds;
-    this.generatedProfile.indexFullRebuildBuildingsScanned = stats.fullRebuildBuildingsScanned;
-    this.generatedProfile.indexTileAdds = stats.tileAdds;
-    this.generatedProfile.indexTileRemoves = stats.tileRemoves;
-    this.generatedProfile.indexBuildingsAdded = stats.buildingsAdded;
-    this.generatedProfile.indexBuildingsRemoved = stats.buildingsRemoved;
-    this.generatedProfile.indexBinsTouchedAdd = stats.binsTouchedAdd;
-    this.generatedProfile.indexBinsTouchedRemove = stats.binsTouchedRemove;
-    this.generatedProfile.indexMaintenanceMs = stats.maintenanceMs;
-    // Retained meaning: buildings walked by a *full* rescan. Incremental
-    // maintenance is reported by the indexBuildings{Added,Removed} counters.
-    this.generatedProfile.indexBuildingsScanned = stats.fullRebuildBuildingsScanned;
-    this.generatedProfile.indexRebuilds = stats.fullRebuilds;
-  }
-
-  /**
-   * Exact count of buildings the coarse population query would return.
-   *
-   * Identical result to `localBuildingsForBounds(bounds).length`, without
-   * building the matched array. A coarse cell holds a building because its
-   * first footprint vertex falls in that cell, so when the cell's whole extent
-   * lies inside the query bounds that vertex does too - and it is one of the
-   * vertices `buildingIntersectsBounds` tests. Every building in a fully
-   * interior cell therefore matches, and the cell contributes its cardinality
-   * without any per-building work. Cells straddling the boundary keep the exact
-   * predicate.
-   *
-   * The +/-1 guard cells and the inclusive bounds comparisons are reproduced
-   * unchanged; this replaces traversal with aggregation and nothing else.
-   */
-  private countBuildingsForBounds(bounds: NonNullable<ReturnType<typeof roadTileBounds>>): number {
-    const startedAt = performance.now();
-    // Classify a cell as interior only when it is unambiguously interior: a
-    // borderline call falls through to the exact predicate, which is always
-    // correct, so the guard can only cost speed and never correctness.
-    const EPSILON = 1e-9;
-    let total = 0;
-    let cellsVisited = 0;
-    let interiorCells = 0;
-    let boundaryCells = 0;
-    let interiorAggregated = 0;
-    let boundaryInspected = 0;
-    const maxX = Math.floor(bounds.maxLongitude * 100) + 1;
-    const maxY = Math.floor(bounds.maxLatitude * 100) + 1;
-    for (let x = Math.floor(bounds.minLongitude * 100) - 1; x <= maxX; x += 1) {
-      const cellMinLongitude = x / 100;
-      const cellMaxLongitude = (x + 1) / 100;
-      const longitudeInterior =
-        cellMinLongitude - EPSILON >= bounds.minLongitude &&
-        cellMaxLongitude + EPSILON <= bounds.maxLongitude;
-      for (let y = Math.floor(bounds.minLatitude * 100) - 1; y <= maxY; y += 1) {
-        const cell = `${x}:${y}`;
-        const size = this.buildingIndex.localityBucketSize(cell);
-        if (size === 0) continue;
-        cellsVisited += 1;
-        const cellMinLatitude = y / 100;
-        const cellMaxLatitude = (y + 1) / 100;
-        const interior =
-          longitudeInterior &&
-          cellMinLatitude - EPSILON >= bounds.minLatitude &&
-          cellMaxLatitude + EPSILON <= bounds.maxLatitude;
-        if (interior) {
-          interiorCells += 1;
-          interiorAggregated += size;
-          total += size;
-          continue;
-        }
-        boundaryCells += 1;
-        for (const building of this.buildingIndex.localityBucket(cell)) {
-          boundaryInspected += 1;
-          if (buildingIntersectsBounds(building, bounds)) total += 1;
-        }
-      }
-    }
-    const profile = this.generatedProfile;
-    profile.localCountQueries += 1;
-    profile.localCountCellsVisited += cellsVisited;
-    profile.localCountInteriorCells += interiorCells;
-    profile.localCountBoundaryCells += boundaryCells;
-    profile.localCountInteriorBuildingsAggregated += interiorAggregated;
-    profile.localCountBoundaryBuildingsInspected += boundaryInspected;
-    profile.localCountMatches += total;
-    profile.localCountMs += performance.now() - startedAt;
-    return total;
-  }
-
-  private localBuildingsForBounds(
-    bounds: NonNullable<ReturnType<typeof roadTileBounds>>
-  ): SemanticBuilding[] {
-    const result = new Map<string, SemanticBuilding>();
-    for (
-      let x = Math.floor(bounds.minLongitude * 100) - 1;
-      x <= Math.floor(bounds.maxLongitude * 100) + 1;
-      x += 1
-    ) {
-      for (
-        let y = Math.floor(bounds.minLatitude * 100) - 1;
-        y <= Math.floor(bounds.maxLatitude * 100) + 1;
-        y += 1
-      ) {
-        for (const building of this.buildingIndex.localityBucket(`${x}:${y}`)) {
-          if (buildingIntersectsBounds(building, bounds)) result.set(building.id, building);
-        }
-      }
-    }
-    return [...result.values()];
   }
 }

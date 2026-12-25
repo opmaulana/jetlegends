@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildBuildingChunkGlb } from "../../src/cesium/buildings/buildBuildingChunkGlb";
-import { buildIrregularBuildingChunkGlb } from "../../src/cesium/buildings/buildIrregularBuildingChunkGlb";
+import { buildBuildingChunkGlb } from "../../src/world/buildings/buildBuildingChunkGlb";
+import { buildIrregularBuildingChunkGlb } from "../../src/world/buildings/buildIrregularBuildingChunkGlb";
 
 interface ParsedChunkGltf {
   meshes: Array<{ primitives: unknown[] }>;
@@ -38,9 +38,7 @@ function uint32Accessor(buffer: ArrayBuffer, accessorIndex: number): number[] {
   const view = new DataView(buffer);
   const jsonLength = view.getUint32(12, true);
   const binaryByteOffset = 20 + jsonLength + 8 + bufferView.byteOffset;
-  return Array.from(
-    new Uint32Array(buffer, binaryByteOffset, accessor.count)
-  );
+  return Array.from(new Uint32Array(buffer, binaryByteOffset, accessor.count));
 }
 
 describe("Cesium instanced building chunks", () => {

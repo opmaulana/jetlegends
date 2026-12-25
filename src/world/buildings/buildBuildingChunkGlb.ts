@@ -1,4 +1,4 @@
-import type { BuildingInstance } from "./BuildingTypes";
+import type { BuildingInstance } from "./BuildingRenderTypes";
 
 const GLB_MAGIC = 0x46546c67;
 const GLB_VERSION = 2;

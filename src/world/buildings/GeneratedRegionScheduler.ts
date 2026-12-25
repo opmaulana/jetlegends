@@ -508,10 +508,18 @@ export class GeneratedRegionScheduler {
 
   private indexRegion(record: RegionRecord): void {
     const cells: string[] = [];
-    const minX = Math.floor((record.envelope.minCellX * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES);
-    const maxX = Math.floor((record.envelope.maxCellX * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES);
-    const minY = Math.floor((record.envelope.minCellY * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES);
-    const maxY = Math.floor((record.envelope.maxCellY * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES);
+    const minX = Math.floor(
+      (record.envelope.minCellX * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES
+    );
+    const maxX = Math.floor(
+      (record.envelope.maxCellX * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES
+    );
+    const minY = Math.floor(
+      (record.envelope.minCellY * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES
+    );
+    const maxY = Math.floor(
+      (record.envelope.maxCellY * BUILDING_CELL_DEGREES) / COARSE_CELL_DEGREES
+    );
     for (let x = minX; x <= maxX; x += 1) {
       for (let y = minY; y <= maxY; y += 1) {
         const cell = `${x}:${y}`;
@@ -542,10 +550,6 @@ function sameEnvelope(a: CellEnvelope, b: CellEnvelope): boolean {
     a.minCellY === b.minCellY &&
     a.maxCellY === b.maxCellY
   );
-}
-
-function coarseKey(longitude: number, latitude: number): string {
-  return `${Math.floor(longitude / COARSE_CELL_DEGREES)}:${Math.floor(latitude / COARSE_CELL_DEGREES)}`;
 }
 
 /** Inclusive building-cell rectangle covering a footprint extent. */
@@ -580,7 +584,11 @@ function coarseCellsForExtent(extent: GeoBounds): string[] {
 }
 
 /** Full footprint extent of a building, matching `obstacleCellsFor`. */
-export function footprintExtent(polygons: readonly { readonly outer: readonly { readonly longitude: number; readonly latitude: number }[] }[]): GeoBounds | undefined {
+export function footprintExtent(
+  polygons: readonly {
+    readonly outer: readonly { readonly longitude: number; readonly latitude: number }[];
+  }[]
+): GeoBounds | undefined {
   let minLongitude = Infinity;
   let minLatitude = Infinity;
   let maxLongitude = -Infinity;

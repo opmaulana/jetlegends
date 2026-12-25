@@ -230,6 +230,8 @@ export function gridExtremes(heights: Float32Array): {
  */
 export class ElevationStore {
   private readonly grids = new Map<number, ElevationGrid>();
+  /** Resident grids per level, so a drop never scans the store. */
+  private readonly levelCounts = new Map<number, number>();
   /** Levels with at least one resident grid, finest first. */
   private levels: number[] = [];
 
@@ -246,21 +248,36 @@ export class ElevationStore {
   }
 
   put(grid: ElevationGrid): void {
-    this.grids.set(elevationTileKey(grid.tile), grid);
-    if (!this.levels.includes(grid.tile.level)) {
-      this.levels = [...this.levels, grid.tile.level].sort((a, b) => b - a);
+    const key = elevationTileKey(grid.tile);
+    const level = grid.tile.level;
+    if (!this.grids.has(key)) {
+      const count = this.levelCounts.get(level) ?? 0;
+      this.levelCounts.set(level, count + 1);
+      if (count === 0) this.levels = [...this.levels, level].sort((a, b) => b - a);
     }
+    this.grids.set(key, grid);
   }
 
   drop(tile: TileAddress): void {
     if (!this.grids.delete(elevationTileKey(tile))) return;
     const level = tile.level;
-    for (const grid of this.grids.values()) if (grid.tile.level === level) return;
+    const count = (this.levelCounts.get(level) ?? 1) - 1;
+    if (count > 0) {
+      this.levelCounts.set(level, count);
+      return;
+    }
+    this.levelCounts.delete(level);
     this.levels = this.levels.filter((value) => value !== level);
+  }
+
+  /** Every resident grid, e.g. to seed a mirror that starts late. */
+  values(): IterableIterator<ElevationGrid> {
+    return this.grids.values();
   }
 
   clear(): void {
     this.grids.clear();
+    this.levelCounts.clear();
     this.levels = [];
   }
 

@@ -1,32 +1,20 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Viewer } from "cesium";
-import { BuildingChunkManager } from "../../src/cesium/buildings/BuildingChunkManager";
-import { ProceduralBuildingRenderer } from "../../src/cesium/buildings/ProceduralBuildingRenderer";
-import type { BuildingChunkDescriptor } from "../../src/cesium/buildings/BuildingTypes";
+import { describe, expect, it } from "vitest";
+import {
+  BuildingAdmissionPlanner,
+  type BuildingRenderSink
+} from "../../src/world/buildings/BuildingAdmissionPlanner";
+import type { BuildingChunkDescriptor } from "../../src/world/buildings/BuildingRenderTypes";
 import type { BuildingGraphTile, SemanticBuilding } from "../../src/world/buildings";
 import type { GroundSource } from "../../src/world/elevation/GroundSource";
 import type { TileAddress } from "../../src/world/elevation/ElevationGrid";
+import { readUrbanConfig } from "../../src/world/urban/UrbanConfig";
 
-class SilentWorker {
-  onmessage: unknown = null;
-  onerror: unknown = null;
-  postMessage(): void {}
-  terminate(): void {}
-}
-
-function viewer(): Viewer {
+function recordingSink(loads: BuildingChunkDescriptor[] = []): BuildingRenderSink {
   return {
-    scene: {
-      primitives: { add: (x: unknown) => x, remove: () => true },
-      globe: {
-        getHeight: () => {
-          throw new Error("buildings must never sample the globe");
-        }
-      },
-      frameState: { mode: 3 },
-      postRender: { addEventListener: () => () => undefined }
-    }
-  } as unknown as Viewer;
+    loadChunk: (descriptor) => loads.push(descriptor),
+    unloadChunk: () => undefined,
+    setObstruction: () => undefined
+  };
 }
 
 /** Ground that slopes 1 m per 1e-5 degree eastward and loads only when released. */
@@ -79,22 +67,13 @@ function building(id: string): SemanticBuilding {
   };
 }
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
-
 describe("building ground placement", () => {
   it("parks an admission until its ground heights are resident, then grounds on the lowest corner", async () => {
-    vi.stubGlobal("Worker", SilentWorker);
-    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
     const loads: BuildingChunkDescriptor[] = [];
-    vi.spyOn(BuildingChunkManager.prototype, "loadChunk").mockImplementation(async (descriptor) => {
-      loads.push(descriptor);
-      return undefined;
-    });
     const { ground, release } = slopingGround();
-    const renderer = new ProceduralBuildingRenderer(viewer(), ground);
+    const renderer = new BuildingAdmissionPlanner(recordingSink(loads), ground, {
+      urbanConfig: readUrbanConfig()
+    });
     const tile: BuildingGraphTile = { buildings: [building("a"), building("b")], parts: [] };
 
     renderer.activateTile("t", tile, false);
@@ -117,24 +96,21 @@ describe("building ground placement", () => {
     for (const instance of massing.buildings) {
       expect(originHeight + instance.baseHeightMeters).toBeCloseTo(westCorner, 3);
     }
-    renderer.destroy();
+    renderer.clearAll();
   });
 
   it("drops a parked admission when its tile is deactivated first", async () => {
-    vi.stubGlobal("Worker", SilentWorker);
-    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
-    const loadChunk = vi
-      .spyOn(BuildingChunkManager.prototype, "loadChunk")
-      .mockResolvedValue(undefined);
+    const loads: BuildingChunkDescriptor[] = [];
     const { ground, release } = slopingGround();
-    const renderer = new ProceduralBuildingRenderer(viewer(), ground);
+    const renderer = new BuildingAdmissionPlanner(recordingSink(loads), ground, {
+      urbanConfig: readUrbanConfig()
+    });
     renderer.activateTile("t", { buildings: [building("a")], parts: [] }, false);
     renderer.deactivateTile("t");
     release();
     await Promise.resolve();
     await Promise.resolve();
     expect(renderer.pumpDeferredAdmissions()).toBe(false);
-    expect(loadChunk).not.toHaveBeenCalled();
-    renderer.destroy();
+    expect(loads).toHaveLength(0);
   });
 });

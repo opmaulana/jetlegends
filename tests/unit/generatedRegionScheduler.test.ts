@@ -7,7 +7,7 @@ import {
   densityChangeIsInert,
   footprintExtent,
   populationDensityFor
-} from "../../src/cesium/GeneratedRegionScheduler";
+} from "../../src/world/buildings/GeneratedRegionScheduler";
 import { roadAwareFallbackBuildings } from "../../src/world/buildings";
 import type { GeoPoint, RoadGraphTile, RoadSegment } from "../../src/world/roads";
 import type { SemanticBuilding } from "../../src/world/buildings/BuildingGraph";
@@ -292,7 +292,8 @@ describe("generated local invalidation vs global oracle", () => {
     world.activateRoad("near", { segments: [segment("a", 0, 0)], connectors: [] });
     world.activateRoad("far", { segments: [segment("b", 40, 40)], connectors: [] });
     // Saturate density so the global term is pinned and cannot invalidate.
-    for (let i = 0; i < 17_000; i += 1) world.buildings.set(`bulk:${i}`, building(`bulk:${i}`, 80, 80));
+    for (let i = 0; i < 17_000; i += 1)
+      world.buildings.set(`bulk:${i}`, building(`bulk:${i}`, 80, 80));
     world.scheduler.applyGlobalBuildingCount(world.buildings.size);
     world.convergeLocal();
 
@@ -335,7 +336,8 @@ describe("generated local invalidation vs global oracle", () => {
     // Dense real footprints blanket the frontage, forcing a zero generated result.
     for (let i = -1; i <= 51; i += 1) world.addBuilding(blockingBuilding(`real:${i}`, 0.0002 * i));
     // Saturate the global count so density is pinned and distant churn is inert.
-    for (let i = 0; i < 17_000; i += 1) world.buildings.set(`bulk:${i}`, building(`bulk:${i}`, 80, 80));
+    for (let i = 0; i < 17_000; i += 1)
+      world.buildings.set(`bulk:${i}`, building(`bulk:${i}`, 80, 80));
     world.scheduler.applyGlobalBuildingCount(world.buildings.size);
     world.convergeLocal();
     expect(world.generated.get("dense")).toEqual([]);

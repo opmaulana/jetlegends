@@ -1,63 +1,42 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Model, type Viewer } from "cesium";
-import { BuildingChunkManager } from "../../src/cesium/buildings/BuildingChunkManager";
-import { ProceduralBuildingRenderer } from "../../src/cesium/buildings/ProceduralBuildingRenderer";
+import { BuildingChunkUploader } from "../../src/cesium/buildings/BuildingChunkUploader";
+import {
+  BuildingAdmissionPlanner,
+  type BuildingRenderSink
+} from "../../src/world/buildings/BuildingAdmissionPlanner";
 import type {
-  BuildingChunkDescriptor,
-  BuildingChunkWorkerRequest,
-  BuildingChunkWorkerResponse
-} from "../../src/cesium/buildings/BuildingTypes";
+  BuildingTier,
+  BuiltBuildingChunk
+} from "../../src/world/buildings/BuildingWorldProtocol";
 import type { BuildingGraphTile, SemanticBuilding } from "../../src/world/buildings";
 import { readUrbanConfig } from "../../src/world/urban/UrbanConfig";
+import type { UrbanConfig } from "../../src/world/urban/UrbanTypes";
 import { flatGround } from "../../src/world/elevation/GroundSource";
 import { effectiveUrbanTelemetry } from "../../src/cesium/SemanticCivilizationSystem";
 
-class TestWorker {
-  onmessage: ((event: MessageEvent<BuildingChunkWorkerResponse>) => void) | null = null;
-  onerror: ((event: ErrorEvent) => void) | null = null;
+const NULL_SINK: BuildingRenderSink = {
+  loadChunk: () => undefined,
+  unloadChunk: () => undefined,
+  setObstruction: () => undefined
+};
 
-  postMessage(request: BuildingChunkWorkerRequest): void {
-    queueMicrotask(() => {
-      this.onmessage?.({
-        data: {
-          requestId: request.requestId,
-          chunkId: request.chunkId,
-          glb: new ArrayBuffer(16),
-          metrics: {
-            vertices: request.buildings.length * 24,
-            triangles: request.buildings.length * 12,
-            instances: request.buildings.length,
-            glbBytes: 16
-          }
-        }
-      } as MessageEvent<BuildingChunkWorkerResponse>);
-    });
-  }
-
-  terminate(): void {}
+function planner(urbanConfig: UrbanConfig = readUrbanConfig()): BuildingAdmissionPlanner {
+  return new BuildingAdmissionPlanner(NULL_SINK, flatGround(10), { urbanConfig });
 }
 
-function descriptor(
-  id: string,
-  representationTier: NonNullable<BuildingChunkDescriptor["representationTier"]>
-): BuildingChunkDescriptor {
+function builtChunk(id: string, tier: BuildingTier, buildMs = 0): BuiltBuildingChunk {
   return {
     id,
+    tier,
     longitudeDegrees: -74,
     latitudeDegrees: 40.7,
     originHeightMeters: 10,
-    buildings: [
-      {
-        eastMeters: 0,
-        northMeters: 0,
-        baseHeightMeters: 0,
-        widthMeters: 20,
-        depthMeters: 12,
-        heightMeters: 40,
-        headingRadians: 0
-      }
-    ],
-    representationTier
+    generatedMassing: tier === "massing",
+    irregular: false,
+    glb: new ArrayBuffer(16),
+    metrics: { vertices: 24, triangles: 12, instances: 1, glbBytes: 16 },
+    buildMs
   };
 }
 
@@ -95,7 +74,6 @@ function testViewer() {
   const viewer = {
     scene: {
       primitives,
-      globe: { getHeight: vi.fn(() => 10) },
       postRender: {
         addEventListener: (listener: () => void) => {
           postRenderListeners.push(listener);
@@ -107,17 +85,22 @@ function testViewer() {
   return { viewer, postRenderListeners, primitives };
 }
 
+function fakeModel() {
+  return {
+    isDestroyed: () => false,
+    destroy: vi.fn(),
+    show: true,
+    distanceDisplayCondition: undefined
+  };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe("procedural building lifecycle telemetry", () => {
   it("tracks tile admissions, unchanged refreshes, and removals", () => {
-    vi.stubGlobal("Worker", TestWorker);
-    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
-    const { viewer } = testViewer();
-    const renderer = new ProceduralBuildingRenderer(viewer, flatGround(10));
+    const renderer = planner();
     const emptyTile = { buildings: [], parts: [] };
 
     renderer.activateTile("empty", emptyTile, false);
@@ -147,15 +130,10 @@ describe("procedural building lifecycle telemetry", () => {
       removals: 1,
       removal: { count: 2 }
     });
-    renderer.destroy();
   });
 
   it("maintains a detached constant-time snapshot of current representations", () => {
-    vi.stubGlobal("Worker", TestWorker);
-    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
-    vi.spyOn(BuildingChunkManager.prototype, "loadChunk").mockResolvedValue(undefined);
-    const { viewer } = testViewer();
-    const renderer = new ProceduralBuildingRenderer(viewer, flatGround(10));
+    const renderer = planner();
     const representedTile: BuildingGraphTile = {
       buildings: [semanticBuilding("simple", "flat"), semanticBuilding("irregular", "gabled")],
       parts: []
@@ -189,14 +167,11 @@ describe("procedural building lifecycle telemetry", () => {
       full: { chunks: 0, buildings: 0 }
     });
 
-    renderer.destroy();
+    renderer.clearAll();
     expect(renderer.lifecycleTelemetry.current.activeTiles).toBe(0);
   });
 
   it("keeps all c2-capable U1 modes parent-only while legacy rendering is unchanged", () => {
-    vi.stubGlobal("Worker", TestWorker);
-    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
-    vi.spyOn(BuildingChunkManager.prototype, "loadChunk").mockResolvedValue(undefined);
     const parent = semanticBuilding("parent", "flat");
     parent.urban = { descriptorVersion: 1 } as never;
     parent.parts = [
@@ -219,102 +194,133 @@ describe("procedural building lifecycle telemetry", () => {
       parts: [],
       compiledUrban: { compilerVersion: "u1", mode: "compiled-basic" }
     };
-    const legacy = new ProceduralBuildingRenderer(
-      testViewer().viewer,
-      flatGround(10),
-      readUrbanConfig({ VITE_URBAN_MODE: "legacy" })
-    );
-    const compiledRenderers = (["compiled-basic", "archetypes", "full"] as const).map(
-      (mode) =>
-        new ProceduralBuildingRenderer(
-          testViewer().viewer,
-          flatGround(10),
-          readUrbanConfig({ VITE_URBAN_MODE: mode })
-        )
+    const legacy = planner(readUrbanConfig({ VITE_URBAN_MODE: "legacy" }));
+    const compiledPlanners = (["compiled-basic", "archetypes", "full"] as const).map((mode) =>
+      planner(readUrbanConfig({ VITE_URBAN_MODE: mode }))
     );
 
     legacy.activateTile("legacy", legacyTile, false);
-    for (const renderer of compiledRenderers)
-      renderer.activateTile("compiled", compiledTile, false);
+    for (const compiled of compiledPlanners) compiled.activateTile("compiled", compiledTile, false);
 
     expect(legacy.stats.buildings).toBe(2);
-    expect(compiledRenderers.map((renderer) => renderer.stats.buildings)).toEqual([1, 1, 1]);
-    expect(effectiveUrbanTelemetry("compiled-basic", compiledRenderers[0].stats)).toEqual({
+    expect(compiledPlanners.map((compiled) => compiled.stats.buildings)).toEqual([1, 1, 1]);
+    expect(effectiveUrbanTelemetry("compiled-basic", compiledPlanners[0].stats)).toEqual({
       urbanMode: "compiled-basic",
       compiledUrbanDescriptors: 1,
       landmarkBuildings: 0,
       urbanArchetypeBuckets: 1
     });
     expect(parent.parts).toHaveLength(2);
-    legacy.destroy();
-    for (const renderer of compiledRenderers) renderer.destroy();
   });
 
-  it("tracks massing generation, uploads, resident hits, and unloads", async () => {
-    vi.stubGlobal("Worker", TestWorker);
-    const fakeModel = { isDestroyed: () => false, destroy: vi.fn() };
-    vi.spyOn(Model, "fromGltfAsync").mockResolvedValue(fakeModel as unknown as Model);
-    const { viewer, primitives } = testViewer();
-    const manager = new BuildingChunkManager(viewer, 4, 1);
+  it("uploads delivered chunks on postRender, replaces redeliveries and tracks unloads", async () => {
+    vi.spyOn(Model, "fromGltfAsync").mockImplementation(
+      async () => fakeModel() as unknown as Model
+    );
+    const { viewer, postRenderListeners, primitives } = testViewer();
+    const uploader = new BuildingChunkUploader(viewer, 4);
 
-    await manager.loadChunk(descriptor("tile:massing", "massing"));
-    const loaded = manager.lifecycleTelemetry;
+    uploader.deliver(builtChunk("tile:massing", "massing"));
+    expect(uploader.queueDepth).toEqual({
+      pendingChunks: 1,
+      workerQueue: 0,
+      gpuUploadQueue: 1,
+      uploadsInFlight: 0
+    });
+    postRenderListeners[0]?.();
+    await vi.waitFor(() => expect(uploader.lifecycleTelemetry.upload.completions).toBe(1));
+    const loaded = uploader.lifecycleTelemetry;
     expect(loaded).toMatchObject({
       loadRequests: 1,
-      residentHits: 0,
       unloads: 0,
       uploadsInFlight: 0,
-      tiers: { massing: { loadRequests: 1, residentHits: 0, loads: 1, unloads: 0 } },
-      massingGeneration: { count: 1 },
+      tiers: { massing: { loadRequests: 1, loads: 1, unloads: 0 } },
       upload: { requests: 1, completions: 1, failures: 0 }
     });
-    expect(loaded.massingGeneration.totalMs).toBeGreaterThanOrEqual(0);
-    expect(loaded.upload.totalMs).toBeGreaterThanOrEqual(0);
-    expect(manager.queueDepth).toEqual({
+    expect(uploader.queueDepth).toEqual({
       pendingChunks: 0,
       workerQueue: 0,
       gpuUploadQueue: 0,
       uploadsInFlight: 0
     });
 
-    await manager.loadChunk(descriptor("tile:massing", "massing"));
-    expect(manager.lifecycleTelemetry.residentHits).toBe(1);
-    expect(manager.lifecycleTelemetry.tiers.massing.residentHits).toBe(1);
+    // A newer delivery of the same id replaces the resident model.
+    uploader.deliver(builtChunk("tile:massing", "massing"));
+    postRenderListeners[0]?.();
+    await vi.waitFor(() => expect(uploader.lifecycleTelemetry.upload.completions).toBe(2));
+    expect(primitives.add).toHaveBeenCalledTimes(2);
+    expect(primitives.remove).toHaveBeenCalledTimes(1);
+    expect(uploader.stats.residentChunks).toBe(1);
 
     // Returned telemetry is a detached snapshot.
     loaded.tiers.massing.loads = 99;
-    expect(manager.lifecycleTelemetry.tiers.massing.loads).toBe(1);
+    expect(uploader.lifecycleTelemetry.tiers.massing.loads).toBe(2);
 
-    manager.unloadChunk("tile:massing");
-    expect(manager.lifecycleTelemetry).toMatchObject({
+    uploader.unloadChunk("tile:massing");
+    expect(uploader.lifecycleTelemetry).toMatchObject({
       unloads: 1,
       tiers: { massing: { unloads: 1 } },
       unload: { count: 1 }
     });
-    expect(primitives.add).toHaveBeenCalledTimes(1);
-    expect(primitives.remove).toHaveBeenCalledTimes(1);
-    manager.destroy();
+    expect(primitives.remove).toHaveBeenCalledTimes(2);
+    uploader.destroy();
   });
 
-  it("tracks worker wall time and upload-queue wait time separately", async () => {
-    vi.stubGlobal("Worker", TestWorker);
-    const fakeModel = { isDestroyed: () => false, destroy: vi.fn() };
-    vi.spyOn(Model, "fromGltfAsync").mockResolvedValue(fakeModel as unknown as Model);
+  it("drops a delivered chunk that is unloaded before its upload starts", async () => {
+    const fromGltf = vi
+      .spyOn(Model, "fromGltfAsync")
+      .mockImplementation(async () => fakeModel() as unknown as Model);
     const { viewer, postRenderListeners } = testViewer();
-    const manager = new BuildingChunkManager(viewer, 4, 1);
-
-    const loading = manager.loadChunk(descriptor("tile:structural", "structural"));
-    await vi.waitFor(() => expect(manager.queueDepth.gpuUploadQueue).toBe(1));
+    const uploader = new BuildingChunkUploader(viewer, 4);
+    uploader.deliver(builtChunk("tile:structural", "structural"));
+    uploader.unloadChunk("tile:structural");
     postRenderListeners[0]?.();
-    await loading;
+    await Promise.resolve();
+    expect(fromGltf).not.toHaveBeenCalled();
+    expect(uploader.lifecycleTelemetry.staleResults).toBe(1);
+    uploader.destroy();
+  });
 
-    const telemetry = manager.lifecycleTelemetry;
+  it("uploads city-existence massing before structural and full detail", async () => {
+    const order: string[] = [];
+    vi.spyOn(Model, "fromGltfAsync").mockImplementation(async (options) => {
+      order.push(String((options as unknown as { gltf: Uint8Array }).gltf.byteLength));
+      return fakeModel() as unknown as Model;
+    });
+    const { viewer, postRenderListeners } = testViewer();
+    const uploader = new BuildingChunkUploader(viewer, 8);
+    const sized = (id: string, tier: BuildingTier, bytes: number): BuiltBuildingChunk => ({
+      ...builtChunk(id, tier),
+      glb: new ArrayBuffer(bytes)
+    });
+    uploader.deliver(sized("a:full:simple", "full", 3));
+    uploader.deliver(sized("a:structural", "structural", 2));
+    uploader.deliver(sized("a:massing", "massing", 1));
+    for (let frame = 0; frame < 3; frame += 1) postRenderListeners[0]?.();
+    await vi.waitFor(() => expect(order).toHaveLength(3));
+    expect(order).toEqual(["1", "2", "3"]);
+    uploader.destroy();
+  });
+
+  it("tracks worker build time and upload-queue wait time separately", async () => {
+    vi.spyOn(Model, "fromGltfAsync").mockImplementation(
+      async () => fakeModel() as unknown as Model
+    );
+    const { viewer, postRenderListeners } = testViewer();
+    const uploader = new BuildingChunkUploader(viewer, 4);
+
+    uploader.deliver(builtChunk("tile:structural", "structural", 7));
+    expect(uploader.queueDepth.gpuUploadQueue).toBe(1);
+    postRenderListeners[0]?.();
+    await vi.waitFor(() => expect(uploader.lifecycleTelemetry.upload.completions).toBe(1));
+
+    const telemetry = uploader.lifecycleTelemetry;
     expect(telemetry.worker).toMatchObject({ requests: 1, completions: 1, failures: 0 });
+    expect(telemetry.worker.totalMs).toBe(7);
     expect(telemetry.uploadWait).toMatchObject({ requests: 1, completions: 1, failures: 0 });
     expect(telemetry.upload).toMatchObject({ requests: 1, completions: 1, failures: 0 });
-    expect(telemetry.worker.totalMs).toBeGreaterThanOrEqual(0);
     expect(telemetry.uploadWait.totalMs).toBeGreaterThanOrEqual(0);
     expect(telemetry.tiers.structural.loads).toBe(1);
-    manager.destroy();
+    uploader.destroy();
   });
 });

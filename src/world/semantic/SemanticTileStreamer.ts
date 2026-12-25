@@ -93,6 +93,49 @@ function createPhaseTelemetry(): SemanticTilePhaseTelemetry {
   return { count: 0, lastMs: 0, totalMs: 0, maxMs: 0 };
 }
 
+/** Lifecycle of a streamer that has not reported yet (e.g. one running in a worker). */
+export function emptyStreamerLifecycle(): SemanticTileStreamerLifecycleTelemetry {
+  return {
+    fetch: createPhaseTelemetry(),
+    decode: createPhaseTelemetry(),
+    adapt: createPhaseTelemetry(),
+    activation: createPhaseTelemetry(),
+    deactivation: createPhaseTelemetry()
+  };
+}
+
+/** Stats of a streamer that has not reported yet. */
+export function emptyStreamerStats(): SemanticTileStreamerStats {
+  return {
+    active: 0,
+    loaded: 0,
+    pending: 0,
+    failed: 0,
+    features: 0,
+    bytes: 0,
+    evictions: 0,
+    activationPending: 0,
+    fetchedBytes: 0,
+    fetchLastMs: 0,
+    fetchMaxMs: 0,
+    decodeLastMs: 0,
+    decodeMaxMs: 0,
+    activationLastMs: 0,
+    activationMaxMs: 0,
+    expectedTiles: 0,
+    resolvedTiles: 0,
+    missingTiles: 0,
+    negativeCachedTiles: 0,
+    targetRadiusMeters: 0,
+    actualResidentRadiusMeters: 0,
+    lazyMisses: 0,
+    lazyPending: 0,
+    stateSuppressed: 0,
+    readyInconsistencies: 0,
+    corruptObjects: 0
+  };
+}
+
 interface ResidentTile<T> {
   envelope: SemanticTileEnvelope<T>;
   lastTouched: number;

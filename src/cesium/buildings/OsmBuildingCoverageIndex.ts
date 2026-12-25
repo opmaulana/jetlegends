@@ -1,18 +1,10 @@
 import type { Cesium3DTile, Cesium3DTileFeature, Cesium3DTileset } from "cesium";
-import type { SemanticBuilding } from "../../world/buildings";
-
-function normalizedOsmId(value: unknown): string | undefined {
-  if (value === null || value === undefined) return undefined;
-  const text = String(value)
-    .trim()
-    .toLowerCase()
-    .replace(/^(?:openstreetmap|osm)[:/]/, "");
-  const overture = text.match(/^([nwr])(\d+)(?:@\d+)?$/);
-  if (overture) return `${overture[1]}${overture[2]}`;
-  const slash = text.match(/^(node|way|relation)[/:](\d+)(?:@\d+)?$/);
-  if (slash) return `${slash[1][0]}${slash[2]}`;
-  return undefined;
-}
+import type { SemanticBuilding } from "../../world/buildings/BuildingGraph";
+import {
+  buildingMatchesOsm,
+  normalizedOsmId,
+  type OsmCoverageDelta
+} from "../../world/buildings/OsmCoverageSet";
 
 function featureOsmIds(feature: Cesium3DTileFeature): string[] {
   const ids: string[] = [];
@@ -46,8 +38,14 @@ function featureOsmIds(feature: Cesium3DTileFeature): string[] {
   return ids;
 }
 
-/** Loaded-feature identity index; unknown premium coverage deliberately never suppresses geometry. */
+/**
+ * Loaded-feature identity index; unknown premium coverage deliberately never suppresses geometry.
+ *
+ * Presence changes are also reported as deltas to `onDelta`, so a building
+ * world running off the render thread can mirror the same set.
+ */
 export class OsmBuildingCoverageIndex {
+  onDelta?: (delta: OsmCoverageDelta) => void;
   private readonly contentIds = new WeakMap<object, readonly string[]>();
   private readonly osmIdRefCounts = new Map<string, number>();
   private readonly removeVisibleListener: () => void;
@@ -72,38 +70,45 @@ export class OsmBuildingCoverageIndex {
         }
       }
       this.contentIds.set(content, [...contentIds]);
-      let changed = false;
+      const added: string[] = [];
       for (const id of contentIds) {
         const count = this.osmIdRefCounts.get(id) ?? 0;
         this.osmIdRefCounts.set(id, count + 1);
-        changed ||= count === 0;
+        if (count === 0) added.push(id);
       }
-      if (changed) this.revision += 1;
+      if (added.length > 0) {
+        this.revision += 1;
+        this.onDelta?.({ added, removed: [] });
+      }
     });
     this.removeUnloadListener = tileset.tileUnload.addEventListener((tile: Cesium3DTile) => {
       const content = tile.content;
       const ids = this.contentIds.get(content);
       if (!ids) return;
       this.contentIds.delete(content);
-      let changed = false;
+      const removed: string[] = [];
       for (const id of ids) {
         const count = this.osmIdRefCounts.get(id) ?? 0;
         if (count <= 1) {
-          changed ||= this.osmIdRefCounts.delete(id);
+          if (this.osmIdRefCounts.delete(id)) removed.push(id);
         } else {
           this.osmIdRefCounts.set(id, count - 1);
         }
       }
-      if (changed) this.revision += 1;
+      if (removed.length > 0) {
+        this.revision += 1;
+        this.onDelta?.({ added: [], removed });
+      }
     });
   }
 
   matches(building: SemanticBuilding): boolean {
-    return building.sources.some((source) => {
-      if (!source.dataset.toLowerCase().includes("openstreetmap")) return false;
-      const id = normalizedOsmId(source.recordId);
-      return id ? this.osmIdRefCounts.has(id) : false;
-    });
+    return buildingMatchesOsm(building, this.osmIdRefCounts);
+  }
+
+  /** Every id currently present, for a mirror that starts late. */
+  get presentIds(): string[] {
+    return [...this.osmIdRefCounts.keys()];
   }
 
   get matchedIdentityCount(): number {
