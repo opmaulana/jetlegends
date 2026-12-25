@@ -129,3 +129,44 @@ export function sphereVisible(
 ): boolean {
   return frameState.cullingVolume.computeVisibility(sphere) !== outside;
 }
+
+interface CesiumTonemappingStage {
+  _isSupported(context: unknown): boolean;
+}
+
+interface CesiumPostProcessStagesInternals {
+  /** The built-in tone stage; replaced whenever `tonemapper` is assigned. */
+  readonly _tonemapping: CesiumTonemappingStage;
+}
+
+const BYPASSED = Symbol("jetLegendsToneBypass");
+
+/**
+ * Stop Cesium running its own tone stage while HDR rendering stays on, so the
+ * post stages added after it receive scene radiance instead of display colour.
+ * Cesium re-enables the stage every frame from the HDR flag, but runs it only
+ * when its `_isSupported` agrees; this answers false for that one instance.
+ * Returns false when the stage was already bypassed.
+ */
+export function bypassBuiltInTonemapping(stages: object): boolean {
+  const stage = (stages as CesiumPostProcessStagesInternals)
+    ._tonemapping as CesiumTonemappingStage & {
+    [BYPASSED]?: true;
+  };
+  if (stage[BYPASSED]) return false;
+  stage._isSupported = () => false;
+  stage[BYPASSED] = true;
+  return true;
+}
+
+/** Undo `bypassBuiltInTonemapping` for the stage currently installed. */
+export function restoreBuiltInTonemapping(stages: object): void {
+  const stage = (stages as CesiumPostProcessStagesInternals)
+    ._tonemapping as CesiumTonemappingStage & {
+    [BYPASSED]?: true;
+  };
+  if (!stage[BYPASSED]) return;
+  // The override is an own property; removing it restores the prototype's.
+  delete (stage as Partial<CesiumTonemappingStage>)._isSupported;
+  delete stage[BYPASSED];
+}

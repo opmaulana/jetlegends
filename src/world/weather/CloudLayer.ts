@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { Look } from "../../game/postfx/LookGrade";
 import { ImprovedNoise } from "three/examples/jsm/math/ImprovedNoise.js";
 import type { QualityPreset } from "../../game/store";
 import type { CivilizationRenderBudget } from "../../game/AdaptiveQuality";
@@ -465,6 +466,11 @@ export class CloudLayer {
   }
 
   /** Opaque overlay geometry (aircraft, traffic) the clouds must stop at. */
+  /** The world's look grade; clouds composite through it (the inline fallback stays ungraded). */
+  setLook(look: Look): void {
+    this.compositor?.setGrade(look.grade);
+  }
+
   setOccluderRoots(roots: () => readonly THREE.Object3D[]): void {
     this.compositor?.setOccluderRoots(roots);
   }

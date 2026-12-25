@@ -24,6 +24,7 @@ import { Event } from "cesium";
 import { afterAll, describe, expect, it } from "vitest";
 import { OsmBuildingCoverageIndex } from "../../src/cesium/buildings/OsmBuildingCoverageIndex";
 import { elevationPostsForLevel } from "../../src/cesium/elevation/TerrainElevationService";
+import { imagePipelineFetchesPerFrame } from "../../src/cesium/post/CesiumImagePipeline";
 import { BuildingWorldHost } from "../../src/world/buildings/BuildingWorldHost";
 import type { BuildingWorldEvent } from "../../src/world/buildings/BuildingWorldProtocol";
 import {
@@ -500,6 +501,19 @@ describe("Jet Legends frame-cost gates", () => {
       budget: 0.15,
       unit: "ms",
       note: "150 visible tiles already seen"
+    });
+  });
+
+  it("the world's image pipeline stays a few passes' worth of reads at 4K", () => {
+    const builtInTone = 3_840 * 2_160;
+    const fetches = imagePipelineFetchesPerFrame(3_840, 2_160, true);
+    gate({
+      gate: "Image pipeline texture reads per frame, 4K with bloom",
+      thread: "GPU",
+      measured: fetches / 1e6,
+      budget: 120,
+      unit: "M",
+      note: `HDR bloom chain, tone curve and grade; Cesium's own tone stage reads ${(builtInTone / 1e6).toFixed(1)} M`
     });
   });
 

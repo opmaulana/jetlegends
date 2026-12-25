@@ -126,6 +126,7 @@ import { TrafficAircraftLayer } from "../traffic/TrafficAircraftLayer";
 import { TrafficMetadataResolver } from "../traffic/TrafficMetadataResolver";
 import type { TrafficEntityView } from "../traffic/TrafficSystem";
 import type { MiniMapTraffic } from "./store";
+import { NEUTRAL_LOOK, lookFor, type Look } from "./postfx/LookGrade";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
 import { createCesiumFlightViewer, type CesiumFlightRuntime } from "../cesium/CesiumFlightViewer";
 import { CesiumCameraBridge } from "../cesium/CesiumCameraBridge";
@@ -612,6 +613,8 @@ export class Game {
   // Scratch objects reused every frame.
   private readonly wind = new THREE.Vector3();
   private readonly sunDirection = new THREE.Vector3();
+  /** This frame's grade and bloom, from the sun and the weather. */
+  private look: Look = NEUTRAL_LOOK;
   /** Reused engine-state block; the exhaust runs every frame. */
   private readonly exhaustDrive: ExhaustDrive = {
     throttle: 0,
@@ -3666,6 +3669,7 @@ export class Game {
         this.atmosphericState.precipitation * 0.8
       ),
       quality: this.settings.quality,
+      look: this.look,
       renderBudget: this.frameGovernor.state.budget,
       predictedPositions: semanticPrefetch,
       // Route-ahead semantic warming reads the destination the player already
@@ -4858,6 +4862,16 @@ export class Game {
       flow,
       cloudState: this.cloudState
     });
+    // Grade and bloom follow the sun and the weather. Only the Cesium world has
+    // the post chain that applies them; the procedural world keeps its own look.
+    this.look = lookFor({
+      sunElevationDegrees: THREE.MathUtils.radToDeg(
+        Math.asin(THREE.MathUtils.clamp(this.sunDirection.y, -1, 1))
+      ),
+      overcast: this.atmosphericState.cloudCoverage,
+      precipitation: this.atmosphericState.precipitation
+    });
+    this.clouds.setLook(this.cesium ? this.look : NEUTRAL_LOOK);
     this.icingEnvironment = deriveIcingEnvironment({
       temperatureKelvin: this.atmosphericState.temperatureKelvin,
       relativeHumidity: this.atmosphericState.humidity,

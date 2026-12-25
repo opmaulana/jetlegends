@@ -54,6 +54,8 @@ import {
 } from "./GoogleImagery";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
 import { CesiumProceduralTerrainLayer } from "./CesiumProceduralTerrainLayer";
+import { CesiumImagePipeline, type ImagePipelineTelemetry } from "./post/CesiumImagePipeline";
+import type { Look } from "../game/postfx/LookGrade";
 import {
   SemanticCivilizationSystem,
   type CivilizationDebugMode
@@ -123,6 +125,8 @@ export interface FlightFrameState {
   nightFactor?: number;
   atmosphericScatter?: number;
   quality?: NightLightingQuality;
+  /** Grade and bloom for this frame, from the sun and the weather. */
+  look?: Look;
   renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly { latitude: number; longitude: number; priority?: number }[];
   /**
@@ -863,6 +867,8 @@ export class CesiumFlightPerformanceController {
   private lastAdjustmentMs = 0;
   private lastResolutionScaleChangeMs = Number.NEGATIVE_INFINITY;
   private readonly sunClock = new CesiumSunClock();
+  /** HDR bloom, tone curve and grade in place of Cesium's own tone stage. */
+  private readonly image: CesiumImagePipeline;
   private removePostRender?: () => void;
   private removeSurfaceProgress?: () => void;
   private readonly removeTilesetEvents: Array<() => void> = [];
@@ -889,7 +895,14 @@ export class CesiumFlightPerformanceController {
     /** Sentinel base, held so the inspector can name index 0 truthfully. */
     private readonly sentinelLayer?: ImageryLayer,
     private readonly semanticCivilization?: SemanticCivilizationSystem
-  ) {}
+  ) {
+    this.image = new CesiumImagePipeline(viewer.scene, { bloom: true });
+  }
+
+  /** What the world's image pipeline is doing this frame. */
+  get imagePipelineTelemetry(): Readonly<ImagePipelineTelemetry> {
+    return this.image.telemetry;
+  }
 
   /** Current near-field contribution for the Three.js procedural world. */
   get proceduralWorldOpacity(): number {
@@ -1070,6 +1083,12 @@ export class CesiumFlightPerformanceController {
       predictedPositions: state.predictedPositions,
       navigation: state.navigation
     };
+    if (state.look) this.image.setLook(state.look);
+    // The bloom chain is one half-resolution pass and four small ones; only the
+    // lowest quality declines it, as does a GPU the governor reports saturated.
+    this.image.setBloom(
+      state.quality !== "low" && (state.renderBudget?.qualityPressure ?? 0) < 0.85
+    );
     this.proceduralOpacity = proceduralWorldOpacityForAltitude(
       this.frameState.altitudeMeters,
       this.config.proceduralTransitionStartMeters,
@@ -1253,6 +1272,7 @@ export class CesiumFlightPerformanceController {
   }
 
   destroy(): void {
+    this.image.destroy();
     this.removePostRender?.();
     this.removePostRender = undefined;
     this.removeSurfaceProgress?.();

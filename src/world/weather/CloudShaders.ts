@@ -1,3 +1,5 @@
+import { LOOK_GRADE_GLSL } from "../../game/postfx/LookGrade";
+
 /**
  * GLSL for the volumetric cloud field.
  *
@@ -484,8 +486,12 @@ export const cloudCompositeFragmentShader = /* glsl */ `
   uniform highp sampler2D uFullDepth;
   uniform float uNear;
   uniform float uFar;
+  /** The world's look grade (saturation, contrast, Purkinje), so clouds grade with the ground. */
+  uniform vec3 uGrade;
   in vec2 vUv;
   out vec4 outColor;
+
+  ${LOOK_GRADE_GLSL}
 
   float viewDepth(float depth) {
     if (depth >= 1.0) return 1e30;
@@ -512,6 +518,14 @@ export const cloudCompositeFragmentShader = /* glsl */ `
         best = texel;
       }
     }
-    outColor = agrees ? texture(uClouds, vUv) : texelFetch(uClouds, best, 0);
+    vec4 clouds = agrees ? texture(uClouds, vUv) : texelFetch(uClouds, best, 0);
+    if (clouds.a > 0.0 && (uGrade.x != 1.0 || uGrade.y != 1.0 || uGrade.z > 0.0)) {
+      // Cloud colours are display-referred and premultiplied: grade the
+      // display-linear colour, as the world's post chain does after its curve.
+      vec3 display = clouds.rgb / clouds.a;
+      vec3 graded = jl_grade(pow(max(display, vec3(0.0)), vec3(2.2)), uGrade);
+      clouds.rgb = pow(graded, vec3(1.0 / 2.2)) * clouds.a;
+    }
+    outColor = clouds;
   }
 `;

@@ -19,6 +19,7 @@
  *    meshes used to be, upsamples with nearest-depth filtering.
  */
 import * as THREE from "three";
+import type { LookGrade } from "../../game/postfx/LookGrade";
 import {
   cloudCompositeFragmentShader,
   cloudResolveFragmentShader,
@@ -189,7 +190,8 @@ export class CloudCompositor {
       uLowDepth: { value: this.lowDepthTarget.texture },
       uFullDepth: { value: depthTexture },
       uNear: { value: 1 },
-      uFar: { value: 1_000 }
+      uFar: { value: 1_000 },
+      uGrade: { value: new THREE.Vector3(1, 1, 0) }
     });
     // Premultiplied "over" into the overlay, matching how its own transparent
     // materials accumulate in the default framebuffer.
@@ -220,6 +222,15 @@ export class CloudCompositor {
    * replaced aircraft or airport is followed. Their meshes are re-classified
    * every frame too, so late-loading models and fading materials just work.
    */
+  /** Grade the clouds with the world: saturation, contrast and the Purkinje shift. */
+  setGrade(grade: LookGrade): void {
+    (this.compositeMaterial.uniforms.uGrade.value as THREE.Vector3).set(
+      grade.saturation,
+      grade.contrast,
+      grade.purkinje
+    );
+  }
+
   setOccluderRoots(roots: () => readonly THREE.Object3D[]): void {
     this.occluderRoots = roots;
   }
