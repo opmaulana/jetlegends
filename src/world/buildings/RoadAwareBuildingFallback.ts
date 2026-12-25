@@ -1,10 +1,6 @@
-import {
-  activeRoadFlags,
-  resolveRoadWidth,
-  type GeoPoint,
-  type RoadGraphTile,
-  type RoadSegment
-} from "../roads";
+// Direct module imports, never the barrel: this runs in the building worker.
+import type { GeoPoint, RoadGraphTile, RoadSegment } from "../roads/RoadGraph";
+import { activeRoadFlags, resolveRoadWidth } from "../roads/RoadSemantics";
 import type { BuildingArchetype, SemanticBuilding } from "./BuildingGraph";
 
 /** Axis-aligned geographic query window. */
@@ -136,7 +132,12 @@ function onSegment(a: LocalPoint, point: LocalPoint, b: LocalPoint): boolean {
  * false positive made separated footprints appear to overlap. Collinearity is
  * now only an intersection when a point actually lies on the other segment.
  */
-export function segmentsIntersect(a: LocalPoint, b: LocalPoint, c: LocalPoint, d: LocalPoint): boolean {
+export function segmentsIntersect(
+  a: LocalPoint,
+  b: LocalPoint,
+  c: LocalPoint,
+  d: LocalPoint
+): boolean {
   const o1 = orientationSign(a, b, c);
   const o2 = orientationSign(a, b, d);
   const o3 = orientationSign(c, d, a);
@@ -211,7 +212,10 @@ function latitudeDegreesFor(metres: number): number {
 
 function longitudeDegreesFor(metres: number, maxAbsoluteLatitude: number): number {
   // Use the smallest cosine over the band so the window can only grow.
-  const cosLatitude = Math.max(0.01, Math.cos((Math.min(89.9, maxAbsoluteLatitude) * Math.PI) / 180));
+  const cosLatitude = Math.max(
+    0.01,
+    Math.cos((Math.min(89.9, maxAbsoluteLatitude) * Math.PI) / 180)
+  );
   return metres / (111_320 * cosLatitude);
 }
 
@@ -319,10 +323,7 @@ export function prepareRoadClearance(tile: RoadGraphTile): PreparedRoadClearance
 }
 
 function expand(bounds: FootprintBounds, metres: number): FootprintBounds {
-  const maxAbsoluteLatitude = Math.max(
-    Math.abs(bounds.minLatitude),
-    Math.abs(bounds.maxLatitude)
-  );
+  const maxAbsoluteLatitude = Math.max(Math.abs(bounds.minLatitude), Math.abs(bounds.maxLatitude));
   const latitudePad = latitudeDegreesFor(metres);
   const longitudePad = longitudeDegreesFor(metres, maxAbsoluteLatitude + latitudePad);
   return {
@@ -464,10 +465,6 @@ function boundsIntersect(left: FootprintBounds, right: FootprintBounds): boolean
   );
 }
 
-// ~222 m at the equator. Candidate frontage rectangles are at most ~45 m wide,
-// so a candidate touches very few cells while real footprints stay compact.
-const OBSTACLE_CELL_DEGREES = 0.002;
-
 interface IndexedObstacle {
   readonly bounds: FootprintBounds;
   readonly polygons: readonly (readonly GeoPoint[])[];
@@ -561,58 +558,6 @@ export function resetFallbackQueryStats(): void {
   fallbackQueryStats.obstacleCandidatesReturned = 0;
   fallbackQueryStats.bboxTests = 0;
   fallbackQueryStats.polygonsOverlapCalls = 0;
-}
-
-class ObstacleIndex {
-  private readonly cells = new Map<string, IndexedObstacle[]>();
-  /** DEV attribution: exact-predicate evaluations actually performed. */
-  obstacleTests = 0;
-  readonly indexedFootprints: number;
-
-  constructor(realBuildings: readonly SemanticBuilding[]) {
-    let indexed = 0;
-    for (const building of realBuildings) {
-      const entry = obstacleFor(building);
-      if (!entry) continue;
-      const bounds = entry.bounds;
-      indexed += 1;
-      for (const key of this.cellKeys(bounds)) {
-        const bucket = this.cells.get(key);
-        if (bucket) bucket.push(entry);
-        else this.cells.set(key, [entry]);
-      }
-    }
-    this.indexedFootprints = indexed;
-  }
-
-  private *cellKeys(bounds: FootprintBounds): Generator<string> {
-    const minX = Math.floor(bounds.minLongitude / OBSTACLE_CELL_DEGREES);
-    const maxX = Math.floor(bounds.maxLongitude / OBSTACLE_CELL_DEGREES);
-    const minY = Math.floor(bounds.minLatitude / OBSTACLE_CELL_DEGREES);
-    const maxY = Math.floor(bounds.maxLatitude / OBSTACLE_CELL_DEGREES);
-    for (let x = minX; x <= maxX; x += 1) {
-      for (let y = minY; y <= maxY; y += 1) yield `${x}:${y}`;
-    }
-  }
-
-  overlaps(footprint: readonly GeoPoint[]): boolean {
-    const bounds = boundsOf(footprint);
-    const seen = new Set<IndexedObstacle>();
-    for (const key of this.cellKeys(bounds)) {
-      const bucket = this.cells.get(key);
-      if (!bucket) continue;
-      for (const entry of bucket) {
-        if (seen.has(entry)) continue;
-        seen.add(entry);
-        if (!boundsIntersect(bounds, entry.bounds)) continue;
-        for (const polygon of entry.polygons) {
-          this.obstacleTests += 1;
-          if (polygonsOverlap(footprint, polygon)) return true;
-        }
-      }
-    }
-    return false;
-  }
 }
 
 /**

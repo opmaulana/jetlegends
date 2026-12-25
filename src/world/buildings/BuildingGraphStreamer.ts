@@ -1,14 +1,17 @@
+// Direct module imports, never the barrel: this runs in the building worker.
 import {
-  semanticTileKey,
   SemanticTileStreamer,
   type SemanticStreamPosition,
-  type SemanticTileEnvelope,
   type SemanticTileStreamerLifecycleTelemetry,
-  type SemanticTileStreamerStats,
-  type SemanticWorldManifest,
+  type SemanticTileStreamerStats
+} from "../semantic/SemanticTileStreamer";
+import {
   resolveCoverageMode,
-  supportsCompiledUrbanTiles
-} from "../semantic";
+  semanticTileKey,
+  supportsCompiledUrbanTiles,
+  type SemanticTileEnvelope,
+  type SemanticWorldManifest
+} from "../semantic/SemanticWorld";
 import {
   BuildingGraph,
   isSemanticBuilding,

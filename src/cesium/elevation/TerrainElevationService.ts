@@ -190,6 +190,17 @@ export class TerrainElevationService implements GroundSource {
     return waits.length === 0 ? Promise.resolve() : Promise.all(waits).then(() => undefined);
   }
 
+  /**
+   * Request tiles without waiting for them, and keep them resident: each call
+   * counts as a use, so a consumer that re-prefetches periodically is never
+   * evicted from under.
+   */
+  prefetch(tiles: readonly TileAddress[]): void {
+    if (!this.supported || this.destroyed) return;
+    const nowMs = this.now();
+    for (const tile of tiles) this.recordFor(tile, nowMs);
+  }
+
   areTilesReady(tiles: readonly TileAddress[]): boolean {
     if (!this.supported) return true;
     return tiles.every((tile) => this.settled(this.records.get(elevationTileKey(tile))));

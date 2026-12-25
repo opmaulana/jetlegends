@@ -33,6 +33,7 @@ import { warmSpawnWorld, type SpawnWorldResult } from "../world/semantic";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import type { CesiumFlightConfig } from "./CesiumFlightConfig";
 import { readCesiumFlightConfig } from "./CesiumFlightConfig";
+import { AircraftGroundProbe } from "./elevation/AircraftGroundProbe";
 import { CesiumAirportLayer } from "./CesiumAirportLayer";
 import {
   detailBlendFor,
@@ -599,6 +600,22 @@ export async function createCesiumFlightViewer(
       );
     }
 
+    // Set once the semantic world (and with it the terrain elevation service) exists.
+    let groundProbe: AircraftGroundProbe | undefined;
+    // `scene.sampleHeight` renders a pick pass: answer repeat asks within a
+    // frame (physics, camera, shadow) from one pass.
+    let photorealisticFrame = 0;
+    if (googlePhotorealistic) {
+      viewer.scene.preRender.addEventListener(() => {
+        photorealisticFrame += 1;
+      });
+    }
+    const photorealisticAsk = {
+      frame: -1,
+      longitude: 0,
+      latitude: 0,
+      height: undefined as number | undefined
+    };
     const surface: CesiumSurfaceSampler = googlePhotorealistic
       ? {
           key: `google-photorealistic-${GOOGLE_PHOTOREALISTIC_ION_ASSET_ID}`,
@@ -606,18 +623,38 @@ export async function createCesiumFlightViewer(
             viewer.scene.sampleHeightMostDetailed(positions, [], 0.2),
           getHeight: (position: Cartographic) => {
             if (!viewer.scene.sampleHeightSupported) return undefined;
-            try {
-              return viewer.scene.sampleHeight(position, [], 0.2);
-            } catch {
-              return undefined;
+            const frame = photorealisticFrame;
+            if (
+              photorealisticAsk.frame === frame &&
+              // ~3 m: one frame of travel at 360 m/s.
+              Math.abs(photorealisticAsk.longitude - position.longitude) < 5e-7 &&
+              Math.abs(photorealisticAsk.latitude - position.latitude) < 5e-7
+            ) {
+              return photorealisticAsk.height;
             }
+            let height: number | undefined;
+            try {
+              height = viewer.scene.sampleHeight(position, [], 0.2);
+            } catch {
+              height = undefined;
+            }
+            Object.assign(photorealisticAsk, {
+              frame,
+              longitude: position.longitude,
+              latitude: position.latitude,
+              height
+            });
+            return height;
           }
         }
       : {
           key: config.useIon ? "cesium-world-terrain" : `terrain-${config.terrainUrl}`,
           sampleMostDetailed: (positions: Cartographic[]) =>
             sampleTerrainMostDetailed(viewer.terrainProvider, positions),
-          getHeight: (position: Cartographic) => globe?.getHeight(position)
+          // Worker grids in O(1); Cesium's per-triangle pick only before the
+          // first grid lands, or without a semantic world.
+          getHeight: (position: Cartographic) =>
+            groundProbe ? groundProbe.getHeight(position) : globe?.getHeight(position)
         };
 
     // ── Imagery stack, built bottom-up ────────────────────────────────────────
@@ -721,7 +758,14 @@ export async function createCesiumFlightViewer(
           })
         : undefined;
 
-    const airports = new CesiumAirportLayer(viewer);
+    if (semanticCivilization && globe) {
+      groundProbe = new AircraftGroundProbe(
+        semanticCivilization.elevation,
+        (position) => globe.getHeight(position),
+        () => viewer.camera.positionCartographic.height
+      );
+    }
+    const airports = new CesiumAirportLayer(viewer, semanticCivilization?.elevation);
     const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
     const performance = new CesiumFlightPerformanceController(
       viewer,

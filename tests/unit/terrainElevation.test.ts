@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BoundingSphere,
   Cartesian3,
@@ -23,6 +23,10 @@ import {
   quantizedMeshPayload
 } from "../../src/cesium/elevation/TerrainElevationService";
 import { InlineWorldWorker } from "../../src/world/worker/WorldWorkerPool";
+import {
+  AircraftGroundProbe,
+  aircraftGroundLevel
+} from "../../src/cesium/elevation/AircraftGroundProbe";
 
 const scheme = new GeographicTilingScheme();
 const toDegrees = (radians: number) => (radians * 180) / Math.PI;
@@ -309,5 +313,51 @@ describe("terrain elevation service", () => {
     expect(service.telemetry.gridsEvicted).toBeGreaterThan(0);
     expect(service.telemetry.ready).toBe(service.store.size);
     expect(first).toBeGreaterThan(0);
+  });
+});
+
+describe("aircraft ground probe", () => {
+  const position = Cartographic.fromDegrees(-73.985, 40.758);
+
+  it("prefetch requests tiles without waiting, and the probe then answers from the grids", async () => {
+    const { provider, requests } = fakeProvider({ deepestLevel: 16 });
+    const service = new TerrainElevationService(provider, new InlineWorldWorker());
+    const fallback = vi.fn(() => 5);
+    const probe = new AircraftGroundProbe(service, fallback, () => 300);
+    // Nothing resident yet: Cesium's answer stands in.
+    expect(probe.getHeight(position)).toBe(5);
+    const tile = geographicTileFor(-73.985, 40.758, 16);
+    expect(service.isReady(geographicTileRectangle(tile), 16)).toBe(false);
+    await settle(service, service.ensure(geographicTileRectangle(tile), 16));
+    expect(requests.some((request) => request.startsWith("16/"))).toBe(true);
+    const height = probe.getHeight(position)!;
+    expect(height).toBeCloseTo(service.sample(-73.985, 40.758)!, 6);
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for a few tiles at a level that follows clearance, only when the tile changes", () => {
+    expect(aircraftGroundLevel(50)).toBe(16);
+    expect(aircraftGroundLevel(5_000)).toBe(14);
+    expect(aircraftGroundLevel(11_000)).toBe(12);
+    const prefetched: { level: number }[][] = [];
+    let viewpoint = 100;
+    const probe = new AircraftGroundProbe(
+      { sample: () => 10, prefetch: (tiles) => prefetched.push([...tiles]) },
+      () => undefined,
+      () => viewpoint
+    );
+    probe.getHeight(position);
+    probe.getHeight(position);
+    expect(prefetched).toHaveLength(1);
+    expect(prefetched[0].length).toBeGreaterThanOrEqual(1);
+    expect(prefetched[0].length).toBeLessThanOrEqual(4);
+    expect(prefetched[0].every((tile) => tile.level === 16)).toBe(true);
+    viewpoint = 11_000;
+    probe.getHeight(position);
+    expect(prefetched).toHaveLength(2);
+    expect(prefetched[1].every((tile) => tile.level === 12)).toBe(true);
+    // Parked: the same tiles are touched again now and then so they stay resident.
+    for (let call = 0; call < 240; call += 1) probe.getHeight(position);
+    expect(prefetched.length).toBeGreaterThanOrEqual(4);
   });
 });

@@ -1,6 +1,5 @@
 import {
   Cartesian3,
-  Cartographic,
   ClassificationType,
   Color,
   DistanceDisplayCondition,
@@ -15,7 +14,46 @@ import {
 } from "cesium";
 import type { AirportCatalogEntry, CatalogRunway } from "../data/AirportCatalog";
 import { getWorldPerfIsolationAtBoot } from "../game/WorldPerfBenchmarkConfig";
+import type { DegreesRectangle } from "../world/elevation/ElevationGrid";
 import type { AirportElevationFix, RunwayElevationFix } from "./CesiumRunwayElevations";
+
+/**
+ * Ground the layer places fixtures on: the terrain elevation service's worker
+ * grids, sampled in O(1). Never `globe.getHeight`, which ray-tests every
+ * triangle of a resident tile (about 0.3 ms a call) and answers from whatever
+ * coarse tile happens to be resident 70 km out.
+ */
+export interface AirportGround {
+  sample(longitude: number, latitude: number): number | undefined;
+  isReady(rectangle: DegreesRectangle, level: number): boolean;
+  ensure(rectangle: DegreesRectangle, level: number): Promise<void>;
+}
+
+/** Terrain level airport grids are made at: tiles of about 1.2 km. */
+const AIRPORT_GROUND_LEVEL = 14;
+/** Approach lights reach 300 m past a threshold. */
+const AIRPORT_GROUND_MARGIN_METERS = 600;
+
+/** The ground an airport's fixtures stand on: its runways plus the approach lights. */
+export function airportGroundRectangle(airport: AirportCatalogEntry): DegreesRectangle {
+  const latitudes = [airport.latitude];
+  const longitudes = [airport.longitude];
+  for (const runway of airport.runways ?? []) {
+    if (!validRunway(runway)) continue;
+    latitudes.push(runway.leLat, runway.heLat);
+    longitudes.push(runway.leLon, runway.heLon);
+  }
+  const marginLatitude = AIRPORT_GROUND_MARGIN_METERS / 110_540;
+  const marginLongitude =
+    AIRPORT_GROUND_MARGIN_METERS /
+    Math.max(1_000, 111_320 * Math.cos((airport.latitude * Math.PI) / 180));
+  return {
+    west: Math.min(...longitudes) - marginLongitude,
+    south: Math.min(...latitudes) - marginLatitude,
+    east: Math.max(...longitudes) + marginLongitude,
+    north: Math.max(...latitudes) + marginLatitude
+  };
+}
 
 export const RUNWAY_SURFACE_LIGHT_OFFSET_METERS = 0.08;
 export const APPROACH_LIGHT_SUPPORT_HEIGHT_METERS = 0.35;
@@ -188,7 +226,13 @@ export class CesiumAirportLayer {
     "system-minimal-cesium"
   ].includes(getWorldPerfIsolationAtBoot());
 
-  constructor(private readonly viewer: Viewer) {}
+  /** Airports waiting for their ground grids, by build. */
+  private readonly awaitingGround = new WeakSet<Set<string>>();
+
+  constructor(
+    private readonly viewer: Viewer,
+    private readonly ground?: AirportGround
+  ) {}
 
   setCatalog(airports: readonly AirportCatalogEntry[]): void {
     this.catalog = airports;
@@ -269,6 +313,24 @@ export class CesiumAirportLayer {
   private buildAirport(airport: AirportCatalogEntry): void {
     const bucket = new Set<string>();
     this.airportEntities.set(airport.id, bucket);
+    const ground = this.ground;
+    const rectangle = ground ? airportGroundRectangle(airport) : undefined;
+    if (ground && rectangle && !ground.isReady(rectangle, AIRPORT_GROUND_LEVEL)) {
+      // Airports build 70 km out, minutes before they matter: wait for the
+      // worker grids instead of asking Cesium per fixture.
+      this.awaitingGround.add(bucket);
+      void ground.ensure(rectangle, AIRPORT_GROUND_LEVEL).then(() => {
+        // Removed, rebuilt or cleared meanwhile: that build owns the airport now.
+        if (!this.awaitingGround.delete(bucket)) return;
+        if (this.airportEntities.get(airport.id) !== bucket || this.viewer.isDestroyed()) return;
+        this.populateAirport(airport, bucket);
+      });
+      return;
+    }
+    this.populateAirport(airport, bucket);
+  }
+
+  private populateAirport(airport: AirportCatalogEntry, bucket: Set<string>): void {
     this.buildingBucket = bucket;
     const lights = this.performanceLightsSuppressed ? null : new PointPrimitiveCollection();
     if (lights) {
@@ -523,9 +585,7 @@ export class CesiumAirportLayer {
       lateralSurfaceHeight?: number
     ) => {
       const anchor = runwayFixtureAnchor(runway, t, surveyed);
-      const residentSurface = surveyed
-        ? undefined
-        : this.viewer.scene.globe.getHeight(Cartographic.fromDegrees(longitude, latitude));
+      const residentSurface = surveyed ? undefined : this.ground?.sample(longitude, latitude);
       const surfaceHeight = lateralSurfaceHeight ?? residentSurface ?? anchor.surfaceHeightMeters;
       const fixtureHeight = surfaceHeight + RUNWAY_SURFACE_LIGHT_OFFSET_METERS;
       this.maximumSurfaceFixtureDelta = Math.max(
@@ -593,9 +653,7 @@ export class CesiumAirportLayer {
         const alongNorth = (north / magnitude) * 50 * index * direction;
         const longitude = origin.longitude + alongEast / Math.max(1, 111_320 * Math.cos(meanLat));
         const latitude = origin.latitude + alongNorth / 110_540;
-        const terrainHeight = this.viewer.scene.globe.getHeight(
-          Cartographic.fromDegrees(longitude, latitude)
-        );
+        const terrainHeight = this.ground?.sample(longitude, latitude);
         add(
           longitude,
           latitude,
@@ -611,9 +669,7 @@ export class CesiumAirportLayer {
     if (!collection) return;
     const surfaceHeight =
       (airport.id === this.focusAirport?.id ? this.elevations?.fieldHeight : undefined) ??
-      this.viewer.scene.globe.getHeight(
-        Cartographic.fromDegrees(airport.longitude, airport.latitude)
-      ) ??
+      this.ground?.sample(airport.longitude, airport.latitude) ??
       airport.elevationM;
     const profile = AIRPORT_LIGHT_PROFILES.beacon;
     collection.add({
