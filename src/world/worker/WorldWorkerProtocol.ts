@@ -2,8 +2,8 @@
  * Messages between the main thread and the world workers.
  *
  * The workers own every O(features) job the frame must never pay for:
- * terrain rasterisation, semantic tile decoding, road raster painting and
- * light-field construction. The main thread only orchestrates and uploads.
+ * terrain rasterisation, semantic tile decoding, road and hydrology raster
+ * painting and light-field construction. The main thread only orchestrates and uploads.
  */
 import type {
   DegreesRectangle,
@@ -11,6 +11,8 @@ import type {
   QuantizedMeshPayload,
   TileAddress
 } from "../elevation/ElevationGrid";
+import type { HydroLeafSourceConfig, HydroLeafSourceTelemetry } from "../hydrology/HydroLeafSource";
+import type { HydroLayers } from "../hydrology/HydroRasterPainter";
 import type { LightFieldCell } from "../lights/LightFieldBuilder";
 import type { RoadLeafSourceConfig, RoadLeafSourceTelemetry } from "../roads/RoadLeafSource";
 import type { RoadRasterStyle } from "../roads/RoadRasterPainter";
@@ -57,6 +59,30 @@ export interface RoadsPaintResult {
   paintMs: number;
 }
 
+export interface HydroConfigureRequest {
+  type: "hydro:configure";
+  config: HydroLeafSourceConfig;
+}
+
+export interface HydroPaintRequest {
+  type: "hydro:paint";
+  tile: SemanticTileAddress;
+  size: number;
+  layers: HydroLayers;
+  /** River and lake leaves that may hold data for the tile; absent ones are skipped. */
+  rivers: readonly SemanticTileAddress[];
+  lakes: readonly SemanticTileAddress[];
+}
+
+export interface HydroPaintResult {
+  /** Undefined when nothing was drawn (or no canvas exists, as in tests). */
+  bitmap?: ImageBitmap;
+  empty: boolean;
+  rivers: number;
+  lakes: number;
+  paintMs: number;
+}
+
 export interface LightsBuildRequest {
   type: "lights:build";
   cell: SemanticTileAddress;
@@ -73,6 +99,7 @@ export interface WorkerTelemetryRequest {
 export interface WorldWorkerTelemetry {
   elevationGrids: number;
   roads?: RoadLeafSourceTelemetry;
+  hydro?: HydroLeafSourceTelemetry;
   rastersPainted: number;
   cellsBuilt: number;
 }
@@ -84,6 +111,8 @@ export type WorldWorkerRequest =
   | ElevationDropRequest
   | RoadsConfigureRequest
   | RoadsPaintRequest
+  | HydroConfigureRequest
+  | HydroPaintRequest
   | LightsBuildRequest
   | WorkerTelemetryRequest;
 
@@ -93,6 +122,8 @@ export interface WorldWorkerResults {
   "elevation:drop": void;
   "roads:configure": void;
   "roads:paint": RoadsPaintResult;
+  "hydro:configure": void;
+  "hydro:paint": HydroPaintResult;
   "lights:build": LightFieldCell;
   telemetry: WorldWorkerTelemetry;
 }

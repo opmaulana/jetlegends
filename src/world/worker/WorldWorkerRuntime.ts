@@ -11,6 +11,12 @@ import {
   rasterizeQuantizedMesh,
   type ElevationGrid
 } from "../elevation/ElevationGrid";
+import { HydroLeafSource } from "../hydrology/HydroLeafSource";
+import {
+  createHydroPaintScratch,
+  paintHydroTile,
+  type HydroCanvas2D
+} from "../hydrology/HydroRasterPainter";
 import { buildLightFieldCell } from "../lights/LightFieldBuilder";
 import { mercatorTileBounds } from "../roads/RoadLeafAddressing";
 import { RoadLeafSource } from "../roads/RoadLeafSource";
@@ -20,6 +26,8 @@ import {
   type RoadCanvas2D
 } from "../roads/RoadRasterPainter";
 import type {
+  HydroPaintRequest,
+  HydroPaintResult,
   RoadsPaintRequest,
   RoadsPaintResult,
   WorldWorkerRequest,
@@ -28,7 +36,7 @@ import type {
 
 /** What painting needs from a canvas; OffscreenCanvas satisfies it. */
 export interface RasterCanvas {
-  getContext(type: "2d"): RoadCanvas2D | null;
+  getContext(type: "2d"): (RoadCanvas2D & HydroCanvas2D) | null;
   transferToImageBitmap?: () => ImageBitmap;
 }
 
@@ -40,16 +48,19 @@ const defaultCanvasFactory: RasterCanvasFactory = (width, height) =>
     : (new OffscreenCanvas(width, height) as unknown as RasterCanvas);
 
 /** Counts strokes but draws nothing: used when no canvas exists. */
-const NULL_CONTEXT: RoadCanvas2D = {
+const NULL_CONTEXT: RoadCanvas2D & HydroCanvas2D = {
   lineWidth: 1,
   strokeStyle: "#000",
+  fillStyle: "#000",
   lineCap: "round",
   lineJoin: "round",
   globalAlpha: 1,
   beginPath: () => undefined,
   moveTo: () => undefined,
   lineTo: () => undefined,
+  closePath: () => undefined,
   stroke: () => undefined,
+  fill: () => undefined,
   setLineDash: () => undefined
 };
 
@@ -57,7 +68,9 @@ export class WorldWorkerRuntime {
   /** This worker's copy of every resident grid; jobs sample it for feature heights. */
   readonly elevation = new ElevationStore();
   private roads?: RoadLeafSource;
+  private hydro?: HydroLeafSource;
   private readonly paintScratch = createRoadPaintScratch();
+  private readonly hydroScratch = createHydroPaintScratch();
   private rastersPainted = 0;
   private cellsBuilt = 0;
 
@@ -91,6 +104,11 @@ export class WorldWorkerRuntime {
         return undefined as Result;
       case "roads:paint":
         return (await this.paint(request)) as Result;
+      case "hydro:configure":
+        this.hydro = new HydroLeafSource(request.config, this.fetchImpl);
+        return undefined as Result;
+      case "hydro:paint":
+        return (await this.paintHydro(request)) as Result;
       case "lights:build": {
         const leaves = await this.requireRoads().loadAll(request.leaves);
         this.cellsBuilt += 1;
@@ -107,6 +125,7 @@ export class WorldWorkerRuntime {
         return {
           elevationGrids: this.elevation.size,
           roads: this.roads?.telemetry,
+          hydro: this.hydro?.telemetry,
           rastersPainted: this.rastersPainted,
           cellsBuilt: this.cellsBuilt
         } as Result;
@@ -116,6 +135,38 @@ export class WorldWorkerRuntime {
   private requireRoads(): RoadLeafSource {
     if (!this.roads) throw new Error("Road leaf source used before roads:configure.");
     return this.roads;
+  }
+
+  private async paintHydro(request: HydroPaintRequest): Promise<HydroPaintResult> {
+    if (!this.hydro) throw new Error("Hydrology leaf source used before hydro:configure.");
+    const [rivers, lakes] = await Promise.all([
+      request.layers.rivers ? this.hydro.rivers(request.rivers) : [],
+      request.layers.lakes ? this.hydro.lakes(request.lakes) : []
+    ]);
+    const startedAt = performance.now();
+    const canvas =
+      rivers.length + lakes.length > 0 ? this.createCanvas(request.size, request.size) : undefined;
+    const context = canvas?.getContext("2d") ?? NULL_CONTEXT;
+    const stats = paintHydroTile(
+      context,
+      mercatorTileBounds(request.tile),
+      request.tile.z,
+      request.size,
+      rivers,
+      lakes,
+      request.layers,
+      this.hydroScratch
+    );
+    this.rastersPainted += 1;
+    const bitmap =
+      !stats.empty && canvas?.transferToImageBitmap ? canvas.transferToImageBitmap() : undefined;
+    return {
+      bitmap,
+      empty: stats.empty,
+      rivers: stats.rivers,
+      lakes: stats.lakes,
+      paintMs: performance.now() - startedAt
+    };
   }
 
   private async paint(request: RoadsPaintRequest): Promise<RoadsPaintResult> {

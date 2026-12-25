@@ -46,7 +46,7 @@ import { RegionalCharacterField } from "../world/character/RegionalCharacterFiel
 import { RegionalEvidenceStreamer } from "../world/character/RegionalEvidenceStreamer";
 import { SemanticHydrologyStreamer } from "../world/hydrology/SemanticHydrologyStreamer";
 import { getPlanetaryState } from "../world/PlanetaryState";
-import { CesiumHydroRenderer } from "./CesiumHydroRenderer";
+import { HydroSurfaceLayer } from "./hydrology/HydroSurfaceLayer";
 import { readUrbanConfig } from "../world/urban/UrbanConfig";
 import type { UrbanConfig, UrbanMode } from "../world/urban/UrbanTypes";
 
@@ -211,10 +211,11 @@ export interface SemanticCivilizationTelemetry {
   hydroRiverReaches: number;
   hydroLakeTiles: number;
   hydroLakes: number;
-  hydroRiverBatches: number;
-  hydroRenderedReaches: number;
-  hydroLakeBatches: number;
-  hydroRenderedLakePolygons: number;
+  /** Hydrology imagery tiles painted / discarded empty / failed. */
+  hydroRasterPainted: number;
+  hydroRasterEmpty: number;
+  hydroRasterFailed: number;
+  hydroRasterInFlight: number;
   surfaceWaterTiles: number;
 }
 
@@ -435,7 +436,7 @@ export class SemanticCivilizationSystem {
    */
   private readonly buildingWorld: BuildingWorldClient;
   private readonly hydrology: SemanticHydrologyStreamer;
-  private readonly hydroRenderer: CesiumHydroRenderer;
+  private readonly hydroSurface: HydroSurfaceLayer;
   private readonly regionalEvidence: RegionalEvidenceStreamer;
   /** Road surface: worker-painted imagery draped by the globe. */
   private readonly roadSurface: RoadSurfaceLayer;
@@ -675,14 +676,16 @@ export class SemanticCivilizationSystem {
       undefined,
       this.osmCoverage
     );
-    this.hydroRenderer = new CesiumHydroRenderer(viewer);
+    this.hydroSurface = new HydroSurfaceLayer(viewer, this.workers, manifest, {
+      below: () => this.roadSurface.imageryLayer,
+      suppressed: this.worldPerformanceIsolation === "system-no-civilization-visuals"
+    });
     this.hydrology = new SemanticHydrologyStreamer(
       manifest,
       this.planetaryState.water.hydroGraph,
       this.planetaryState.hydroLakes,
       this.planetaryState.semanticWater,
-      this.planetaryState.surfaceWaterObservations,
-      this.hydroRenderer
+      this.planetaryState.surfaceWaterObservations
     );
     this.regionalEvidence = new RegionalEvidenceStreamer(manifest, this.regionalCharacter);
     if (osmBuildings) {
@@ -1013,7 +1016,7 @@ export class SemanticCivilizationSystem {
     if (this.osmBuildings) {
       this.osmBuildings.show = premiumVisible && layers.osmBuildings && !osmRenderOff;
     }
-    this.hydroRenderer.setLayerVisibility({
+    this.hydroSurface.setLayerVisibility({
       rivers: layers.hydroRivers,
       lakes: layers.hydroLakes
     });
@@ -1360,10 +1363,10 @@ export class SemanticCivilizationSystem {
       hydroRiverReaches: this.planetaryState.water.hydroGraph.reachCount,
       hydroLakeTiles: this.hydrology.stats.hydroLakes?.loaded ?? 0,
       hydroLakes: this.planetaryState.hydroLakes.lakeCount,
-      hydroRiverBatches: this.hydroRenderer.stats.riverBatches,
-      hydroRenderedReaches: this.hydroRenderer.stats.renderedReaches,
-      hydroLakeBatches: this.hydroRenderer.stats.lakeBatches,
-      hydroRenderedLakePolygons: this.hydroRenderer.stats.renderedLakePolygons,
+      hydroRasterPainted: this.hydroSurface.stats?.painted ?? 0,
+      hydroRasterEmpty: this.hydroSurface.stats?.empty ?? 0,
+      hydroRasterFailed: this.hydroSurface.stats?.failed ?? 0,
+      hydroRasterInFlight: this.hydroSurface.stats?.inFlight ?? 0,
       surfaceWaterTiles: this.hydrology.stats.surfaceWater?.loaded ?? 0
     };
   }
@@ -1373,7 +1376,7 @@ export class SemanticCivilizationSystem {
     this.destroyed = true;
     this.buildingWorld.destroy();
     this.hydrology.destroy();
-    this.hydroRenderer.destroy();
+    this.hydroSurface.destroy();
     this.regionalEvidence.destroy();
     this.roadSurface.destroy();
     this.lightResidency.destroy();

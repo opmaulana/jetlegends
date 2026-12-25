@@ -20,15 +20,11 @@ export interface SemanticHydrologyStats {
   surfaceWater?: SemanticTileStreamerStats;
 }
 
-export interface SemanticHydrologyTileRenderer {
-  activateRiverTile(tile: HydroGraphTile): void;
-  deactivateRiverTile(address: HydroGraphTile["address"]): void;
-  activateLakeTile(tile: HydroLakeTile): void;
-  deactivateLakeTile(address: HydroLakeTile["address"]): void;
-  update(metresPerPixel: number): void;
-}
-
-/** Shares semantic z/x/y residency for real river topology and JRC state. */
+/**
+ * Shares semantic z/x/y residency for real river topology and JRC state: the
+ * data the water simulation samples. Drawing is separate (`HydroSurfaceLayer`
+ * paints the same leaves into imagery in the world workers).
+ */
 export class SemanticHydrologyStreamer {
   private readonly riverStreamer?: SemanticTileStreamer<HydroGraphTile>;
   private readonly lakeStreamer?: SemanticTileStreamer<HydroLakeTile>;
@@ -40,8 +36,7 @@ export class SemanticHydrologyStreamer {
     hydroGraph: HydroGraph,
     hydroLakes: HydroLakeField,
     semanticWater: SemanticWaterField,
-    surfaceWater: SurfaceWaterObservationField,
-    private readonly renderer?: SemanticHydrologyTileRenderer
+    surfaceWater: SurfaceWaterObservationField
   ) {
     if (manifest.hydroRivers) {
       this.riverStreamer = new SemanticTileStreamer<HydroGraphTile>({
@@ -52,15 +47,9 @@ export class SemanticHydrologyStreamer {
         indexedAddresses: manifest.tileIndex?.hydroRivers,
         validateFeature: (feature) =>
           Array.isArray(feature.nodes) && Array.isArray(feature.reaches),
-        onActivate: (tile) => tile.features.forEach((feature) => {
-          hydroGraph.install(feature);
-          this.renderer?.activateRiverTile(feature);
-        }),
+        onActivate: (tile) => tile.features.forEach((feature) => hydroGraph.install(feature)),
         onDeactivate: (tile) =>
-          tile.features.forEach((feature) => {
-            hydroGraph.remove(feature.address);
-            this.renderer?.deactivateRiverTile(feature.address);
-          })
+          tile.features.forEach((feature) => hydroGraph.remove(feature.address))
       });
     }
     if (manifest.hydroLakes) {
@@ -71,15 +60,9 @@ export class SemanticHydrologyStreamer {
         availableLevels: manifest.availableLevels,
         indexedAddresses: manifest.tileIndex?.hydroLakes,
         validateFeature: (feature) => Array.isArray(feature.lakes),
-        onActivate: (tile) => tile.features.forEach((feature) => {
-          hydroLakes.install(feature);
-          this.renderer?.activateLakeTile(feature);
-        }),
+        onActivate: (tile) => tile.features.forEach((feature) => hydroLakes.install(feature)),
         onDeactivate: (tile) =>
-          tile.features.forEach((feature) => {
-            hydroLakes.remove(feature.address);
-            this.renderer?.deactivateLakeTile(feature.address);
-          })
+          tile.features.forEach((feature) => hydroLakes.remove(feature.address))
       });
     }
     if (manifest.water) {
@@ -113,7 +96,6 @@ export class SemanticHydrologyStreamer {
   }
 
   update(positions: readonly SemanticStreamPosition[], metresPerPixel: number): void {
-    this.renderer?.update(metresPerPixel);
     this.riverStreamer?.update(positions, metresPerPixel, 2);
     this.lakeStreamer?.update(positions, metresPerPixel, 2);
     this.waterStreamer?.update(positions, metresPerPixel, 2);

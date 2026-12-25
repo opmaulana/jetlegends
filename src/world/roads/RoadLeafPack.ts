@@ -205,6 +205,41 @@ function bucketRange(
   return [first, last];
 }
 
+/**
+ * A CSR bucket grid over `count` axis-aligned boxes (`bounds` holds minX,
+ * minY, maxX, maxY per item) inside the extent: items of bucket b are
+ * `bucketItems[bucketStart[b] .. bucketStart[b + 1])`.
+ */
+export interface BoundsIndex {
+  count: number;
+  bounds: Float64Array;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  bucketStart: Uint32Array;
+  bucketItems: Uint32Array;
+}
+
+export function buildBoundsIndex(
+  bounds: Float64Array,
+  count: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): BoundsIndex {
+  return {
+    count,
+    bounds,
+    minX,
+    minY,
+    maxX,
+    maxY,
+    ...buildBuckets(bounds, count, minX, minY, maxX, maxY)
+  };
+}
+
 function buildBuckets(
   bounds: Float64Array,
   segmentCount: number,
@@ -252,19 +287,51 @@ export function querySegments(
   mark: number,
   out: number[]
 ): number[] {
+  return queryBoundsIndex(
+    {
+      count: leaf.segmentCount,
+      bounds: leaf.bounds,
+      minX: leaf.minX,
+      minY: leaf.minY,
+      maxX: leaf.maxX,
+      maxY: leaf.maxY,
+      bucketStart: leaf.bucketStart,
+      bucketItems: leaf.bucketItems
+    },
+    minX,
+    minY,
+    maxX,
+    maxY,
+    stamp,
+    mark,
+    out
+  );
+}
+
+/** Items of `index` whose boxes intersect the rectangle, each once (see `querySegments`). */
+export function queryBoundsIndex(
+  index: BoundsIndex,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  stamp: Uint32Array,
+  mark: number,
+  out: number[]
+): number[] {
   out.length = 0;
   if (
-    leaf.segmentCount === 0 ||
-    maxX < leaf.minX ||
-    minX > leaf.maxX ||
-    maxY < leaf.minY ||
-    minY > leaf.maxY
+    index.count === 0 ||
+    maxX < index.minX ||
+    minX > index.maxX ||
+    maxY < index.minY ||
+    minY > index.maxY
   ) {
     return out;
   }
-  const [x0, x1] = bucketRange(minX, maxX, leaf.minX, leaf.maxX - leaf.minX);
-  const [y0, y1] = bucketRange(minY, maxY, leaf.minY, leaf.maxY - leaf.minY);
-  const { bucketStart, bucketItems, bounds } = leaf;
+  const [x0, x1] = bucketRange(minX, maxX, index.minX, index.maxX - index.minX);
+  const [y0, y1] = bucketRange(minY, maxY, index.minY, index.maxY - index.minY);
+  const { bucketStart, bucketItems, bounds } = index;
   for (let y = y0; y <= y1; y += 1) {
     for (let x = x0; x <= x1; x += 1) {
       const bucket = y * BUCKETS_PER_SIDE + x;

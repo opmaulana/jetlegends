@@ -1,3 +1,4 @@
+import type { HydroCanvas2D } from "../../src/world/hydrology/HydroRasterPainter";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoadGraphTile, RoadSegment } from "../../src/world/roads/RoadGraph";
 import {
@@ -75,12 +76,15 @@ function recordingContext() {
   }[] = [];
   let points = 0;
   let dash: number[] = [];
-  const context: RoadCanvas2D = {
+  const context: RoadCanvas2D & HydroCanvas2D = {
     lineWidth: 1,
     strokeStyle: "#000",
+    fillStyle: "#000",
     lineCap: "butt",
     lineJoin: "miter",
     globalAlpha: 1,
+    closePath: () => undefined,
+    fill: () => undefined,
     beginPath: () => {
       points = 0;
     },
