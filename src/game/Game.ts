@@ -127,6 +127,7 @@ import { TrafficMetadataResolver } from "../traffic/TrafficMetadataResolver";
 import type { TrafficEntityView } from "../traffic/TrafficSystem";
 import type { MiniMapTraffic } from "./store";
 import { CLOUD_SHADOW_SLOTS } from "../cesium/ground/GroundShadingShaders";
+import { TerrainCloudOccluder } from "./TerrainCloudOccluder";
 import { NEUTRAL_LOOK, lookFor, type Look } from "./postfx/LookGrade";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
 import { createCesiumFlightViewer, type CesiumFlightRuntime } from "../cesium/CesiumFlightViewer";
@@ -618,6 +619,8 @@ export class Game {
   private look: Look = NEUTRAL_LOOK;
   /** 0..1 how wet the ground is: follows rain quickly and dries slowly. */
   private groundWetness = 0;
+  /** Cesium's terrain as depth for the overlay clouds; only with an elevation service. */
+  private terrainOccluder: TerrainCloudOccluder | null = null;
   /** Reused engine-state block; the exhaust runs every frame. */
   private readonly exhaustDrive: ExhaustDrive = {
     throttle: 0,
@@ -806,12 +809,22 @@ export class Game {
     this.sceneManager.scene.add(this.exhaust.smokeGroup);
     this.sceneManager.scene.add(this.groundShadow.mesh);
     // What the clouds stop at: the opaque aircraft, traffic and (procedural world only) the ground.
-    this.clouds.setOccluderRoots(() => [
-      this.player.group,
-      this.trafficAircraft.group,
-      this.airport.group,
-      ...this.world.cloudOccluders
-    ]);
+    this.clouds.setOccluderRoots(() =>
+      this.terrainOccluder
+        ? [
+            this.player.group,
+            this.trafficAircraft.group,
+            this.airport.group,
+            ...this.world.cloudOccluders,
+            this.terrainOccluder.mesh
+          ]
+        : [
+            this.player.group,
+            this.trafficAircraft.group,
+            this.airport.group,
+            ...this.world.cloudOccluders
+          ]
+    );
     this.hangar = new HangarPresentation(this.player, this.renderer.renderer);
     this.hangar.setActive(state.phase === "menu");
     this.menuReady = this.hangar.ready;
@@ -1047,6 +1060,7 @@ export class Game {
             : "Cesium World Terrain + aerial imagery"
       });
       this.cesium = runtime;
+      this.attachTerrainOccluder(runtime);
       // A rebuilt world starts from the shipping visual, so re-apply the player's layer
       // switches; otherwise a world-source change would silently turn hidden layers back on.
       runtime.setRenderLayers(this.settings.renderLayers);
@@ -1135,10 +1149,22 @@ export class Game {
     }
   }
 
+  /** Let the world's terrain hide clouds behind it (overlay and globe share no depth). */
+  private attachTerrainOccluder(runtime: CesiumFlightRuntime): void {
+    this.terrainOccluder?.dispose();
+    this.terrainOccluder = null;
+    const elevation = runtime.semanticCivilization?.elevation;
+    if (!elevation) return;
+    this.terrainOccluder = new TerrainCloudOccluder(elevation, this.origin);
+    this.sceneManager.scene.add(this.terrainOccluder.mesh);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.player.exhaust.dispose();
+    this.terrainOccluder?.dispose();
+    this.terrainOccluder = null;
     this.cesium?.destroy();
     this.cesium = null;
     this.cesiumBridge = null;
@@ -1233,6 +1259,8 @@ export class Game {
     });
 
     this.exhaust.detachHeat();
+    this.terrainOccluder?.dispose();
+    this.terrainOccluder = null;
     this.cesium?.destroy();
     this.cesium = null;
     this.cesiumBridge = null;
@@ -4916,6 +4944,7 @@ export class Game {
     const fog = this.sceneManager.scene.fog as THREE.FogExp2;
     const cameraPosition = this.sceneManager.camera.position;
 
+    this.terrainOccluder?.update(cameraPosition, this.altitudeState.terrainElevationMSL);
     this.clouds.setFog(fog.color, fog.density);
     this.clouds.setRenderBudget(this.frameGovernor.state.budget);
     this.clouds.update(

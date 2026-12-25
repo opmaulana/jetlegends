@@ -26,6 +26,9 @@ import { OsmBuildingCoverageIndex } from "../../src/cesium/buildings/OsmBuilding
 import { elevationPostsForLevel } from "../../src/cesium/elevation/TerrainElevationService";
 import { imagePipelineFetchesPerFrame } from "../../src/cesium/post/CesiumImagePipeline";
 import { CityLightField } from "../../src/cesium/lights/CityLightField";
+import * as THREE from "three";
+import { FloatingOrigin } from "../../src/game/FloatingOrigin";
+import { TerrainCloudOccluder } from "../../src/game/TerrainCloudOccluder";
 import { POOL_QUAD_SCALE } from "../../src/cesium/lights/CityLightShaders";
 import { BuildingWorldHost } from "../../src/world/buildings/BuildingWorldHost";
 import type { BuildingWorldEvent } from "../../src/world/buildings/BuildingWorldProtocol";
@@ -154,6 +157,41 @@ describe("Jet Legends frame-cost gates", () => {
       budget: 2,
       unit: "µs",
       note: `${store.size} resident grids; Cesium globe.getHeight costs ~275 µs (docs/PERFORMANCE_ROOT_CAUSES.md, P1)`
+    });
+  });
+
+  it("the terrain that hides clouds costs a fraction of a millisecond a frame", () => {
+    const store = new ElevationStore();
+    for (let level = 9; level <= 13; level += 1) {
+      for (const tile of geographicTilesCovering(
+        {
+          west: MIDTOWN.longitude - 0.9,
+          south: MIDTOWN.latitude - 0.7,
+          east: MIDTOWN.longitude + 0.9,
+          north: MIDTOWN.latitude + 0.7
+        },
+        level
+      )) {
+        store.put(terrainGrid(tile));
+      }
+    }
+    const occluder = new TerrainCloudOccluder(
+      { sample: (longitude, latitude) => store.sample(longitude, latitude), prefetch: () => {} },
+      new FloatingOrigin({ ...MIDTOWN, altitude: 0 }, 3_000)
+    );
+    const camera = new THREE.Vector3(0, 1_500, 0);
+    const frames = 8 * 40;
+    const startedAt = performance.now();
+    for (let frame = 0; frame < frames; frame += 1) occluder.update(camera, 30);
+    const perFrameMs = (performance.now() - startedAt) / frames;
+    expect(occluder.rebuilds).toBeGreaterThan(30);
+    gate({
+      gate: "Terrain cloud occluder, per frame",
+      thread: "render",
+      measured: perFrameMs,
+      budget: 0.3,
+      unit: "ms",
+      note: `${store.size} resident grids; a 1,921-vertex terrain proxy rebuilt every 8 frames`
     });
   });
 
