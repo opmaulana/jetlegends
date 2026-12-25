@@ -80,7 +80,7 @@ const CLOUD_PROFILE: Record<
  * rendering accumulates about five frames, so fewer steps per frame give a
  * cleaner image than the inline count did; `resolution` is its per-axis scale.
  */
-const QUALITY: Record<
+export const CLOUD_QUALITY: Record<
   QualityPreset,
   { count: number; steps: number; offscreenSteps: number; resolution: number }
 > = {
@@ -262,8 +262,8 @@ export class CloudLayer {
 
   constructor(quality: QualityPreset = "high") {
     this.quality = quality;
-    this.adaptiveSteps = QUALITY[quality].steps;
-    this.adaptiveVolumeCount = QUALITY[quality].count;
+    this.adaptiveSteps = CLOUD_QUALITY[quality].steps;
+    this.adaptiveVolumeCount = CLOUD_QUALITY[quality].count;
     this.mesh.name = "volumetric-cloud-layer";
     // A Group's renderOrder orders its whole subtree after every other
     // transparent overlay object, inline volumes and offscreen composite alike.
@@ -430,7 +430,7 @@ export class CloudLayer {
   }
 
   private stepsFor(quality: QualityPreset, offscreen: boolean): number {
-    return offscreen ? QUALITY[quality].offscreenSteps : QUALITY[quality].steps;
+    return offscreen ? CLOUD_QUALITY[quality].offscreenSteps : CLOUD_QUALITY[quality].steps;
   }
 
   /**
@@ -461,7 +461,7 @@ export class CloudLayer {
     this.fogDeckMaterial = this.fogDeck.material;
     this.mesh.remove(this.volumeRoot);
     this.mesh.add(this.compositor.compositeMesh);
-    this.compositor.setScale(QUALITY[this.quality].resolution);
+    this.compositor.setScale(CLOUD_QUALITY[this.quality].resolution);
   }
 
   /** Opaque overlay geometry (aircraft, traffic) the clouds must stop at. */
@@ -503,7 +503,7 @@ export class CloudLayer {
       this.adaptiveSteps
     );
     for (const volume of this.volumes) volume.material.uniforms.uSteps.value = steps;
-    this.compositor?.setScale(QUALITY[quality].resolution);
+    this.compositor?.setScale(CLOUD_QUALITY[quality].resolution);
   }
 
   /** Apply the shared governor; macro decks remain independent and present. */
@@ -514,13 +514,13 @@ export class CloudLayer {
       Math.min(this.stepsFor(this.quality, offscreen), budget.cloudRaymarchSteps)
     );
     this.compositor?.setScale(
-      Math.min(QUALITY[this.quality].resolution, budget.cloudResolutionScale)
+      Math.min(CLOUD_QUALITY[this.quality].resolution, budget.cloudResolutionScale)
     );
     this.adaptiveVolumeCount = Math.max(
       4,
       Math.min(
-        QUALITY[this.quality].count,
-        Math.round(QUALITY[this.quality].count * budget.cloudMesoQuality)
+        CLOUD_QUALITY[this.quality].count,
+        Math.round(CLOUD_QUALITY[this.quality].count * budget.cloudMesoQuality)
       )
     );
     this.microDetail = Math.max(0.2, Math.min(1, budget.cloudShadowQuality));

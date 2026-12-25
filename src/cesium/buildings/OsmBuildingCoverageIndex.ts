@@ -6,23 +6,41 @@ import {
   type OsmCoverageDelta
 } from "../../world/buildings/OsmCoverageSet";
 
-function featureOsmIds(feature: Cesium3DTileFeature): string[] {
+const IDENTITY_PROPERTY = /(^id$|element.*id|osm.*id)/i;
+
+/** Which properties carry a feature's OSM identity, resolved once per tile. */
+interface IdentitySchema {
+  idProperties: readonly string[];
+  typeProperty?: string;
+}
+
+function identitySchema(feature: Cesium3DTileFeature): IdentitySchema {
+  const propertyIds = feature.getPropertyIds();
+  const byLowerCase = new Map(propertyIds.map((property) => [property.toLowerCase(), property]));
+  return {
+    idProperties: propertyIds.filter((property) => IDENTITY_PROPERTY.test(property)),
+    typeProperty:
+      byLowerCase.get("elementtype") ??
+      byLowerCase.get("element_type") ??
+      byLowerCase.get("osmtype")
+  };
+}
+
+/**
+ * A feature's OSM identities. Features of one tile share a schema, so the
+ * caller resolves it once: reading every property of every feature (and the
+ * property list twice) cost a first sighting milliseconds inside Cesium's
+ * render. A feature the shared schema yields nothing for is scanned alone.
+ */
+function featureOsmIds(feature: Cesium3DTileFeature, schema?: IdentitySchema): string[] {
+  const resolved = schema ?? identitySchema(feature);
   const ids: string[] = [];
-  const properties = new Map(
-    feature
-      .getPropertyIds()
-      .map((property) => [property.toLowerCase(), feature.getProperty(property)])
-  );
-  for (const property of feature.getPropertyIds()) {
-    if (!/(^id$|element.*id|osm.*id)/i.test(property)) continue;
+  for (const property of resolved.idProperties) {
     const value = feature.getProperty(property);
     let normalized = normalizedOsmId(value);
-    if (!normalized && /^\d+$/.test(String(value))) {
+    if (!normalized && value !== undefined && /^\d+$/.test(String(value))) {
       const elementType = String(
-        properties.get("elementtype") ??
-          properties.get("element_type") ??
-          properties.get("osmtype") ??
-          ""
+        (resolved.typeProperty && feature.getProperty(resolved.typeProperty)) ?? ""
       ).toLowerCase();
       const prefix = elementType.startsWith("way")
         ? "w"
@@ -35,7 +53,7 @@ function featureOsmIds(feature: Cesium3DTileFeature): string[] {
     }
     if (normalized) ids.push(normalized);
   }
-  return ids;
+  return ids.length === 0 && schema ? featureOsmIds(feature) : ids;
 }
 
 /**
@@ -64,8 +82,9 @@ export class OsmBuildingCoverageIndex {
         );
       }
       const contentIds = new Set<string>();
+      const schema = content.featuresLength > 0 ? identitySchema(content.getFeature(0)) : undefined;
       for (let index = 0; index < content.featuresLength; index += 1) {
-        for (const id of featureOsmIds(content.getFeature(index))) {
+        for (const id of featureOsmIds(content.getFeature(index), schema)) {
           contentIds.add(id);
         }
       }
