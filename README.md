@@ -13,6 +13,17 @@ GPU-instanced city system are documented in
 ## Run
 
 ```bash
+npm run play
+```
+
+Or double-click `play.command` in Finder (macOS), or run `./play.command`. It installs
+dependencies when needed, builds the game when something changed since the last build, serves it
+and opens it in your browser. Ctrl+C in the terminal stops it. Add `--dev` (`npm run play -- --dev`)
+for the hot-reload dev server, or `--rebuild` to force a fresh build.
+
+The dev server alone:
+
+```bash
 npm install
 npm run dev
 ```
