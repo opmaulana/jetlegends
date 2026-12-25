@@ -53,7 +53,7 @@ import {
   ionGoogleImageryProvider
 } from "./GoogleImagery";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
-import { CesiumProceduralTerrainLayer } from "./CesiumProceduralTerrainLayer";
+import { CesiumGroundShading } from "./ground/CesiumGroundShading";
 import { CesiumImagePipeline, type ImagePipelineTelemetry } from "./post/CesiumImagePipeline";
 import type { Look } from "../game/postfx/LookGrade";
 import {
@@ -127,6 +127,8 @@ export interface FlightFrameState {
   quality?: NightLightingQuality;
   /** Grade and bloom for this frame, from the sun and the weather. */
   look?: Look;
+  /** Surface wind: speed in m/s, and where it blows from (radians clockwise from north). */
+  wind?: { speed: number; fromRadians: number };
   renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly { latitude: number; longitude: number; priority?: number }[];
   /**
@@ -211,7 +213,7 @@ export interface CesiumFlightRuntime {
   /** Earth-fixed catalogue runways, clamped in Cesium's terrain depth pass. */
   airports: CesiumAirportLayer;
   /** Procedural classification shaded directly on Cesium World Terrain. */
-  terrainDetails?: CesiumProceduralTerrainLayer;
+  terrainDetails?: CesiumGroundShading;
   /** Height queries against the one world source that is actually selected. */
   surface: CesiumSurfaceSampler;
   /** Apply the same Three.js SkyMesh scattering contract to Cesium's sky. */
@@ -792,7 +794,7 @@ export async function createCesiumFlightViewer(
       );
     }
     const airports = new CesiumAirportLayer(viewer, semanticCivilization?.elevation);
-    const terrainDetails = globe ? new CesiumProceduralTerrainLayer(viewer) : undefined;
+    const terrainDetails = globe ? new CesiumGroundShading(viewer) : undefined;
     const performance = new CesiumFlightPerformanceController(
       viewer,
       config,
@@ -869,6 +871,8 @@ export class CesiumFlightPerformanceController {
   private readonly sunClock = new CesiumSunClock();
   /** HDR bloom, tone curve and grade in place of Cesium's own tone stage. */
   private readonly image: CesiumImagePipeline;
+  /** Wave animation clock. */
+  private readonly startedAtMs = performance.now();
   private removePostRender?: () => void;
   private removeSurfaceProgress?: () => void;
   private readonly removeTilesetEvents: Array<() => void> = [];
@@ -885,7 +889,7 @@ export class CesiumFlightPerformanceController {
   constructor(
     private readonly viewer: Viewer,
     private readonly config: CesiumFlightConfig,
-    private readonly terrainDetails?: CesiumProceduralTerrainLayer,
+    private readonly terrainDetails?: CesiumGroundShading,
     private readonly googlePhotorealistic?: Cesium3DTileset,
     private readonly osmBuildings?: Cesium3DTileset,
     /** Local high-resolution imagery, blended in by ground resolution. */
@@ -1095,6 +1099,14 @@ export class CesiumFlightPerformanceController {
       this.config.proceduralTransitionEndMeters
     );
     this.terrainDetails?.setInfluence(this.proceduralOpacity);
+    if (this.terrainDetails) {
+      this.terrainDetails.setWater(state.quality !== "low");
+      this.terrainDetails.update({
+        timeSeconds: (performance.now() - this.startedAtMs) / 1000,
+        windSpeed: state.wind?.speed ?? 4,
+        windFromRadians: state.wind?.fromRadians ?? 0
+      });
+    }
 
     // Blend local detail by what the player can actually resolve, not by
     // altitude alone. Hysteresis is carried in `detailBlend` so cruising on a

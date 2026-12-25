@@ -3670,6 +3670,10 @@ export class Game {
       ),
       quality: this.settings.quality,
       look: this.look,
+      wind: {
+        speed: this.weather.current.windSpeed,
+        fromRadians: this.weather.current.windDirection
+      },
       renderBudget: this.frameGovernor.state.budget,
       predictedPositions: semanticPrefetch,
       // Route-ahead semantic warming reads the destination the player already
