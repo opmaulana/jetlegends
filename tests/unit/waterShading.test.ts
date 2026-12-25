@@ -190,6 +190,31 @@ describe("Cesium ground shading", () => {
     expect(shading.telemetry.moonGlitter).toBeGreaterThan(0.3);
   });
 
+  it("lays near-ground detail on the ground itself, only as low as the near field reaches", () => {
+    const { viewer, globe } = fakeViewer();
+    const shading = new CesiumGroundShading(viewer);
+    const uniforms = (
+      globe.material as {
+        uniforms: Record<string, { x: number; y: number; z: number; w: number } | number>;
+      }
+    ).uniforms;
+    const weather = uniforms.jlWeather as { z: number };
+    shading.setInfluence(0);
+    expect(weather.z).toBe(0);
+    shading.setInfluence(0.6);
+    expect(weather.z).toBeCloseTo(0.6);
+    expect(uniforms.detailStrength).toBeCloseTo(0.6 * 0.34);
+    shading.update({ timeSeconds: 1, windSpeed: 5, windFromRadians: 0 });
+    const coarse = { ...(uniforms.jlDetail0 as { x: number; y: number; z: number; w: number }) };
+    const fine = uniforms.jlDetail1 as { w: number };
+    expect(coarse.w).toBeCloseTo(1 / 23);
+    expect(fine.w).toBeCloseTo(1 / 5.5);
+    // Fixed to the ground: waves drift with time, the detail does not.
+    shading.update({ timeSeconds: 600, windSpeed: 5, windFromRadians: 0 });
+    expect(uniforms.jlDetail0).toMatchObject(coarse);
+    expect(GROUND_SHADING_GLSL).toContain("jl_groundDetail(materialInput, v, n)");
+  });
+
   it("owns the ocean only while water shading is on, and hands it back", () => {
     const { viewer, globe } = fakeViewer();
     const shading = new CesiumGroundShading(viewer);

@@ -229,6 +229,37 @@ export const GROUND_SHADING_GLSL = /* glsl */ `
     return surface;
   }
 
+  // How much near-ground detail darkens a land pixel: micro-relief shaded by
+  // the sun, plus albedo variation, both world-anchored. Cesium's blend can
+  // darken the imagery but never brighten it, so this works like a detail
+  // map in its darkening form; its mean is a few percent at most.
+  float jl_groundDetail(czm_materialInput materialInput, vec3 v, vec3 n) {
+    // Near-ground influence: 0 at altitude, 1 low over the ground.
+    float strength = jlWeather.z;
+    if (strength <= 0.0) return 0.0;
+    vec3 toEye = materialInput.positionToEyeEC;
+    float distance = length(toEye);
+    float pixelMeters = distance / (czm_projection[1][1] * 0.5 * czm_viewport.w);
+    float footprint = pixelMeters / max(dot(n, v), 0.15);
+    // Each octave only where a pixel is small enough to hold it.
+    float keep0 = 1.0 - smoothstep(0.3, 1.0, footprint * jlDetail0.w);
+    float keep1 = 1.0 - smoothstep(0.3, 1.0, footprint * jlDetail1.w);
+    if (keep0 <= 0.0) return 0.0;
+    vec3 rel = czm_inverseViewRotation * (-toEye);
+    vec4 coarse = jl_noised(jlDetail0.xyz + rel * jlDetail0.w);
+    vec4 fine = keep1 > 0.0 ? jl_noised(jlDetail1.xyz + rel * jlDetail1.w) : vec4(0.0);
+    vec3 upWC = czm_inverseViewRotation * n;
+    // Slopes of a few degrees, the finer octave steeper as real ground is.
+    vec3 slope = coarse.yzw * (0.22 * keep0) + fine.yzw * (0.32 * keep1);
+    slope -= upWC * dot(slope, upWC);
+    vec3 relief = normalize(czm_viewRotation * normalize(upWC - slope));
+    vec3 sun = czm_lightDirectionEC;
+    float direct = max(dot(n, sun), 0.0);
+    float shade = direct > 0.02 ? clamp(max(dot(relief, sun), 0.0) / direct, 0.0, 1.0) : 1.0;
+    float albedo = clamp(0.5 + (0.6 * coarse.x * keep0 + 0.4 * fine.x * keep1) * 2.6, 0.0, 1.0);
+    return strength * keep0 * (0.22 * (1.0 - shade) + 0.09 * albedo);
+  }
+
   JlSurface jl_land(czm_materialInput materialInput) {
     vec4 tint = jl_landTint(materialInput);
     float wet = jlWeather.x;
@@ -237,7 +268,7 @@ export const GROUND_SHADING_GLSL = /* glsl */ `
     vec3 v = normalize(materialInput.positionToEyeEC);
     vec3 n = materialInput.normalEC;
     float sheen = wet * 0.35 * (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0));
-    float darken = (1.0 - 0.3 * wet) * (1.0 - sheen);
+    float darken = (1.0 - 0.3 * wet) * (1.0 - sheen) * (1.0 - jl_groundDetail(materialInput, v, n));
     JlSurface surface;
     surface.imagery = (1.0 - tint.a) * darken;
     surface.lit = tint.rgb * (tint.a * darken);

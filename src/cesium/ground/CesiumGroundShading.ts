@@ -63,6 +63,8 @@ const NIGHT_SKY_RADIANCE = 0.0015;
 const MOON_GLITTER = 0.45;
 /** Scale of the raggedness at a cloud shadow's edge, metres. */
 const SHADOW_EDGE_WAVELENGTH = 340;
+/** Near-ground detail: field-scale relief and surface grain, metres (not multiples, so they never align). */
+const DETAIL_WAVELENGTHS = [23, 5.5] as const;
 const STILL = { x: 0, y: 0, z: 0 };
 /** How far the wave field evolves vertically, relative to its phase speed. */
 const WAVE_EVOLUTION = 0.3;
@@ -99,6 +101,8 @@ export class CesiumGroundShading {
   private readonly foamOctave = new Cartesian4();
   /** Noise lattice that roughens cloud shadow edges; still air, no stretch. */
   private readonly shadowOctave = new Cartesian4();
+  /** Lattices of the near-ground detail: coarse and fine. */
+  private readonly detailOctaves = [new Cartesian4(), new Cartesian4()];
   private readonly wind = new Cartesian4(1, 0, 0, 0);
   private readonly slopes = new Cartesian4(0, 0, 0, 0.01);
   private readonly foam = new Cartesian4(1, 0, 0.75, 0);
@@ -106,7 +110,7 @@ export class CesiumGroundShading {
   private readonly sky = new Cartesian4(5.5e-6, 13e-6, 28.4e-6, 21e-6);
   private readonly skyParams = new Cartesian4(0.9, SKY_RADIANCE, NIGHT_SKY_RADIANCE, 1);
   private readonly moon = new Cartesian4(0, 0, 1, 0);
-  /** x wetness, y 1 while any cloud casts a shadow. */
+  /** x wetness, y 1 while any cloud casts a shadow, z near-ground detail influence. */
   private readonly weather = new Cartesian4(0, 0, 0, 0);
   /** Per shadow slot: (centre from camera, opacity), axis X / half, axis Z / half. */
   private readonly cloudSlots = Array.from({ length: CLOUD_SHADOW_SLOTS }, () => ({
@@ -124,6 +128,8 @@ export class CesiumGroundShading {
       jlOctave2: this.octaves[2],
       jlFoamOctave: this.foamOctave,
       jlShadowOctave: this.shadowOctave,
+      jlDetail0: this.detailOctaves[0],
+      jlDetail1: this.detailOctaves[1],
       jlWind: this.wind,
       jlSlopes: this.slopes,
       jlFoam: this.foam,
@@ -156,7 +162,9 @@ export class CesiumGroundShading {
 
   /** Land tint strength from the near-field blend (0 far away, 1 near the ground). */
   setInfluence(nearFieldInfluence: number): void {
-    this.material.uniforms.detailStrength = Math.max(0, Math.min(1, nearFieldInfluence)) * 0.34;
+    const influence = Math.max(0, Math.min(1, nearFieldInfluence));
+    this.material.uniforms.detailStrength = influence * 0.34;
+    this.weather.z = influence;
   }
 
   /** Water shading costs a few hundred ALU per water pixel; low quality keeps Cesium's ocean. */
@@ -191,11 +199,9 @@ export class CesiumGroundShading {
       this.setOctave(this.octaves[index], octave.wavelengthMeters, frame.timeSeconds, up, cameraWC);
     });
     this.setOctave(this.foamOctave, FOAM_WAVELENGTH_METERS, frame.timeSeconds, up, cameraWC);
-    octaveBase(cameraWC, STILL, 0, STILL, 0, SHADOW_EDGE_WAVELENGTH, scratchBase);
-    this.shadowOctave.x = scratchBase.x;
-    this.shadowOctave.y = scratchBase.y;
-    this.shadowOctave.z = scratchBase.z;
-    this.shadowOctave.w = 1 / SHADOW_EDGE_WAVELENGTH;
+    this.setStillOctave(this.shadowOctave, SHADOW_EDGE_WAVELENGTH, cameraWC);
+    this.setStillOctave(this.detailOctaves[0], DETAIL_WAVELENGTHS[0], cameraWC);
+    this.setStillOctave(this.detailOctaves[1], DETAIL_WAVELENGTHS[1], cameraWC);
     this.slopes.x = state.octaveSlopeScales[0];
     this.slopes.y = state.octaveSlopeScales[1];
     this.slopes.z = state.octaveSlopeScales[2];
@@ -243,6 +249,15 @@ export class CesiumGroundShading {
       globe.showWaterEffect = this.waterEffectBefore;
     }
     if (!this.material.isDestroyed()) this.material.destroy();
+  }
+
+  /** A lattice fixed to the ground: no drift, no stretch. */
+  private setStillOctave(target: Cartesian4, wavelength: number, cameraWC: Cartesian3): void {
+    octaveBase(cameraWC, STILL, 0, STILL, 0, wavelength, scratchBase);
+    target.x = scratchBase.x;
+    target.y = scratchBase.y;
+    target.z = scratchBase.z;
+    target.w = 1 / wavelength;
   }
 
   private setOctave(
