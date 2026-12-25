@@ -240,14 +240,10 @@ export interface CivilizationFrameProfile {
   total: number;
   nightState: number;
   residency: number;
-  roadResidency: number;
-  buildingResidency: number;
+  /** Posting the building world its frame; the world itself runs in a worker. */
+  buildingWorld: number;
   hydrologyResidency: number;
   evidenceResidency: number;
-  admission: number;
-  generated: number;
-  representationScan: number;
-  representationApply: number;
   roadsAndLights: number;
   buildingBudget: number;
   buildingNight: number;
@@ -529,14 +525,9 @@ export class SemanticCivilizationSystem {
     total: 0,
     nightState: 0,
     residency: 0,
-    roadResidency: 0,
-    buildingResidency: 0,
+    buildingWorld: 0,
     hydrologyResidency: 0,
     evidenceResidency: 0,
-    admission: 0,
-    generated: 0,
-    representationScan: 0,
-    representationApply: 0,
     roadsAndLights: 0,
     buildingBudget: 0,
     buildingNight: 0,
@@ -822,7 +813,7 @@ export class SemanticCivilizationSystem {
         maxBuildingVertices: budget?.maxBuildingVertices ?? 3_000_000
       }
     });
-    if (this.profilingEnabled) profile.buildingResidency = performance.now() - stageStartedAt;
+    if (this.profilingEnabled) profile.buildingWorld = performance.now() - stageStartedAt;
     stageStartedAt = this.profilingEnabled ? performance.now() : 0;
     if (this.worldPerformanceIsolation !== "roads-basic") {
       this.hydrology.update(positions, frame.groundMetresPerPixel);
