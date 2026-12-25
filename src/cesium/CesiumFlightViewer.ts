@@ -94,6 +94,28 @@ export function setCesiumLocalTime(
   return utcHours;
 }
 
+/**
+ * Keeps Cesium's clock on the simulation's local time of day; the only writer
+ * of it. The clock does not animate here, so the time holds between writes.
+ * It is rewritten only when the local minute changes or the observer moves a
+ * quarter degree of longitude (one minute of solar time): the sun cannot move
+ * visibly faster, and every write allocates.
+ */
+export class CesiumSunClock {
+  private minute = -1;
+  private longitude = Number.NaN;
+
+  /** Returns whether Cesium's clock was rewritten. */
+  sync(viewer: Viewer, dayFraction: number, longitudeDegrees: number): boolean {
+    const minute = Math.floor((((dayFraction % 1) + 1) % 1) * 1440);
+    if (minute === this.minute && Math.abs(longitudeDegrees - this.longitude) < 0.25) return false;
+    this.minute = minute;
+    this.longitude = longitudeDegrees;
+    setCesiumLocalTime(viewer, dayFraction, longitudeDegrees);
+    return true;
+  }
+}
+
 export interface FlightFrameState {
   altitudeMeters: number;
   speedMetersPerSecond: number;
@@ -840,6 +862,7 @@ export class CesiumFlightPerformanceController {
   private previousFrameTimeMs = 0;
   private lastAdjustmentMs = 0;
   private lastResolutionScaleChangeMs = Number.NEGATIVE_INFINITY;
+  private readonly sunClock = new CesiumSunClock();
   private removePostRender?: () => void;
   private removeSurfaceProgress?: () => void;
   private readonly removeTilesetEvents: Array<() => void> = [];
@@ -1114,7 +1137,7 @@ export class CesiumFlightPerformanceController {
     // Keep Cesium's sun synchronized with the simulation clock; layer alpha
     // remains 1 because darkness comes from illumination, not transparency.
     if (position && state.dayFraction !== undefined) {
-      setCesiumLocalTime(this.viewer, state.dayFraction, CesiumMath.toDegrees(position.longitude));
+      this.sunClock.sync(this.viewer, state.dayFraction, CesiumMath.toDegrees(position.longitude));
     }
     if (position && this.semanticCivilization) {
       this.semanticCivilization.update({

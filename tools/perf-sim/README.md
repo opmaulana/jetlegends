@@ -1,28 +1,36 @@
-# perf-sim — headless frame-cost simulation
+# perf-sim — frame-cost gates
 
-Runs the game's own world code and Cesium 1.129's own CPU paths against a scene with no GPU, on
-deterministic NYC-density synthetic data, and reports where frame time goes. No browser, no
-rendering, no screenshots.
+Runs the game's own world code headless, with no browser, GPU or screenshots, on deterministic
+New York-density synthetic data (`harness/nyc.ts`). Each hot path is measured and fails the run
+when it exceeds its budget.
 
 ```bash
-npm run perf:sim   # ~30 s; writes tools/perf-sim/out/report.{md,json}
+npm run perf:sim   # ~5 s; writes tools/perf-sim/out/report.{md,json}
 ```
 
-| Probe | What runs for real | What it answers |
-| --- | --- | --- |
-| P1 | `GlobeSurfaceTile.prototype.pick` on Cesium heightmap meshes | Cost of one `globe.getHeight` |
-| P2 | `ProceduralBuildingRenderer.activateTile`, `buildBuildingChunkGlb` | One building admission (one per frame) |
-| P3 | `BillboardCollection` + `Scene.getHeight/updateHeight` on a real `PrimitiveCollection` | Cost of `RELATIVE_TO_GROUND` lamps |
-| P4 | `ProceduralRoadRenderer.updateTrafficPositions`, `createRoadTrafficStreams` | 10 Hz traffic tick |
-| P5 | `OsmBuildingCoverageIndex` on Cesium `Event`s | `tileVisible` identity scans |
-| P6 | `ProceduralRoadRenderer.rebuild(…, "full")` | One road tile rebuild |
-| P7 | Game road policy (`roadLodFor`, relevance bands) + Cesium `ApproximateTerrainHeights` → software rasteriser | Classification-volume overdraw |
-| P8 | Analytic, from `RenderPipeline` / `CloudLayer` configuration | Overlay post chain and clouds |
-| P9 | P2–P7 costs on the code's own cadences | 60 s low-level flight: hitches, 1% low |
+| Gate                               | Thread | What runs for real                                                                   |      Budget |
+| ---------------------------------- | ------ | ------------------------------------------------------------------------------------ | ----------: |
+| Ground height sample               | render | `ElevationStore.sample` over 1,920 resident grids, z10–z16                           |        2 µs |
+| Dense tile to every tier           | worker | `BuildingWorldHost`: fetch, decode, ground, admit and build GLBs for 7,500 buildings |    1,000 ms |
+| Longest building-world step        | worker | The same run, its longest single tick                                                |      600 ms |
+| Road raster tile, z16 / z14        | worker | `WorldWorkerRuntime` `roads:paint` from a packed leaf                                |    2 / 4 ms |
+| City light-field cell              | worker | `lights:build`: lamps and vehicle paths as GPU buffers                               |       80 ms |
+| Hydrology raster tile, z9 / z12    | worker | `hydro:paint`: 3,000 reaches and 400 lakes                                           |    4 / 1 ms |
+| OSM coverage, first sight / steady | render | `OsmBuildingCoverageIndex` on Cesium `Event`s, OSM Buildings schema                  | 4 / 0.15 ms |
+| Cloud ray-march samples, Ultra 4K  | GPU    | Counted from `CLOUD_QUALITY.ultra`                                                   |        80 M |
 
-`harness/fakeScene.ts` is the GPU-less scene; `harness/cesiumInternals.ts` lists every Cesium
-internal it binds to; `harness/gpuModel.ts` holds the only assumed constants (GPU throughput).
-Findings and the recommended architecture: [`docs/PERFORMANCE_ROOT_CAUSES.md`](../../docs/PERFORMANCE_ROOT_CAUSES.md).
+Timed budgets leave several times the headroom over what the code measures on a development
+container and, where the replaced approach was measured, sit below its cost. Timings vary by
+machine, so each regression also has a deterministic guard that runs with `npm test`:
 
-Use it as a regression guard: a change that reintroduces per-feature terrain sampling, oversized
-classification volumes, or atomic multi-millisecond admissions shows up here without a GPU.
+- `tests/unit/architectureGates.test.ts`: no terrain-classification primitives; terrain picks,
+  ground-clamped entities and height references only at their listed call sites; every worker
+  bundle listed, kept under `src/world`, without barrels, DOM globals or unlisted packages.
+- `tests/unit/osmBuildingCoverage.test.ts`: identities are read without scanning every property
+  of every feature.
+- `tests/unit/buildingWorld.test.ts`: chunk GLBs reach the render thread as transferred buffers.
+
+Raster gates measure path geometry only (Node has no canvas), so they bound the work a tile
+asks of the worker rather than the cost of filling pixels.
+
+Findings and status: [`docs/PERFORMANCE_ROOT_CAUSES.md`](../../docs/PERFORMANCE_ROOT_CAUSES.md).

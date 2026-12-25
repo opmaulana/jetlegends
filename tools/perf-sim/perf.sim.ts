@@ -2,10 +2,13 @@
  * Jet Legends frame-cost gates: headless, no GPU, no screenshots.
  *
  * Runs the game's real world code on deterministic New York-density data and
- * fails when a hot path exceeds its budget. Budgets sit about four times above
- * what this code measures on a development container, so they catch a return
- * of the expensive approaches (per-point terrain picks, render-thread
- * admission, unbounded raster or light-field work), not machine noise.
+ * fails when a hot path exceeds its budget. Timed budgets leave several times
+ * the headroom over what this code measures on a development container and,
+ * where the replaced approach was measured, sit below its cost, so they catch
+ * a return of those approaches (per-point terrain picks, render-thread
+ * admission, per-feature property scans, unbounded raster or light-field
+ * work) rather than machine noise. Counted budgets (cloud samples) sit just
+ * above their value.
  *
  *   npm run perf:sim
  *
@@ -486,9 +489,9 @@ describe("Jet Legends frame-cost gates", () => {
       gate: "OSM coverage, first sight of a tile",
       thread: "render",
       measured: first,
-      budget: 6,
+      budget: 4,
       unit: "ms",
-      note: "1,500 features scanned once per tile, inside Cesium's render"
+      note: "1,500 features scanned once per tile, inside Cesium's render; reading every property of every feature cost 4.9 ms"
     });
     gate({
       gate: "OSM coverage, steady frame",

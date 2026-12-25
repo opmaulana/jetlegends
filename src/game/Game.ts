@@ -127,11 +127,7 @@ import { TrafficMetadataResolver } from "../traffic/TrafficMetadataResolver";
 import type { TrafficEntityView } from "../traffic/TrafficSystem";
 import type { MiniMapTraffic } from "./store";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
-import {
-  createCesiumFlightViewer,
-  setCesiumLocalTime,
-  type CesiumFlightRuntime
-} from "../cesium/CesiumFlightViewer";
+import { createCesiumFlightViewer, type CesiumFlightRuntime } from "../cesium/CesiumFlightViewer";
 import { CesiumCameraBridge } from "../cesium/CesiumCameraBridge";
 import {
   resolveAirportElevations,
@@ -591,8 +587,6 @@ export class Game {
   /** Render the final runway view under the opaque React launch transition. */
   private launchPreparing = false;
   private launchPreparation: Promise<void> | null = null;
-  /** Last minute-of-day pushed to Cesium's clock, to avoid per-frame Date churn. */
-  private cesiumClockMinute = -1;
   /** Whether Cesium owns rendering; false only in the offline/procedural mode. */
   private readonly usesCesium: boolean;
   /** Resolves once the world, airport and aircraft are all in their final state. */
@@ -1236,7 +1230,6 @@ export class Game {
     this.cesium?.destroy();
     this.cesium = null;
     this.cesiumBridge = null;
-    this.cesiumClockMinute = -1;
     host.replaceChildren();
 
     // Restore the procedural surface during the off-screen handover. In the
@@ -3648,19 +3641,6 @@ export class Game {
       cesium.viewer.scene.drawingBufferHeight <= 0
     )
       return;
-
-    // Keep Cesium's sun on the simulation's clock, not the wall clock. Rebuilt
-    // only when the minute changes: it allocates a Date, and the sun does not
-    // move perceptibly faster than that.
-    const minuteOfDay = Math.floor(this.atmosphere.timeOfDay * 1440);
-    if (minuteOfDay !== this.cesiumClockMinute) {
-      this.cesiumClockMinute = minuteOfDay;
-      setCesiumLocalTime(
-        cesium.viewer,
-        this.atmosphere.timeOfDay,
-        this.origin.currentRefGeodetic.longitude
-      );
-    }
 
     bridge.sync(pose, this.origin.currentOriginECEF, this.origin.currentRefGeodetic);
     const semanticPrefetch = [3, 6, CORRIDOR_SAMPLES - 1].map((index, priority) => {
