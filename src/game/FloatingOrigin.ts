@@ -194,6 +194,24 @@ export class FloatingOrigin {
     return enuToECEF(renderLocalToEnu(localPos), this.refGeodetic);
   }
 
+  /** Express a render-local direction (X west, Y up, Z north) in Earth-fixed axes. */
+  renderDirectionToECEF(
+    direction: THREE.Vector3,
+    target: ECEFCoord = { x: 0, y: 0, z: 0 }
+  ): ECEFCoord {
+    const lat = THREE.MathUtils.degToRad(this.refGeodetic.latitude);
+    const lon = THREE.MathUtils.degToRad(this.refGeodetic.longitude);
+    const sinLat = Math.sin(lat);
+    const cosLat = Math.cos(lat);
+    const sinLon = Math.sin(lon);
+    const cosLon = Math.cos(lon);
+    const { x, y, z } = direction;
+    target.x = x * sinLon + y * cosLat * cosLon - z * sinLat * cosLon;
+    target.y = -x * cosLon + y * cosLat * sinLon - z * sinLat * sinLon;
+    target.z = y * sinLat + z * cosLat;
+    return target;
+  }
+
   /** Convert global Geodetic position to current render-local ENU Vector3 */
   geodeticToRenderLocal(geo: GeodeticCoord, target = new THREE.Vector3()): THREE.Vector3 {
     const ecef = geodeticToECEF(geo);

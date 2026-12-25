@@ -8,7 +8,7 @@ import {
   Transforms,
   type Viewer
 } from "cesium";
-import { GROUND_SHADING_GLSL } from "./GroundShadingShaders";
+import { CLOUD_SHADOW_SLOTS, GROUND_SHADING_GLSL } from "./GroundShadingShaders";
 import {
   FOAM_WAVELENGTH_METERS,
   WAVE_OCTAVES,
@@ -17,6 +17,21 @@ import {
   seaState
 } from "./WaterModel";
 
+type Vector3Like = { x: number; y: number; z: number };
+
+/** A cumulus volume that shades the ground, in Earth-fixed metres. */
+export interface CloudShadowCaster {
+  centerECEF: Vector3Like;
+  /** The cloud's horizontal axes, unit Earth-fixed vectors. */
+  axisX: Vector3Like;
+  axisZ: Vector3Like;
+  /** Half extents along those axes, metres. */
+  halfX: number;
+  halfZ: number;
+  /** 0..1 share of direct sun it blocks at its centre. */
+  opacity: number;
+}
+
 export interface GroundShadingFrame {
   /** Seconds since the session started; waves travel with it. */
   timeSeconds: number;
@@ -24,6 +39,10 @@ export interface GroundShadingFrame {
   windSpeed: number;
   /** Meteorological wind direction: where the wind blows from, radians clockwise from north. */
   windFromRadians: number;
+  /** 0..1 how wet the ground is. */
+  wetness?: number;
+  /** Nearest cumulus volumes first; beyond the slot count they are ignored. */
+  cloudShadows?: readonly CloudShadowCaster[];
 }
 
 export interface GroundShadingTelemetry {
@@ -33,6 +52,8 @@ export interface GroundShadingTelemetry {
   /** Microfacet roughness left after the resolved octaves. */
   residualRoughness: number;
   moonGlitter: number;
+  wetness: number;
+  shadowCasters: number;
 }
 
 /** Artistic radiance of the analytic sky; calibrated against Cesium's sky near the horizon. */
@@ -40,6 +61,9 @@ const SKY_RADIANCE = 16;
 const NIGHT_SKY_RADIANCE = 0.0015;
 /** Peak radiance of the moon's glitter path at full moon. */
 const MOON_GLITTER = 0.45;
+/** Scale of the raggedness at a cloud shadow's edge, metres. */
+const SHADOW_EDGE_WAVELENGTH = 340;
+const STILL = { x: 0, y: 0, z: 0 };
 /** How far the wave field evolves vertically, relative to its phase speed. */
 const WAVE_EVOLUTION = 0.3;
 
@@ -66,11 +90,15 @@ export class CesiumGroundShading {
     windSpeed: 0,
     whitecapCoverage: 0,
     residualRoughness: 0,
-    moonGlitter: 0
+    moonGlitter: 0,
+    wetness: 0,
+    shadowCasters: 0
   };
   private readonly material: Material;
   private readonly octaves = WAVE_OCTAVES.map(() => new Cartesian4());
   private readonly foamOctave = new Cartesian4();
+  /** Noise lattice that roughens cloud shadow edges; still air, no stretch. */
+  private readonly shadowOctave = new Cartesian4();
   private readonly wind = new Cartesian4(1, 0, 0, 0);
   private readonly slopes = new Cartesian4(0, 0, 0, 0.01);
   private readonly foam = new Cartesian4(1, 0, 0.75, 0);
@@ -78,45 +106,48 @@ export class CesiumGroundShading {
   private readonly sky = new Cartesian4(5.5e-6, 13e-6, 28.4e-6, 21e-6);
   private readonly skyParams = new Cartesian4(0.9, SKY_RADIANCE, NIGHT_SKY_RADIANCE, 1);
   private readonly moon = new Cartesian4(0, 0, 1, 0);
+  /** x wetness, y 1 while any cloud casts a shadow. */
+  private readonly weather = new Cartesian4(0, 0, 0, 0);
+  /** Per shadow slot: (centre from camera, opacity), axis X / half, axis Z / half. */
+  private readonly cloudSlots = Array.from({ length: CLOUD_SHADOW_SLOTS }, () => ({
+    a: new Cartesian4(),
+    b: new Cartesian4(),
+    c: new Cartesian4()
+  }));
   private readonly waterEffectBefore: boolean;
   private waterEnabled = true;
 
   constructor(private readonly viewer: Viewer) {
-    this.material = new Material({
-      translucent: true,
-      fabric: {
-        type: "JetLegendsGroundShading",
-        uniforms: {
-          detailStrength: 0.34,
-          jlOctave0: this.octaves[0],
-          jlOctave1: this.octaves[1],
-          jlOctave2: this.octaves[2],
-          jlFoamOctave: this.foamOctave,
-          jlWind: this.wind,
-          jlSlopes: this.slopes,
-          jlFoam: this.foam,
-          jlLighting: this.lighting,
-          jlSky: this.sky,
-          jlSkyParams: this.skyParams,
-          jlMoon: this.moon
-        },
-        source: GROUND_SHADING_GLSL
-      }
-    });
-    // Cesium deep-copies the fabric; hand it the live objects this class updates.
-    Object.assign(this.material.uniforms, {
+    const live: Record<string, Cartesian4> = {
       jlOctave0: this.octaves[0],
       jlOctave1: this.octaves[1],
       jlOctave2: this.octaves[2],
       jlFoamOctave: this.foamOctave,
+      jlShadowOctave: this.shadowOctave,
       jlWind: this.wind,
       jlSlopes: this.slopes,
       jlFoam: this.foam,
       jlLighting: this.lighting,
       jlSky: this.sky,
       jlSkyParams: this.skyParams,
-      jlMoon: this.moon
+      jlMoon: this.moon,
+      jlWeather: this.weather
+    };
+    this.cloudSlots.forEach((slot, index) => {
+      live[`jlCloud${index}a`] = slot.a;
+      live[`jlCloud${index}b`] = slot.b;
+      live[`jlCloud${index}c`] = slot.c;
     });
+    this.material = new Material({
+      translucent: true,
+      fabric: {
+        type: "JetLegendsGroundShading",
+        uniforms: { detailStrength: 0.34, ...live },
+        source: GROUND_SHADING_GLSL
+      }
+    });
+    // Cesium deep-copies the fabric; hand it the live objects this class updates.
+    Object.assign(this.material.uniforms, live);
     const globe = viewer.scene.globe;
     this.waterEffectBefore = globe.showWaterEffect;
     globe.material = this.material;
@@ -160,6 +191,11 @@ export class CesiumGroundShading {
       this.setOctave(this.octaves[index], octave.wavelengthMeters, frame.timeSeconds, up, cameraWC);
     });
     this.setOctave(this.foamOctave, FOAM_WAVELENGTH_METERS, frame.timeSeconds, up, cameraWC);
+    octaveBase(cameraWC, STILL, 0, STILL, 0, SHADOW_EDGE_WAVELENGTH, scratchBase);
+    this.shadowOctave.x = scratchBase.x;
+    this.shadowOctave.y = scratchBase.y;
+    this.shadowOctave.z = scratchBase.z;
+    this.shadowOctave.w = 1 / SHADOW_EDGE_WAVELENGTH;
     this.slopes.x = state.octaveSlopeScales[0];
     this.slopes.y = state.octaveSlopeScales[1];
     this.slopes.z = state.octaveSlopeScales[2];
@@ -189,6 +225,10 @@ export class CesiumGroundShading {
     this.skyParams.x = atmosphere.mieAnisotropy;
 
     this.updateMoon(up);
+    this.updateClouds(cameraWC, frame.cloudShadows ?? []);
+    const wetness = Math.min(1, Math.max(0, frame.wetness ?? 0));
+    this.weather.x = wetness;
+    this.telemetry.wetness = wetness;
 
     this.telemetry.water = this.waterEnabled;
     this.telemetry.windSpeed = windSpeed;
@@ -223,6 +263,31 @@ export class CesiumGroundShading {
     target.y = scratchBase.y;
     target.z = scratchBase.z;
     target.w = 1 / wavelength;
+  }
+
+  /** Pack the nearest casters into the shader's slots, relative to the camera. */
+  private updateClouds(cameraWC: Cartesian3, casters: readonly CloudShadowCaster[]): void {
+    let used = 0;
+    for (const slot of this.cloudSlots) {
+      const caster = casters[used];
+      if (!caster || caster.opacity <= 0 || caster.halfX <= 0 || caster.halfZ <= 0) {
+        slot.a.w = 0;
+        continue;
+      }
+      used += 1;
+      slot.a.x = caster.centerECEF.x - cameraWC.x;
+      slot.a.y = caster.centerECEF.y - cameraWC.y;
+      slot.a.z = caster.centerECEF.z - cameraWC.z;
+      slot.a.w = Math.min(1, caster.opacity);
+      slot.b.x = caster.axisX.x / caster.halfX;
+      slot.b.y = caster.axisX.y / caster.halfX;
+      slot.b.z = caster.axisX.z / caster.halfX;
+      slot.c.x = caster.axisZ.x / caster.halfZ;
+      slot.c.y = caster.axisZ.y / caster.halfZ;
+      slot.c.z = caster.axisZ.z / caster.halfZ;
+    }
+    this.weather.y = used > 0 ? 1 : 0;
+    this.telemetry.shadowCasters = used;
   }
 
   /** The moon's direction in eye space and how bright its glitter path is (phase, altitude). */

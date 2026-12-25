@@ -24,6 +24,21 @@ const WHITE = new THREE.Color(0xffffff);
 const FAIR_SHADOW = new THREE.Color(0xb8c9dc);
 const STORM_SHADOW = new THREE.Color(0x303746);
 
+/** A volume's shadow on the ground, in the render-local frame. */
+export interface RenderCloudShadow {
+  center: THREE.Vector3;
+  axisX: THREE.Vector3;
+  axisZ: THREE.Vector3;
+  halfX: number;
+  halfZ: number;
+  opacity: number;
+}
+
+/** Share of a volume's box its cloud fills, horizontally. */
+const SHADOW_FOOTPRINT = 0.8;
+/** Direct sun a volume at full opacity blocks; skylight still reaches beneath it. */
+const SHADOW_DENSITY = 0.75;
+
 interface CloudVolume {
   mesh: THREE.Mesh<THREE.BoxGeometry, THREE.RawShaderMaterial>;
   material: THREE.RawShaderMaterial;
@@ -231,6 +246,7 @@ export class CloudLayer {
   private readonly cameraForward = new THREE.Vector3(0, 0, -1);
   private readonly driftDelta = new THREE.Vector3();
   private readonly geometry = new THREE.BoxGeometry(1, 1, 1);
+  private readonly shadowPool: RenderCloudShadow[] = [];
   private readonly deckGeometry = new THREE.PlaneGeometry(2, 2, 48, 48);
   private readonly densityTexture = buildDensityTexture();
   private readonly volumes: CloudVolume[] = [];
@@ -466,6 +482,45 @@ export class CloudLayer {
   }
 
   /** Opaque overlay geometry (aircraft, traffic) the clouds must stop at. */
+  /**
+   * The visible cumulus volumes nearest the camera, for their shadows on the
+   * ground: render-local centre, horizontal axes and half extents. A volume's
+   * noise fills only part of its box, so its footprint is drawn in from the
+   * box and its opacity scaled to the sun it actually blocks.
+   */
+  shadowCasters(cameraPosition: THREE.Vector3, limit: number): readonly RenderCloudShadow[] {
+    const visible = this.volumes.filter(
+      (volume) => volume.mesh.visible && (volume.material.uniforms.uOpacity.value as number) > 0.02
+    );
+    visible.sort(
+      (a, b) =>
+        a.mesh.position.distanceToSquared(cameraPosition) -
+        b.mesh.position.distanceToSquared(cameraPosition)
+    );
+    const count = Math.min(limit, visible.length);
+    while (this.shadowPool.length < count) {
+      this.shadowPool.push({
+        center: new THREE.Vector3(),
+        axisX: new THREE.Vector3(),
+        axisZ: new THREE.Vector3(),
+        halfX: 0,
+        halfZ: 0,
+        opacity: 0
+      });
+    }
+    for (let index = 0; index < count; index += 1) {
+      const mesh = visible[index].mesh;
+      const caster = this.shadowPool[index];
+      caster.center.copy(mesh.position);
+      caster.axisX.set(1, 0, 0).applyQuaternion(mesh.quaternion);
+      caster.axisZ.set(0, 0, 1).applyQuaternion(mesh.quaternion);
+      caster.halfX = mesh.scale.x * 0.5 * SHADOW_FOOTPRINT;
+      caster.halfZ = mesh.scale.z * 0.5 * SHADOW_FOOTPRINT;
+      caster.opacity = (visible[index].material.uniforms.uOpacity.value as number) * SHADOW_DENSITY;
+    }
+    return this.shadowPool.slice(0, count);
+  }
+
   /** The world's look grade; clouds composite through it (the inline fallback stays ungraded). */
   setLook(look: Look): void {
     this.compositor?.setGrade(look.grade);

@@ -126,6 +126,7 @@ import { TrafficAircraftLayer } from "../traffic/TrafficAircraftLayer";
 import { TrafficMetadataResolver } from "../traffic/TrafficMetadataResolver";
 import type { TrafficEntityView } from "../traffic/TrafficSystem";
 import type { MiniMapTraffic } from "./store";
+import { CLOUD_SHADOW_SLOTS } from "../cesium/ground/GroundShadingShaders";
 import { NEUTRAL_LOOK, lookFor, type Look } from "./postfx/LookGrade";
 import { TELEPORT_PRESETS } from "./TeleportPresets";
 import { createCesiumFlightViewer, type CesiumFlightRuntime } from "../cesium/CesiumFlightViewer";
@@ -615,6 +616,8 @@ export class Game {
   private readonly sunDirection = new THREE.Vector3();
   /** This frame's grade and bloom, from the sun and the weather. */
   private look: Look = NEUTRAL_LOOK;
+  /** 0..1 how wet the ground is: follows rain quickly and dries slowly. */
+  private groundWetness = 0;
   /** Reused engine-state block; the exhaust runs every frame. */
   private readonly exhaustDrive: ExhaustDrive = {
     throttle: 0,
@@ -3674,6 +3677,17 @@ export class Game {
         speed: this.weather.current.windSpeed,
         fromRadians: this.weather.current.windDirection
       },
+      wetness: this.groundWetness,
+      cloudShadows: this.clouds
+        .shadowCasters(this.sceneManager.camera.position, CLOUD_SHADOW_SLOTS)
+        .map((caster) => ({
+          centerECEF: this.origin.renderLocalToECEF(caster.center),
+          axisX: this.origin.renderDirectionToECEF(caster.axisX),
+          axisZ: this.origin.renderDirectionToECEF(caster.axisZ),
+          halfX: caster.halfX,
+          halfZ: caster.halfZ,
+          opacity: caster.opacity
+        })),
       renderBudget: this.frameGovernor.state.budget,
       predictedPositions: semanticPrefetch,
       // Route-ahead semantic warming reads the destination the player already
@@ -4876,6 +4890,10 @@ export class Game {
       precipitation: this.atmosphericState.precipitation
     });
     this.clouds.setLook(this.cesium ? this.look : NEUTRAL_LOOK);
+    // The ground wets within about a minute of rain and dries over a quarter of an hour.
+    const wetTarget = THREE.MathUtils.clamp(this.atmosphericState.precipitation * 1.5, 0, 1);
+    const wetRate = wetTarget > this.groundWetness ? 1 / 60 : 1 / 900;
+    this.groundWetness += (wetTarget - this.groundWetness) * (1 - Math.exp(-dt * wetRate));
     this.icingEnvironment = deriveIcingEnvironment({
       temperatureKelvin: this.atmosphericState.temperatureKelvin,
       relativeHumidity: this.atmosphericState.humidity,

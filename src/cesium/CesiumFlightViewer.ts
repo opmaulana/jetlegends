@@ -53,7 +53,7 @@ import {
   ionGoogleImageryProvider
 } from "./GoogleImagery";
 import { proceduralWorldOpacityForAltitude } from "./CesiumWorldBlend";
-import { CesiumGroundShading } from "./ground/CesiumGroundShading";
+import { CesiumGroundShading, type CloudShadowCaster } from "./ground/CesiumGroundShading";
 import { CesiumImagePipeline, type ImagePipelineTelemetry } from "./post/CesiumImagePipeline";
 import type { Look } from "../game/postfx/LookGrade";
 import {
@@ -129,6 +129,10 @@ export interface FlightFrameState {
   look?: Look;
   /** Surface wind: speed in m/s, and where it blows from (radians clockwise from north). */
   wind?: { speed: number; fromRadians: number };
+  /** 0..1 how wet the ground is. */
+  wetness?: number;
+  /** Cumulus volumes shading the ground, nearest first. */
+  cloudShadows?: readonly CloudShadowCaster[];
   renderBudget?: CivilizationRenderBudget;
   predictedPositions?: readonly { latitude: number; longitude: number; priority?: number }[];
   /**
@@ -1104,7 +1108,9 @@ export class CesiumFlightPerformanceController {
       this.terrainDetails.update({
         timeSeconds: (performance.now() - this.startedAtMs) / 1000,
         windSpeed: state.wind?.speed ?? 4,
-        windFromRadians: state.wind?.fromRadians ?? 0
+        windFromRadians: state.wind?.fromRadians ?? 0,
+        wetness: state.wetness,
+        cloudShadows: state.cloudShadows
       });
     }
 

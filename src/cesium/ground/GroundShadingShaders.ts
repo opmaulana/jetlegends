@@ -2,21 +2,30 @@
  * The globe material: how the ground and the water are shaded.
  *
  * Cesium blends a globe material over the imagery and then lights the result
- * (`lighting * (a * material + (1 - a) * imagery)`), before ground atmosphere
- * and fog. The land part is a gentle slope/altitude tint. The water part
- * builds its radiance as
+ * (`L * (a * material + (1 - a) * imagery)`, L its globe lighting), before
+ * ground atmosphere and fog. Every surface here is described as
  *
- *   lighting * [(1 - F)(1 - f) imagery + f foam] + (1 - f)(F sky + specular)
+ *   L r (w imagery + c) + e + (1 - s) g
  *
- * with F the Fresnel reflectance and f the whitecap cover, choosing the
- * material colour and alpha so Cesium's blend and lighting produce exactly
- * that: the photographed water stays lit as before, while reflection and
- * glitter carry their own radiance, glitter in HDR so it blooms.
+ * w: how much of the photographed imagery is still seen (less where it is
+ *    wet, foamy or reflecting); c: extra lit colour (the land tint, foam);
+ * e: radiance not from the sun (sky reflections, moon glitter); g: sun
+ *    glitter, in HDR so it blooms; s: share of direct sun the clouds block,
+ *    and r = what Cesium's lighting becomes with only its direct term
+ *    shadowed, over what it is.
+ *
+ * Land is a slope/altitude tint, darkened and given a sky sheen when wet.
+ * Water is Fresnel-weighted sky over the imagery, with glitter and foam. The
+ * material colour and alpha are chosen so Cesium's blend and lighting produce
+ * exactly that sum.
  *
  * Material code compiles ahead of Cesium's globe shader, so it uses its own
  * uniforms and Cesium's automatic ones only; `jl*` names are renamed by
  * Cesium's material system.
  */
+/** Cumulus volumes that cast shadows on the ground, nearest first. */
+export const CLOUD_SHADOW_SLOTS = 12;
+
 export const GROUND_SHADING_GLSL = /* glsl */ `
   const float JL_PI = 3.14159265;
   // Noise lattice period; must match GroundNoise.NOISE_PERIOD.
@@ -158,8 +167,15 @@ export const GROUND_SHADING_GLSL = /* glsl */ `
     return vec4(tint, clamp(detailStrength * feature, 0.0, 0.42));
   }
 
-  // Water as (material colour, alpha) for Cesium's blend, per the header.
-  vec4 jl_water(czm_materialInput materialInput) {
+  // The parts of a surface's radiance, per the header.
+  struct JlSurface {
+    float imagery;
+    vec3 lit;
+    vec3 emitted;
+    vec3 glitter;
+  };
+
+  JlSurface jl_water(czm_materialInput materialInput) {
     vec3 toEye = materialInput.positionToEyeEC;
     float distance = length(toEye);
     vec3 v = toEye / max(distance, 1e-3);
@@ -193,10 +209,10 @@ export const GROUND_SHADING_GLSL = /* glsl */ `
     vec3 sun = czm_lightDirectionEC;
     float sunUp = smoothstep(-0.02, 0.03, dot(sun, upEC));
     vec3 sunTransmittance = exp(-jl_opticalDepth() * jl_airmass(dot(sun, upEC)));
-    vec3 specular = jl_ggx(n, v, sun, alpha) * czm_lightColorHdr * sunTransmittance
+    vec3 glitter = jl_ggx(n, v, sun, alpha) * czm_lightColorHdr * sunTransmittance
       * (sunUp * jlSkyParams.w);
     float moonUp = smoothstep(-0.02, 0.03, dot(jlMoon.xyz, upEC));
-    specular += jl_ggx(n, v, jlMoon.xyz, max(alpha, 0.05)) * vec3(0.76, 0.84, 1.0)
+    vec3 moonGlitter = jl_ggx(n, v, jlMoon.xyz, max(alpha, 0.05)) * vec3(0.76, 0.84, 1.0)
       * (jlMoon.w * moonUp);
 
     // Whitecaps on the swell crests; where a pixel spans many, their mean cover.
@@ -205,30 +221,106 @@ export const GROUND_SHADING_GLSL = /* glsl */ `
     float foamSharp = smoothstep(jlFoam.x - 0.035, jlFoam.x + 0.035, crest);
     float foam = mix(foamSharp, jlFoam.y, smoothstep(0.5, 2.0, footprint * jlFoamOctave.w));
 
-    vec3 lighting = jl_cesiumLighting(upEC);
-    float blend = fresnel + foam - fresnel * foam;
-    vec3 color = (foam * vec3(jlFoam.z) + (1.0 - foam) * (fresnel * sky + specular) / lighting)
-      / max(blend, 1e-3);
-    return vec4(color, blend);
+    JlSurface surface;
+    surface.imagery = (1.0 - fresnel) * (1.0 - foam);
+    surface.lit = vec3(foam * jlFoam.z);
+    surface.emitted = (1.0 - foam) * (fresnel * sky + moonGlitter);
+    surface.glitter = (1.0 - foam) * glitter;
+    return surface;
+  }
+
+  JlSurface jl_land(czm_materialInput materialInput) {
+    vec4 tint = jl_landTint(materialInput);
+    float wet = jlWeather.x;
+    // Water in the pores darkens the ground; a wet film reflects the sky at
+    // grazing angles.
+    vec3 v = normalize(materialInput.positionToEyeEC);
+    vec3 n = materialInput.normalEC;
+    float sheen = wet * 0.35 * (0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0));
+    float darken = (1.0 - 0.3 * wet) * (1.0 - sheen);
+    JlSurface surface;
+    surface.imagery = (1.0 - tint.a) * darken;
+    surface.lit = tint.rgb * (tint.a * darken);
+    surface.emitted = sheen > 0.0
+      ? sheen * jl_skyRadiance(reflect(-v, n), n, czm_sunDirectionEC)
+      : vec3(0.0);
+    surface.glitter = vec3(0.0);
+    return surface;
+  }
+
+  // Share of direct sun one cumulus volume blocks at a ground point: step
+  // toward the sun to the cloud's mid-height plane, then a soft ellipse.
+  // a = (centre relative to the camera, opacity); b, c = the cloud's axes
+  // divided by its half extents; all in Earth-fixed axes.
+  // ragged: noise in [-1, 1] that roughens the footprint's edge.
+  float jl_cloudShadow(vec3 groundRel, vec3 sunWC, vec3 upWC, float ragged,
+                       vec4 a, vec4 b, vec4 c) {
+    if (a.w <= 0.0) return 0.0;
+    float rise = dot(a.xyz - groundRel, upWC);
+    float sunUp = dot(sunWC, upWC);
+    if (rise <= 0.0 || sunUp <= 0.02) return 0.0;
+    vec3 p = groundRel + sunWC * (rise / sunUp) - a.xyz;
+    float r = length(vec2(dot(p, b.xyz), dot(p, c.xyz))) * (1.0 + 0.3 * ragged);
+    return a.w * (1.0 - smoothstep(0.45, 1.0, r));
+  }
+
+  float jl_cloudShadows(czm_materialInput materialInput) {
+    if (jlWeather.y <= 0.0) return 0.0;
+    vec3 groundRel = czm_inverseViewRotation * (-materialInput.positionToEyeEC);
+    vec3 upWC = czm_inverseViewRotation * materialInput.normalEC;
+    vec3 sunWC = czm_inverseViewRotation * czm_sunDirectionEC;
+    // One noise read per pixel roughens every cloud's edge alike.
+    float ragged = jl_noised(jlShadowOctave.xyz + groundRel * jlShadowOctave.w).x * 2.5;
+    float lit = 1.0;
+${Array.from(
+  { length: CLOUD_SHADOW_SLOTS },
+  (_, slot) =>
+    `    lit *= 1.0 - jl_cloudShadow(groundRel, sunWC, upWC, ragged, jlCloud${slot}a, jlCloud${slot}b, jlCloud${slot}c);`
+).join("\n")}
+    return 1.0 - lit;
+  }
+
+  // Cesium's lighting with only its direct term scaled by (1 - shadow).
+  vec3 jl_shadowedLighting(vec3 normalEC, float shadow) {
+    #if defined(ENABLE_VERTEX_LIGHTING)
+    float diffuse = clamp(
+      max(dot(normalEC, czm_lightDirectionEC), 0.0) * jlLighting.x * (1.0 - shadow) + jlLighting.y,
+      0.0, 1.0);
+    return max(czm_lightColor * diffuse, vec3(1e-3));
+    #elif defined(ENABLE_DAYNIGHT_SHADING)
+    float diffuse = clamp(
+      max(dot(normalEC, czm_lightDirectionEC), 0.0) * 5.0 * (1.0 - shadow) + 0.3, 0.0, 1.0);
+    diffuse = mix(1.0, diffuse, jlLighting.w);
+    return max(czm_lightColor * diffuse, vec3(1e-3));
+    #else
+    return vec3(1.0);
+    #endif
   }
 
   czm_material czm_getMaterial(czm_materialInput materialInput) {
     czm_material material = czm_getDefaultMaterial(materialInput);
-    vec4 land = jl_landTint(materialInput);
     float water = 0.0;
     #ifdef HAS_WATER_MASK
     water = materialInput.waterMask * jlFoam.w;
     #endif
-    if (water <= 0.0) {
-      material.diffuse = land.rgb;
-      material.alpha = land.a;
-      return material;
+    JlSurface surface = jl_land(materialInput);
+    if (water > 0.0) {
+      JlSurface sea = jl_water(materialInput);
+      surface.imagery = mix(surface.imagery, sea.imagery, water);
+      surface.lit = mix(surface.lit, sea.lit, water);
+      surface.emitted = mix(surface.emitted, sea.emitted, water);
+      surface.glitter = mix(surface.glitter, sea.glitter, water);
     }
-    vec4 sea = jl_water(materialInput);
-    float landAlpha = (1.0 - water) * land.a;
-    float seaAlpha = water * sea.a;
-    float alpha = landAlpha + seaAlpha;
-    material.diffuse = (land.rgb * landAlpha + sea.rgb * seaAlpha) / max(alpha, 1e-6);
+    float shadow = jl_cloudShadows(materialInput);
+    vec3 lighting = jl_cesiumLighting(materialInput.normalEC);
+    float ratio = shadow > 0.0
+      ? dot(jl_shadowedLighting(materialInput.normalEC, shadow), vec3(1.0)) / dot(lighting, vec3(1.0))
+      : 1.0;
+    // L (A M + (1 - A) imagery) = L r (w imagery + c) + e + (1 - s) g
+    float alpha = clamp(1.0 - ratio * surface.imagery, 0.0, 1.0);
+    vec3 premultiplied = ratio * surface.lit
+      + (surface.emitted + (1.0 - shadow) * surface.glitter) / lighting;
+    material.diffuse = alpha > 1e-5 ? premultiplied / alpha : vec3(0.0);
     material.alpha = alpha;
     return material;
   }
